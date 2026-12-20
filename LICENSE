@@ -1,6 +1,11 @@
 MIT License
 
-Copyright (c) 2025 TeaHeart
+Copyright (c) 2025 TeaHeart (ZZZ-Scanner.Next)
+Copyright (c) 2026 ZZZ Manager contributors
+
+This project is a fork of ZZZ-Scanner.Next (https://github.com/ZztIsolation/ZZZ-Scanner.Next)
+retargeted and adapted for the ZZZ Manager project. Portions derived from the upstream project
+remain under the copyright above.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

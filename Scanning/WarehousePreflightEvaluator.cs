@@ -2,7 +2,7 @@ using System.Drawing;
 using System.Text;
 using System.Text.RegularExpressions;
 
-namespace ZZZScannerNext.Scanning;
+namespace ZZZManager.Scanning;
 
 public readonly record struct CaptureHealthResult(
     bool Passed,
@@ -49,7 +49,6 @@ internal sealed record WarehouseMonitorPlan(
 
 public static class WarehousePreflightEvaluator
 {
-    private const string WarehouseTitle = "驱动仓库";
     private static readonly Regex InventoryCountPattern = new(
         @"(?<current>\d{1,4})\s*/\s*(?<capacity>\d{2,4})",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -136,9 +135,16 @@ public static class WarehousePreflightEvaluator
     {
         policy ??= new WarehousePreflightPolicy();
         var normalized = NormalizeHeaderText(text);
-        var editDistance = BestTitleEditDistance(normalized, WarehouseTitle);
-        var exact = normalized.Contains(WarehouseTitle, StringComparison.Ordinal);
-        var maximumEditDistance = Math.Clamp(policy.MaximumTitleEditDistance, 0, WarehouseTitle.Length - 1);
+        var warehouseTitle = NormalizeHeaderText(policy.WarehouseTitle);
+        if (warehouseTitle.Length == 0)
+        {
+            // Fail closed: without an expected title no header can be confirmed.
+            return new WarehouseHeaderProbeResult(false, 0, 0, confidence, null, null, usedNormalizedImage, normalized);
+        }
+
+        var editDistance = BestTitleEditDistance(normalized, warehouseTitle);
+        var exact = normalized.Contains(warehouseTitle, StringComparison.Ordinal);
+        var maximumEditDistance = Math.Clamp(policy.MaximumTitleEditDistance, 0, warehouseTitle.Length - 1);
         var headerDetected = exact
             ? confidence >= policy.ExactTitleMinimumConfidence
             : editDistance <= maximumEditDistance && confidence >= policy.FuzzyTitleMinimumConfidence;
@@ -336,9 +342,12 @@ public static class WarehousePreflightEvaluator
 
             builder.Append(character switch
             {
-                '【' or '〔' or '（' or '(' => '[',
-                '】' or '〕' or '）' or ')' => ']',
-                '／' => '/',
+                '[' or '(' or '{' => '[',
+                ']' or ')' or '}' => ']',
+                '\uFF0F' or '\u2044' => '/',
+                '–' or '—' or '−' => '-',
+                '’' or '‘' => '\'',
+                '“' or '”' => '"',
                 _ => character
             });
         }

@@ -1,4 +1,4 @@
-namespace ZZZScannerNext.Scanning;
+namespace ZZZManager.Scanning;
 
 public enum SelectionAnchorMode { Off, Shadow, Verify, Strict }
 

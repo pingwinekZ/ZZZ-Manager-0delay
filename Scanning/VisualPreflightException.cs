@@ -1,4 +1,4 @@
-namespace ZZZScannerNext.Scanning;
+namespace ZZZManager.Scanning;
 
 public sealed class VisualPreflightException : InvalidOperationException, IScannerFailureException
 {
@@ -22,17 +22,17 @@ public sealed class VisualPreflightException : InvalidOperationException, IScann
     };
     public string Title => Code switch
     {
-        "capture_failed" => "无法读取游戏画面",
-        "inventory_screen_unreadable" => "驱动盘仓库画面无法确认",
-        "unsupported_display_layout" => "当前显示布局不受支持",
-        _ => "未识别到驱动盘仓库"
+        "capture_failed" => "Cannot read the game screen",
+        "inventory_screen_unreadable" => "Drive Disc storage could not be confirmed",
+        "unsupported_display_layout" => "Display layout is not supported",
+        _ => "Drive Disc storage was not recognized"
     };
     public string Remedy => Code switch
     {
-        "capture_failed" => "请保持游戏可见且未最小化，并关闭遮挡窗口后重试。",
-        "inventory_screen_unreadable" => "已检测到部分仓库证据，但标题和布局无法同时确认；请关闭遮挡并保持仓库界面完整可见。",
-        "unsupported_display_layout" => "请切换到受支持的 16:9 分辨率后重试。",
-        _ => "请确认游戏为简体中文并打开背包中的驱动盘页面后重试。"
+        "capture_failed" => "Keep the game visible and not minimized, close anything covering it, then try again.",
+        "inventory_screen_unreadable" => "Part of the storage screen was detected, but the title and layout could not both be confirmed. Remove anything covering the game and keep the storage screen fully visible.",
+        "unsupported_display_layout" => "Switch to a supported 16:9 resolution, then try again.",
+        _ => "Set the game language to English and open the Drive Discs page of the inventory, then try again."
     };
     public bool Retryable => true;
     public IReadOnlyDictionary<string, object?> DiagnosticDetails { get; }
@@ -116,36 +116,4 @@ public sealed class VisualPreflightGate
         Accepted = StableFrames >= _requiredStableFrames;
         return Accepted;
     }
-}
-
-internal sealed class ScanSessionDiagnosticException : InvalidOperationException, IScannerFailureException
-{
-    public ScanSessionDiagnosticException(
-        Exception innerException,
-        ScanSessionDiagnostics? diagnostics,
-        ScanTerminalSnapshot terminalSnapshot)
-        : base(innerException.Message, innerException)
-    {
-        var scannerFailure = innerException as IScannerFailureException;
-        Code = scannerFailure?.Code ?? "scan_failed";
-        Title = scannerFailure?.Title ?? "扫描失败";
-        Remedy = scannerFailure?.Remedy ?? "请重试；如果问题持续，请打开日志。";
-        Retryable = scannerFailure?.Retryable ?? true;
-        var original = ScanDiagnosticDetails.FromException(innerException)
-            ?? new Dictionary<string, object?>();
-        var session = diagnostics is null
-            ? new Dictionary<string, object?>()
-            : ScanDiagnosticDetails.Session(diagnostics);
-        DiagnosticDetails = ScanDiagnosticDetails.Merge(
-            ScanDiagnosticDetails.Merge(original, session),
-            ScanDiagnosticDetails.Terminal(terminalSnapshot));
-        TerminalSnapshot = terminalSnapshot;
-    }
-
-    public ScanTerminalSnapshot TerminalSnapshot { get; }
-    public IReadOnlyDictionary<string, object?> DiagnosticDetails { get; }
-    public string Code { get; }
-    public string Title { get; }
-    public string Remedy { get; }
-    public bool Retryable { get; }
 }

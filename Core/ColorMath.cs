@@ -1,6 +1,6 @@
 using System.Drawing;
 
-namespace ZZZScannerNext.Core;
+namespace ZZZManager.Core;
 
 public static class ColorMath
 {

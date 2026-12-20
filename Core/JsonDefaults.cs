@@ -1,9 +1,8 @@
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using ZZZScannerNext.Cleaning;
 
-namespace ZZZScannerNext.Core;
+namespace ZZZManager.Core;
 
 public static class JsonDefaults
 {
@@ -11,8 +10,7 @@ public static class JsonDefaults
     {
         AllowTrailingCommas = true,
         ReadCommentHandling = JsonCommentHandling.Skip,
-        PropertyNameCaseInsensitive = true,
-        Converters = { new StatValueRangeJsonConverter() }
+        PropertyNameCaseInsensitive = true
     };
 
     public static readonly JsonSerializerOptions Write = new()

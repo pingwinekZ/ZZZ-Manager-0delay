@@ -1,6 +1,6 @@
 using System.Drawing;
 
-namespace ZZZScannerNext.Scanning;
+namespace ZZZManager.Scanning;
 
 internal readonly record struct LeftClickRecord(
     Point Screen,

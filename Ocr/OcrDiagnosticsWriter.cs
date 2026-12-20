@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Text;
 
-namespace ZZZScannerNext.Ocr;
+namespace ZZZManager.Ocr;
 
 public sealed class OcrDiagnosticsWriter : IDisposable
 {

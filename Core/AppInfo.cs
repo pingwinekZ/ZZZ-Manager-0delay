@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 
-namespace ZZZScannerNext.Core;
+namespace ZZZManager.Core;
 
 public static class AppInfo
 {

@@ -1,8 +1,8 @@
 using System.Diagnostics;
 using System.Drawing;
-using ZZZScannerNext.Interop;
+using ZZZManager.Interop;
 
-namespace ZZZScannerNext.Scanning;
+namespace ZZZManager.Scanning;
 
 public sealed class GameWindow : IDisposable
 {
@@ -53,7 +53,7 @@ public sealed class GameWindow : IDisposable
 
         if (process is null)
         {
-            throw new InvalidOperationException($"未找到游戏窗口进程：{processName}");
+            throw new InvalidOperationException($"Game window not found for process: {processName}");
         }
 
         using (process)
@@ -61,7 +61,7 @@ public sealed class GameWindow : IDisposable
             if (NativeMethods.RequiresElevationForProcess(process.Id))
             {
                 throw new ScannerElevationRequiredException(
-                    $"游戏进程 {processName} 的权限高于当前扫描器，普通权限无法可靠截图或发送输入。");
+                    $"The game process {processName} runs with higher privileges than ZZZ Manager. Restart ZZZ Manager as administrator so screenshots and input can reach the game.");
             }
 
             return new GameWindow(process.MainWindowHandle, GetClientMetrics(process.MainWindowHandle));
@@ -227,14 +227,14 @@ public sealed class GameWindow : IDisposable
     {
         if (!NativeMethods.GetClientRect(handle, out var nativeRect))
         {
-            throw new InvalidOperationException("无法读取游戏客户区。");
+            throw new InvalidOperationException("Cannot read the game client area.");
         }
 
         Rectangle client = nativeRect;
         var point = new NativePoint { X = client.X, Y = client.Y };
         if (!NativeMethods.ClientToScreen(handle, ref point))
         {
-            throw new InvalidOperationException("无法换算游戏窗口坐标。");
+            throw new InvalidOperationException("Cannot convert game window coordinates to screen coordinates.");
         }
 
         var logicalClientScreen = new Rectangle(point.X, point.Y, client.Width, client.Height);
@@ -271,8 +271,8 @@ public sealed class ScannerElevationRequiredException : InvalidOperationExceptio
     }
 
     public string Code => "elevation_required";
-    public string Title => "需要管理员权限";
-    public string Remedy => "请以管理员权限重启扫描器；只有这一次启动会请求 UAC。";
+    public string Title => "Administrator privileges required";
+    public string Remedy => "Restart ZZZ Manager as administrator; Windows will show a UAC prompt once.";
     public bool Retryable => true;
     public IReadOnlyDictionary<string, object?> DiagnosticDetails { get; } =
         new Dictionary<string, object?>();

@@ -1,7 +1,7 @@
 using System.Drawing;
 using System.Runtime.InteropServices;
 
-namespace ZZZScannerNext.Interop;
+namespace ZZZManager.Interop;
 
 internal static class NativeMethods
 {
@@ -10,13 +10,21 @@ internal static class NativeMethods
     public const uint MouseEventLeftUp = 0x0004;
     public const uint MouseEventWheel = 0x0800;
     public const int WmHotKey = 0x0312;
+    public const uint ModAlt = 0x0001;
     public const uint ModControl = 0x0002;
     public const uint ModShift = 0x0004;
     public const uint VkC = 0x43;
+    public const uint VkF9 = 0x78;
     private const int DwmwaExtendedFrameBounds = 9;
     private const uint ProcessQueryLimitedInformation = 0x1000;
     private const uint TokenQuery = 0x0008;
     private const int TokenElevation = 20;
+
+    public const int AttachParentProcess = -1;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool AttachConsole(int dwProcessId);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

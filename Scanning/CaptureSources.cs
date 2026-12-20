@@ -8,7 +8,7 @@ using Vortice.DXGI;
 using static Vortice.Direct3D11.D3D11;
 using static Vortice.DXGI.DXGI;
 
-namespace ZZZScannerNext.Scanning;
+namespace ZZZManager.Scanning;
 
 internal interface IWindowCaptureSource : IDisposable
 {
@@ -38,7 +38,7 @@ internal readonly record struct DxgiFrameBackendPolicy(bool UseRawFrames, string
     }
 
     public static DxgiFrameBackendPolicy Current =>
-        Resolve(Environment.GetEnvironmentVariable("ZZZ_SCANNER_DXGI_RAW"));
+        Resolve(Environment.GetEnvironmentVariable("ZZZ_MANAGER_DXGI_RAW"));
 }
 
 internal sealed class CaptureSourceCoordinator : IDisposable
@@ -345,7 +345,7 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
             selectedAdapter?.Dispose();
             selectedOutput?.Dispose();
             factory.Dispose();
-            throw new InvalidOperationException($"DXGI 初始化失败：找不到覆盖游戏客户区 {clientScreenRect} 的显示器。");
+            throw new InvalidOperationException($"DXGI initialization failed: no display covers the game client area {clientScreenRect}.");
         }
 
         ID3D11Device? device = null;
@@ -416,7 +416,7 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
             screenRect.Bottom - _desktopBounds.Top);
         if (localRect.Left < 0 || localRect.Top < 0 || localRect.Right > _desktopBounds.Width || localRect.Bottom > _desktopBounds.Height)
         {
-            throw new InvalidOperationException($"DXGI 截图范围 {screenRect} 超出当前显示器范围 {_desktopBounds}。");
+            throw new InvalidOperationException($"DXGI capture rectangle {screenRect} is outside the current display bounds {_desktopBounds}.");
         }
 
         IDXGIResource? resource = null;
@@ -437,13 +437,13 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
 
             if (result == Vortice.DXGI.ResultCode.WaitTimeout)
             {
-                throw new TimeoutException("DXGI AcquireNextFrame 超时。");
+                throw new TimeoutException("DXGI AcquireNextFrame timed out.");
             }
 
             result.CheckError();
             if (resource is null)
             {
-                throw new InvalidOperationException("DXGI AcquireNextFrame 未返回桌面资源。");
+                throw new InvalidOperationException("DXGI AcquireNextFrame did not return a desktop resource.");
             }
 
             frameAcquired = true;
@@ -456,7 +456,7 @@ internal sealed class DxgiDesktopCaptureSource : IWindowCaptureSource
         }
         catch (SharpGenException ex) when (ex.ResultCode == Vortice.DXGI.ResultCode.WaitTimeout)
         {
-            throw new TimeoutException("DXGI AcquireNextFrame 超时。", ex);
+            throw new TimeoutException("DXGI AcquireNextFrame timed out.", ex);
         }
         finally
         {

@@ -1,0 +1,35 @@
+{
+  "version": "2026-12-20",
+  "source": "zenless-optimizer-0delay/packages/zzz/consts/src/common.ts (statKeyTextMap) and consts/src/disc.ts (disc stat key lists); labels marked with * are expected in-game English text and must be confirmed against calibration screenshots.",
+  "stats": {
+    "hp": "HP",
+    "hp_": "HP%",
+    "atk": "ATK",
+    "atk_": "ATK%",
+    "def": "DEF",
+    "def_": "DEF%",
+    "pen": "PEN",
+    "pen_": "PEN Ratio",
+    "crit_": "CRIT Rate",
+    "crit_dmg_": "CRIT DMG",
+    "anomProf": "Anomaly Proficiency",
+    "anomMas_": "Anomaly Mastery",
+    "impact_": "Impact",
+    "enerRegen_": "Energy Regen",
+    "physical_dmg_": "Physical DMG Bonus",
+    "fire_dmg_": "Fire DMG Bonus",
+    "ice_dmg_": "Ice DMG Bonus",
+    "electric_dmg_": "Electric DMG Bonus",
+    "ether_dmg_": "Ether DMG Bonus",
+    "wind_dmg_": "Wind DMG Bonus"
+  },
+  "slotMainStatKeys": {
+    "1": ["hp"],
+    "2": ["atk"],
+    "3": ["def"],
+    "4": ["hp_", "atk_", "def_", "crit_", "crit_dmg_", "anomProf"],
+    "5": ["hp_", "atk_", "def_", "pen_", "physical_dmg_", "fire_dmg_", "ice_dmg_", "electric_dmg_", "ether_dmg_", "wind_dmg_"],
+    "6": ["hp_", "atk_", "def_", "anomMas_", "impact_", "enerRegen_"]
+  },
+  "subStatKeys": ["hp", "atk", "def", "hp_", "atk_", "def_", "pen", "crit_", "crit_dmg_", "anomProf"]
+}

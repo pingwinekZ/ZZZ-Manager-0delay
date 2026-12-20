@@ -1,8 +1,8 @@
 using System.Drawing;
 using System.Text.Json;
-using ZZZScannerNext.Core;
+using ZZZManager.Core;
 
-namespace ZZZScannerNext.Scanning;
+namespace ZZZManager.Scanning;
 
 public sealed class ScanProfileFile
 {
@@ -155,6 +155,11 @@ public sealed class VisualProbeOptions
 
 public sealed class WarehousePreflightPolicy
 {
+    /// <summary>
+    /// Expected English title text of the Drive Disc storage screen (as read by header OCR).
+    /// Confirmed from calibration screenshots; an empty value fails closed.
+    /// </summary>
+    public string WarehouseTitle { get; set; } = "Drive Discs";
     public int RequiredStableFrames { get; set; } = 2;
     public int PollMilliseconds { get; set; } = 250;
     public double ExactTitleMinimumConfidence { get; set; } = 0.55;
