@@ -7,7 +7,8 @@ namespace ZZZManager.Calibration;
 /// Draws the layout profile (grid cells, OCR rectangles and navigation points) over a captured
 /// client-area screenshot so calibration can confirm that the coordinates still match the game UI.
 /// Profile coordinates are 1920×1080 client pixels and are scaled into the destination rectangle.
-/// When a target key is selected, it is highlighted with resize handles for interactive editing.
+/// Selected targets are highlighted; a single selected rectangle gets resize handles, while a
+/// multi-selection is marked with '+' labels so it can be moved as a group.
 /// </summary>
 public static class LayoutOverlayRenderer
 {
@@ -20,6 +21,7 @@ public static class LayoutOverlayRenderer
     private static readonly Color CellColor = Color.FromArgb(255, 255, 220, 64);
     private static readonly Color SelectionColor = Color.FromArgb(255, 255, 255, 255);
     private static readonly Color SelectionBorderColor = Color.FromArgb(255, 0, 140, 200);
+    private static readonly Color GroupSelectionColor = Color.FromArgb(255, 120, 255, 140);
     public const float HandleSize = 8f;
 
     private static bool IsGridDriverKey(string key) =>
@@ -29,8 +31,8 @@ public static class LayoutOverlayRenderer
         Graphics graphics,
         Rectangle destination,
         ScanProfile profile,
-        string? selectedKey = null,
-        bool selectedIsPoint = false)
+        IReadOnlyList<ProfileTarget>? selection = null,
+        ProfileTarget? primary = null)
     {
         var originX = destination.X;
         var originY = destination.Y;
@@ -41,6 +43,27 @@ public static class LayoutOverlayRenderer
         float Y(float profileY) => originY + (profileY * scaleY);
         float SX(float width) => width * scaleX;
         float SY(float height) => height * scaleY;
+
+        var selected = new HashSet<ProfileTarget>();
+        if (selection is not null)
+        {
+            foreach (var target in selection)
+            {
+                selected.Add(target);
+            }
+        }
+
+        if (primary is { } primaryTarget && selected.Contains(primaryTarget))
+        {
+            // The primary is drawn with '*' and owns the resize handles for single selections.
+        }
+        else
+        {
+            primary = null;
+        }
+
+        var multiple = selected.Count > 1;
+        var primaryRectBounds = (RectangleF?)null;
 
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
         using var labelFont = new Font("Segoe UI", 8f, FontStyle.Bold, GraphicsUnit.Point);
@@ -53,6 +76,7 @@ public static class LayoutOverlayRenderer
         {
             using var cellPen = new Pen(CellColor, 1.5f);
             using var cellBrush = new SolidBrush(Color.FromArgb(210, CellColor));
+            var offsetSelected = selected.Contains(new ProfileTarget("driveDiscOffset", true));
             for (var row = 1; row <= profile.VisibleRows; row++)
             {
                 for (var column = 1; column <= profile.VisibleColumns; column++)
@@ -65,8 +89,7 @@ public static class LayoutOverlayRenderer
                     graphics.DrawEllipse(cellPen, px - radius, py - radius, radius * 2, radius * 2);
                     graphics.FillEllipse(cellBrush, px - 1.5f, py - 1.5f, 3f, 3f);
 
-                    if (selectedIsPoint && string.Equals(selectedKey, "driveDiscOffset", StringComparison.OrdinalIgnoreCase)
-                        && row == 1 && column == 1)
+                    if (offsetSelected && row == 1 && column == 1)
                     {
                         // Highlight the first tile center so the grid driver (offset) is visible.
                         using var highlightPen = new Pen(SelectionColor, 2f);
@@ -79,7 +102,9 @@ public static class LayoutOverlayRenderer
         // Profile rectangles (x1, y1, x2, y2 in 1920×1080 client pixels).
         foreach (var (key, rect) in profile.Rectangles)
         {
-            var selected = !selectedIsPoint && string.Equals(key, selectedKey, StringComparison.OrdinalIgnoreCase);
+            var target = new ProfileTarget(key, false);
+            var isSelected = selected.Contains(target);
+            var isPrimary = primary == target;
             var x = X(rect[0]);
             var y = Y(rect[1]);
             var width = SX(rect[2] - rect[0]);
@@ -93,28 +118,33 @@ public static class LayoutOverlayRenderer
                 "inventoryCount" => (InventoryColor, 2f, false),
                 _ => (RoiColor, 1.5f, false)
             };
-            if (selected)
+            if (isSelected)
             {
-                // Halo so the selected rectangle stands out over the normal palette.
-                using var halo = new Pen(SelectionColor, 1.25f) { DashStyle = DashStyle.Dot };
+                // Halo so selected rectangles stand out over the normal palette. Group members
+                // (non-primary) use a green halo so the primary remains distinguishable.
+                using var halo = new Pen(isPrimary ? SelectionColor : GroupSelectionColor, 1.25f)
+                {
+                    DashStyle = DashStyle.Dot
+                };
                 graphics.DrawRectangle(halo, x - 2f, y - 2f, width + 4f, height + 4f);
             }
 
-            using var pen = new Pen(color, selected ? thickness + 0.75f : thickness);
+            using var pen = new Pen(color, isSelected ? thickness + 0.75f : thickness);
             if (dashed)
             {
                 pen.DashStyle = DashStyle.Dash;
             }
 
             graphics.DrawRectangle(pen, x, y, width, height);
-            if (selected)
+            if (isPrimary)
             {
-                DrawHandles(graphics, x, y, width, height);
+                primaryRectBounds = new RectangleF(x, y, width, height);
             }
 
-            if (selected || key is not ("rowAlignProbeRect" or "panelChangeProbeRect" or "detailPanel"))
+            if (isSelected || key is not ("rowAlignProbeRect" or "panelChangeProbeRect" or "detailPanel"))
             {
-                DrawLabel(graphics, labelFont, selected ? key + " *" : key, x, y);
+                var suffix = isPrimary ? " *" : isSelected ? " +" : "";
+                DrawLabel(graphics, labelFont, key + suffix, x, y);
             }
         }
 
@@ -123,40 +153,55 @@ public static class LayoutOverlayRenderer
         var cross = Math.Max(4f, 7f * Math.Max(scaleX, scaleY));
         foreach (var (key, point) in profile.Points)
         {
-            if (IsGridDriverKey(key))
+            if (IsGridDriverKey(key) && !selected.Contains(new ProfileTarget(key, true)))
             {
                 continue;
             }
 
-            var selected = selectedIsPoint && string.Equals(key, selectedKey, StringComparison.OrdinalIgnoreCase);
+            var target = new ProfileTarget(key, true);
+            var isSelected = selected.Contains(target);
+            var isPrimary = primary == target;
             var px = X(point[0]);
             var py = Y(point[1]);
-            pointPen.Width = selected ? 3f : 2f;
-            pointPen.Color = selected ? SelectionColor : PointColor;
+            pointPen.Width = isPrimary ? 3f : isSelected ? 2.5f : 2f;
+            pointPen.Color = isPrimary ? SelectionColor : isSelected ? GroupSelectionColor : PointColor;
             graphics.DrawLine(pointPen, px - cross, py, px + cross, py);
             graphics.DrawLine(pointPen, px, py - cross, px, py + cross);
             graphics.DrawEllipse(pointPen, px - cross * 0.6f, py - cross * 0.6f, cross * 1.2f, cross * 1.2f);
-            if (selected)
+            if (isSelected)
             {
-                using var highlightPen = new Pen(SelectionBorderColor, 2f);
+                using var highlightPen = new Pen(isPrimary ? SelectionBorderColor : GroupSelectionColor, 2f);
                 graphics.DrawEllipse(highlightPen, px - cross - 2f, py - cross - 2f, (cross + 2f) * 2, (cross + 2f) * 2);
             }
 
-            DrawLabel(graphics, labelFont, selected ? key + " *" : key, px + cross + 3, py - cross - 3);
+            var suffix = isPrimary ? " *" : isSelected ? " +" : "";
+            DrawLabel(graphics, labelFont, key + suffix, px + cross + 3, py - cross - 3);
+        }
+
+        // Resize handles are only offered for a single selected rectangle; drawn last so they sit
+        // above every other overlay element.
+        if (!multiple && primaryRectBounds is { } handleBounds)
+        {
+            DrawHandles(graphics, handleBounds.X, handleBounds.Y, handleBounds.Width, handleBounds.Height);
         }
 
         // Header legend.
         var legend = $"Overlay: profile '{profile.Name}' ({profile.StandardScreen[0]}x{profile.StandardScreen[1]})";
-        if (!string.IsNullOrEmpty(selectedKey))
+        if (primary is { } selectedTarget)
         {
-            if (selectedIsPoint && profile.Points.TryGetValue(selectedKey, out var selectedPoint))
+            if (selectedTarget.IsPoint && profile.Points.TryGetValue(selectedTarget.Key, out var selectedPoint))
             {
-                legend += $" | point '{selectedKey}' = ({selectedPoint[0]}, {selectedPoint[1]})";
+                legend += $" | point '{selectedTarget.Key}' = ({selectedPoint[0]}, {selectedPoint[1]})";
             }
-            else if (!selectedIsPoint && profile.Rectangles.TryGetValue(selectedKey, out var selectedRect))
+            else if (!selectedTarget.IsPoint && profile.Rectangles.TryGetValue(selectedTarget.Key, out var selectedRect))
             {
-                legend += $" | rect '{selectedKey}' = ({selectedRect[0]}, {selectedRect[1]})-({selectedRect[2]}, {selectedRect[3]})";
+                legend += $" | rect '{selectedTarget.Key}' = ({selectedRect[0]}, {selectedRect[1]})-({selectedRect[2]}, {selectedRect[3]})";
             }
+        }
+
+        if (multiple)
+        {
+            legend += $" | {selected.Count} targets selected (drag or arrow keys moves all)";
         }
 
         var legendSize = graphics.MeasureString(legend, labelFont);

@@ -62,6 +62,7 @@ public sealed class MainForm : Form
     private readonly Button _saveProfileButton = new();
     private readonly Button _reloadProfileButton = new();
     private readonly Label _dirtyLabel = new();
+    private readonly Label _selectionInfoLabel = new();
 
     private PaddleOcrRecognizer? _recognizer;
     private ScanProfile _profile;
@@ -481,6 +482,11 @@ public sealed class MainForm : Form
         _dirtyLabel.Text = "Saved";
         _dirtyLabel.Margin = new Padding(8, 6, 3, 3);
         row.Controls.Add(_dirtyLabel);
+
+        _selectionInfoLabel.AutoSize = true;
+        _selectionInfoLabel.ForeColor = Color.FromArgb(0, 90, 150);
+        _selectionInfoLabel.Margin = new Padding(10, 6, 3, 3);
+        row.Controls.Add(_selectionInfoLabel);
         layout.Controls.Add(row, 0, 0);
 
         var hint = new Label
@@ -488,8 +494,10 @@ public sealed class MainForm : Form
             AutoSize = true,
             ForeColor = Color.DimGray,
             Margin = new Padding(3, 4, 3, 0),
-            Text = "Click a rectangle/point in the preview to select it; drag to move, drag a handle to resize; " +
-                "arrow keys nudge (Shift = 10 px). Run OCR on preview to test."
+            Text = "Click a rectangle/point to select it. Ctrl+click toggles targets in/out of the selection " +
+                "(Shift+click adds); dragging any selected target, or using the arrow keys (Shift = 10 px), " +
+                "moves every selected target together. Drag a white square handle to resize (single rectangle " +
+                "only); X1/Y1/X2/Y2 edit the primary target. Esc clears the selection. Run OCR on preview to test."
         };
         layout.Controls.Add(hint, 0, 1);
 
@@ -653,7 +661,8 @@ public sealed class MainForm : Form
         }
 
         _profile = resolved;
-        _preview.SetSelection(null, false);
+        _preview.ClearSelection();
+        UpdateSelectionInfo(0);
         PopulateTargets();
         UpdatePreviewProfile();
         AppendLog($"Layout profile selected: {_profile.Name} ({_profile.StandardScreen[0]}×{_profile.StandardScreen[1]}).");
@@ -676,12 +685,7 @@ public sealed class MainForm : Form
     // Layout profile editor
     // ---------------------------------------------------------------------------------------------
 
-    private sealed record EditorTarget(string Key, bool IsPoint)
-    {
-        public override string ToString() => $"{(IsPoint ? "Point" : "Rect")}: {Key}";
-    }
-
-    private EditorTarget? CurrentTarget => _targetCombo.SelectedItem as EditorTarget;
+    private ProfileTarget? CurrentTarget => _targetCombo.SelectedItem is ProfileTarget target ? target : null;
 
     private void PopulateTargets()
     {
@@ -704,26 +708,26 @@ public sealed class MainForm : Form
         UpdateEditorFieldsFromSelection();
     }
 
-    private static IEnumerable<EditorTarget> EnumerateTargets(ScanProfile profile)
+    private static IEnumerable<ProfileTarget> EnumerateTargets(ScanProfile profile)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var key in profile.OrderedRoiKeys())
         {
             if (profile.Rectangles.ContainsKey(key) && seen.Add(key))
             {
-                yield return new EditorTarget(key, false);
+                yield return new ProfileTarget(key, false);
             }
         }
 
         foreach (var key in profile.Rectangles.Keys.Where(key => !seen.Contains(key)).OrderBy(key => key, StringComparer.Ordinal))
         {
             seen.Add(key);
-            yield return new EditorTarget(key, false);
+            yield return new ProfileTarget(key, false);
         }
 
         foreach (var key in profile.Points.Keys.OrderBy(key => key, StringComparer.Ordinal))
         {
-            yield return new EditorTarget(key, true);
+            yield return new ProfileTarget(key, true);
         }
     }
 
@@ -734,20 +738,26 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (_targetCombo.SelectedItem is EditorTarget target)
+        if (_targetCombo.SelectedItem is ProfileTarget target)
         {
-            _preview.SetSelection(target.Key, target.IsPoint);
+            _preview.SetSelection(target);
+            UpdateSelectionInfo(1);
+        }
+        else
+        {
+            _preview.ClearSelection();
+            UpdateSelectionInfo(0);
         }
 
         UpdateEditorFieldsFromSelection();
     }
 
-    private void OnPreviewSelectionChanged(string? key, bool isPoint)
+    private void OnPreviewSelectionChanged(ProfileTarget? primary, int count)
     {
         _updatingEditor = true;
         try
         {
-            if (key is null)
+            if (primary is null)
             {
                 _targetCombo.SelectedIndex = -1;
             }
@@ -755,9 +765,7 @@ public sealed class MainForm : Form
             {
                 for (var i = 0; i < _targetCombo.Items.Count; i++)
                 {
-                    if (_targetCombo.Items[i] is EditorTarget target
-                        && target.IsPoint == isPoint
-                        && string.Equals(target.Key, key, StringComparison.OrdinalIgnoreCase))
+                    if (_targetCombo.Items[i] is ProfileTarget target && target == primary.Value)
                     {
                         _targetCombo.SelectedIndex = i;
                         break;
@@ -770,7 +778,15 @@ public sealed class MainForm : Form
             _updatingEditor = false;
         }
 
+        UpdateSelectionInfo(count);
         UpdateEditorFieldsFromSelection();
+    }
+
+    private void UpdateSelectionInfo(int count)
+    {
+        _selectionInfoLabel.Text = count > 1
+            ? $"{count} targets selected — drag or arrows move all"
+            : "";
     }
 
     private void OnPreviewGeometryChanged()
@@ -811,14 +827,19 @@ public sealed class MainForm : Form
                 return;
             }
 
-            if (target.IsPoint && _profile.Points.TryGetValue(target.Key, out var point))
+            if (target is not { } selected)
+            {
+                return;
+            }
+
+            if (selected.IsPoint && _profile.Points.TryGetValue(selected.Key, out var point))
             {
                 _x1Spin.Value = Math.Clamp(point[0], 0, standardScreen[0]);
                 _y1Spin.Value = Math.Clamp(point[1], 0, standardScreen[1]);
                 _x2Spin.Value = 0;
                 _y2Spin.Value = 0;
             }
-            else if (!target.IsPoint && _profile.Rectangles.TryGetValue(target.Key, out var rect))
+            else if (!selected.IsPoint && _profile.Rectangles.TryGetValue(selected.Key, out var rect))
             {
                 _x1Spin.Value = Math.Clamp(rect[0], 0, standardScreen[0]);
                 _y1Spin.Value = Math.Clamp(rect[1], 0, standardScreen[1]);
@@ -840,18 +861,18 @@ public sealed class MainForm : Form
         }
 
         var target = CurrentTarget;
-        if (target is null)
+        if (target is not { } selected)
         {
             return;
         }
 
         var standardScreen = _profile.StandardScreen;
-        if (target.IsPoint && _profile.Points.TryGetValue(target.Key, out var point))
+        if (selected.IsPoint && _profile.Points.TryGetValue(selected.Key, out var point))
         {
             point[0] = Math.Clamp((int)_x1Spin.Value, 0, standardScreen[0]);
             point[1] = Math.Clamp((int)_y1Spin.Value, 0, standardScreen[1]);
         }
-        else if (!target.IsPoint && _profile.Rectangles.TryGetValue(target.Key, out var rect))
+        else if (!selected.IsPoint && _profile.Rectangles.TryGetValue(selected.Key, out var rect))
         {
             var x1 = Math.Clamp((int)_x1Spin.Value, 0, standardScreen[0]);
             var y1 = Math.Clamp((int)_y1Spin.Value, 0, standardScreen[1]);
@@ -986,7 +1007,8 @@ public sealed class MainForm : Form
             _profiles.Profiles.Clear();
             _profiles.Profiles.AddRange(fresh.Profiles);
             _profile = _profiles.Find(currentName) ?? _profiles.Profiles[0];
-            _preview.SetSelection(null, false);
+            _preview.ClearSelection();
+            UpdateSelectionInfo(0);
             PopulateProfiles();
             SetDirty(false);
             AppendLog("Layout profile reloaded from disk.");
@@ -1382,28 +1404,31 @@ public sealed class MainForm : Form
 
     /// <summary>
     /// Preview of the last capture with the layout profile overlay. Rectangles and points can be
-    /// selected, dragged (moved) and resized through handles; arrow keys nudge the selection.
+    /// selected (Ctrl+click toggles additional targets), dragged as a group and resized through
+    /// handles when a single rectangle is selected; arrow keys nudge the whole selection.
     /// </summary>
     private sealed class PreviewPanel : Control
     {
         private static readonly string[] GridDriverKeys =
             ["driveDiscOffset", "driveDiscStep", "selectionTileCenterOffset", "statBackgroundOffset"];
 
+        private readonly record struct DragState(ProfileTarget Target, int[] Values);
+
         private Bitmap? _image;
         private ScanProfile? _profile;
         private bool _overlay = true;
         private string _placeholder = "No capture yet. Select a shot and capture with Ctrl+Shift+F9.";
-        private string? _selectedKey;
-        private bool _selectedIsPoint;
+        private readonly List<ProfileTarget> _selection = new();
+        private ProfileTarget? _primary;
 
+        private readonly List<DragState> _dragOriginals = new();
         private bool _dragging;
-        private string? _dragKey;
-        private bool _dragIsPoint;
         private int _dragHandle = -1;
         private Point _dragStartClient;
-        private int[]? _dragOriginal;
+        private bool _dragMoved;
+        private ProfileTarget? _collapseTargetOnClick;
 
-        public event Action<string?, bool>? SelectionChanged;
+        public event Action<ProfileTarget?, int>? SelectionChanged;
         public event Action? GeometryChanged;
 
         public PreviewPanel()
@@ -1454,17 +1479,69 @@ public sealed class MainForm : Form
             Invalidate();
         }
 
-        public void SetSelection(string? key, bool isPoint)
+        /// <summary>Replaces the selection with a single target (used by the Target dropdown).</summary>
+        public void SetSelection(ProfileTarget target)
         {
-            if (string.Equals(_selectedKey, key, StringComparison.Ordinal) && _selectedIsPoint == isPoint)
+            _selection.Clear();
+            _selection.Add(target);
+            _primary = target;
+            _collapseTargetOnClick = null;
+            CancelDrag();
+            Invalidate();
+        }
+
+        public void ClearSelection()
+        {
+            if (_selection.Count == 0 && _primary is null)
             {
                 return;
             }
 
-            _selectedKey = key;
-            _selectedIsPoint = isPoint && key is not null;
+            _selection.Clear();
+            _primary = null;
+            _collapseTargetOnClick = null;
             CancelDrag();
             Invalidate();
+        }
+
+        /// <summary>True when exactly one rectangle is selected, which is the only case with resize handles.</summary>
+        private ProfileTarget? SingleRectTarget =>
+            _selection.Count == 1 && _primary is { IsPoint: false } target && _selection.Contains(target)
+                ? target
+                : null;
+
+        private void ApplySelection(IEnumerable<ProfileTarget> targets, ProfileTarget? primary)
+        {
+            var next = new List<ProfileTarget>();
+            foreach (var target in targets)
+            {
+                if (!next.Contains(target))
+                {
+                    next.Add(target);
+                }
+            }
+
+            if (primary is { } preferred && !next.Contains(preferred))
+            {
+                primary = next.Count > 0 ? next[^1] : null;
+            }
+
+            if (primary is null && next.Count > 0)
+            {
+                primary = next[^1];
+            }
+
+            if (!_selection.SequenceEqual(next) || !Equals(_primary, primary))
+            {
+                CancelDrag();
+            }
+
+            _selection.Clear();
+            _selection.AddRange(next);
+            _primary = primary;
+            _collapseTargetOnClick = null;
+            Invalidate();
+            SelectionChanged?.Invoke(_primary, _selection.Count);
         }
 
         private Rectangle Fit => _image is null ? Rectangle.Empty : FitRectangle(ClientRectangle, _image.Size, 8);
@@ -1493,7 +1570,7 @@ public sealed class MainForm : Form
             graphics.DrawImage(_image, fit);
             if (_overlay && _profile is not null)
             {
-                LayoutOverlayRenderer.Draw(graphics, fit, _profile, _selectedKey, _selectedIsPoint);
+                LayoutOverlayRenderer.Draw(graphics, fit, _profile, _selection, _primary);
             }
 
             using var border = new Pen(Color.FromArgb(120, 120, 132), 1f);
@@ -1514,20 +1591,11 @@ public sealed class MainForm : Form
 
         // ----- Hit testing ---------------------------------------------------------------
 
-        private PointF ToProfile(Point client)
-        {
-            var fit = Fit;
-            var standardScreen = _profile!.StandardScreen;
-            return new PointF(
-                (client.X - fit.X) / (float)fit.Width * standardScreen[0],
-                (client.Y - fit.Y) / (float)fit.Height * standardScreen[1]);
-        }
-
-        private (string? Key, bool IsPoint) HitTest(Point client)
+        private ProfileTarget? HitTest(Point client)
         {
             if (_profile is null || _image is null || !_overlay)
             {
-                return (null, false);
+                return null;
             }
 
             var fit = Fit;
@@ -1558,7 +1626,7 @@ public sealed class MainForm : Form
 
             if (bestRect is not null)
             {
-                return (bestRect, false);
+                return new ProfileTarget(bestRect, false);
             }
 
             string? bestPoint = null;
@@ -1580,21 +1648,21 @@ public sealed class MainForm : Form
                 }
             }
 
-            return bestPoint is not null ? (bestPoint, true) : (null, false);
+            return bestPoint is not null ? new ProfileTarget(bestPoint, true) : null;
         }
 
         /// <summary>
         /// Returns the handle index (0 NW, 1 N, 2 NE, 3 E, 4 SE, 5 S, 6 SW, 7 W) under the mouse
-        /// for the selected rectangle, or -1.
+        /// for the single selected rectangle, or -1.
         /// </summary>
         private int HandleHit(Point client)
         {
-            if (_profile is null || _image is null || !_overlay || _selectedKey is null || _selectedIsPoint)
+            if (_profile is null || _image is null || !_overlay || SingleRectTarget is not { } target)
             {
                 return -1;
             }
 
-            if (!_profile.Rectangles.TryGetValue(_selectedKey, out var rect))
+            if (!_profile.Rectangles.TryGetValue(target.Key, out var rect))
             {
                 return -1;
             }
@@ -1642,40 +1710,84 @@ public sealed class MainForm : Form
             }
 
             Focus();
+            _collapseTargetOnClick = null;
 
-            if (_selectedKey is not null && !_selectedIsPoint)
+            if (SingleRectTarget is not null)
             {
                 var handle = HandleHit(e.Location);
                 if (handle >= 0)
                 {
-                    BeginDrag(e.Location, _selectedKey, false, handle);
+                    BeginDrag(e.Location, handle);
                     return;
                 }
             }
 
-            var (key, isPoint) = HitTest(e.Location);
-            if (key is null)
+            var ctrl = (ModifierKeys & Keys.Control) == Keys.Control;
+            var shift = (ModifierKeys & Keys.Shift) == Keys.Shift;
+            var hit = HitTest(e.Location);
+            if (hit is not { } item)
             {
-                if (_selectedKey is not null)
+                if (!ctrl && !shift && _selection.Count > 0)
                 {
-                    _selectedKey = null;
-                    _selectedIsPoint = false;
-                    Invalidate();
-                    SelectionChanged?.Invoke(null, false);
+                    ApplySelection([], null);
                 }
 
                 return;
             }
 
-            if (!string.Equals(key, _selectedKey, StringComparison.Ordinal) || isPoint != _selectedIsPoint)
+            if (ctrl)
             {
-                _selectedKey = key;
-                _selectedIsPoint = isPoint;
-                Invalidate();
-                SelectionChanged?.Invoke(key, isPoint);
+                var next = new List<ProfileTarget>(_selection);
+                if (next.Remove(item))
+                {
+                    var primary = _primary == item
+                        ? (next.Count > 0 ? next[^1] : (ProfileTarget?)null)
+                        : _primary;
+                    ApplySelection(next, primary);
+                }
+                else
+                {
+                    next.Add(item);
+                    ApplySelection(next, item);
+                }
+
+                return;
             }
 
-            BeginDrag(e.Location, key, isPoint, -1);
+            if (shift)
+            {
+                var next = new List<ProfileTarget>(_selection);
+                if (!next.Contains(item))
+                {
+                    next.Add(item);
+                }
+
+                ApplySelection(next, item);
+                return;
+            }
+
+            if (_selection.Contains(item))
+            {
+                // Dragging any member of the current selection moves the whole group. If the click
+                // turns out not to be a drag, releasing collapses the selection to the clicked target.
+                if (_selection.Count > 1)
+                {
+                    _collapseTargetOnClick = item;
+                }
+
+                if (!Equals(_primary, item))
+                {
+                    _primary = item;
+                    Invalidate();
+                    SelectionChanged?.Invoke(_primary, _selection.Count);
+                }
+
+                BeginDrag(e.Location, -1);
+                return;
+            }
+
+            ApplySelection([item], item);
+            BeginDrag(e.Location, -1);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -1695,8 +1807,14 @@ public sealed class MainForm : Form
             base.OnMouseUp(e);
             if (e.Button == MouseButtons.Left && _dragging)
             {
+                var collapse = _collapseTargetOnClick;
+                var moved = _dragMoved;
                 EndDrag();
                 UpdateCursor(e.Location);
+                if (collapse is { } target && !moved && _selection.Count > 1 && _selection.Contains(target))
+                {
+                    ApplySelection([target], target);
+                }
             }
         }
 
@@ -1712,8 +1830,15 @@ public sealed class MainForm : Form
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
-            if (_image is null || _profile is null || !_overlay || _selectedKey is null)
+            if (_image is null || _profile is null || !_overlay || _selection.Count == 0)
             {
+                return;
+            }
+
+            if (e.KeyCode == Keys.Escape)
+            {
+                ApplySelection([], null);
+                e.Handled = true;
                 return;
             }
 
@@ -1753,7 +1878,7 @@ public sealed class MainForm : Form
                 return;
             }
 
-            if (_selectedKey is not null && !_selectedIsPoint)
+            if (SingleRectTarget is not null)
             {
                 var handle = HandleHit(client);
                 if (handle >= 0)
@@ -1769,50 +1894,64 @@ public sealed class MainForm : Form
                 }
             }
 
-            var (key, _) = HitTest(client);
-            Cursor = key is null ? Cursors.Default : Cursors.SizeAll;
+            Cursor = HitTest(client) is null ? Cursors.Default : Cursors.SizeAll;
         }
 
-        private void BeginDrag(Point client, string key, bool isPoint, int handle)
+        private void BeginDrag(Point client, int handle)
         {
-            if (_profile is null)
+            if (_profile is null || _selection.Count == 0)
             {
                 return;
             }
 
-            int[]? original = null;
-            if (isPoint)
+            _dragOriginals.Clear();
+            if (handle >= 0)
             {
-                if (_profile.Points.TryGetValue(key, out var point))
+                var target = SingleRectTarget;
+                if (target is not { } rectTarget || !_profile.Rectangles.TryGetValue(rectTarget.Key, out var rect))
                 {
-                    original = [point[0], point[1]];
+                    return;
+                }
+
+                _dragOriginals.Add(new DragState(rectTarget, [rect[0], rect[1], rect[2], rect[3]]));
+            }
+            else
+            {
+                foreach (var target in _selection)
+                {
+                    if (target.IsPoint)
+                    {
+                        if (_profile.Points.TryGetValue(target.Key, out var point))
+                        {
+                            _dragOriginals.Add(new DragState(target, [point[0], point[1]]));
+                        }
+                    }
+                    else if (_profile.Rectangles.TryGetValue(target.Key, out var rect))
+                    {
+                        _dragOriginals.Add(new DragState(target, [rect[0], rect[1], rect[2], rect[3]]));
+                    }
                 }
             }
-            else if (_profile.Rectangles.TryGetValue(key, out var rect))
-            {
-                original = [rect[0], rect[1], rect[2], rect[3]];
-            }
 
-            if (original is null)
+            if (_dragOriginals.Count == 0)
             {
                 return;
             }
 
             _dragging = true;
-            _dragKey = key;
-            _dragIsPoint = isPoint;
-            _dragHandle = isPoint ? -1 : handle;
+            _dragHandle = handle;
             _dragStartClient = client;
-            _dragOriginal = original;
+            _dragMoved = false;
             Capture = true;
         }
 
         private void EndDrag()
         {
             _dragging = false;
-            _dragKey = null;
-            _dragOriginal = null;
+            _dragOriginals.Clear();
             _dragHandle = -1;
+            _dragMoved = false;
+            _collapseTargetOnClick = null;
             if (Capture)
             {
                 Capture = false;
@@ -1829,7 +1968,7 @@ public sealed class MainForm : Form
 
         private void ApplyDrag(Point client)
         {
-            if (!_dragging || _profile is null || _dragKey is null || _dragOriginal is null)
+            if (!_dragging || _profile is null || _dragOriginals.Count == 0)
             {
                 return;
             }
@@ -1841,43 +1980,25 @@ public sealed class MainForm : Form
             var scaleY = fit.Height / (float)standardHeight;
             var deltaX = (int)Math.Round((client.X - _dragStartClient.X) / scaleX);
             var deltaY = (int)Math.Round((client.Y - _dragStartClient.Y) / scaleY);
-
-            if (_dragIsPoint)
+            if (deltaX != 0 || deltaY != 0)
             {
-                if (!_profile.Points.TryGetValue(_dragKey, out var point))
+                _dragMoved = true;
+            }
+
+            if (_dragHandle >= 0)
+            {
+                if (_dragOriginals[0].Target.IsPoint
+                    || !_profile.Rectangles.TryGetValue(_dragOriginals[0].Target.Key, out var rect))
                 {
                     return;
                 }
 
-                point[0] = Math.Clamp(_dragOriginal[0] + deltaX, 0, standardWidth);
-                point[1] = Math.Clamp(_dragOriginal[1] + deltaY, 0, standardHeight);
-                NotifyGeometryChanged();
-                return;
-            }
-
-            if (!_profile.Rectangles.TryGetValue(_dragKey, out var rect))
-            {
-                return;
-            }
-
-            if (_dragHandle < 0)
-            {
-                var width = _dragOriginal[2] - _dragOriginal[0];
-                var height = _dragOriginal[3] - _dragOriginal[1];
-                var x1 = Math.Clamp(_dragOriginal[0] + deltaX, 0, Math.Max(0, standardWidth - width));
-                var y1 = Math.Clamp(_dragOriginal[1] + deltaY, 0, Math.Max(0, standardHeight - height));
-                rect[0] = x1;
-                rect[1] = y1;
-                rect[2] = x1 + width;
-                rect[3] = y1 + height;
-            }
-            else
-            {
                 const int minimumSize = 8;
-                var x1 = _dragOriginal[0];
-                var y1 = _dragOriginal[1];
-                var x2 = _dragOriginal[2];
-                var y2 = _dragOriginal[3];
+                var original = _dragOriginals[0].Values;
+                var x1 = original[0];
+                var y1 = original[1];
+                var x2 = original[2];
+                var y2 = original[3];
                 var left = _dragHandle is 0 or 6 or 7;
                 var right = _dragHandle is 2 or 3 or 4;
                 var top = _dragHandle is 0 or 1 or 2;
@@ -1906,6 +2027,21 @@ public sealed class MainForm : Form
                 rect[1] = y1;
                 rect[2] = x2;
                 rect[3] = y2;
+                NotifyGeometryChanged();
+                return;
+            }
+
+            // Group move: one shared, clamped delta keeps every selected target inside the screen
+            // and preserves their relative offsets.
+            var (dx, dy) = ClampGroupDelta(_dragOriginals, deltaX, deltaY, standardWidth, standardHeight);
+            if (dx == 0 && dy == 0 && (deltaX != 0 || deltaY != 0))
+            {
+                return;
+            }
+
+            foreach (var state in _dragOriginals)
+            {
+                ApplyTranslation(state, dx, dy);
             }
 
             NotifyGeometryChanged();
@@ -1913,41 +2049,116 @@ public sealed class MainForm : Form
 
         private void Nudge(int deltaX, int deltaY)
         {
-            if (_profile is null || _selectedKey is null)
+            if (_profile is null || _selection.Count == 0)
             {
                 return;
             }
 
-            var standardWidth = _profile.StandardScreen[0];
-            var standardHeight = _profile.StandardScreen[1];
-            if (_selectedIsPoint)
+            var states = new List<DragState>();
+            foreach (var target in _selection)
             {
-                if (!_profile.Points.TryGetValue(_selectedKey, out var point))
+                if (target.IsPoint)
                 {
-                    return;
+                    if (_profile.Points.TryGetValue(target.Key, out var point))
+                    {
+                        states.Add(new DragState(target, [point[0], point[1]]));
+                    }
                 }
-
-                point[0] = Math.Clamp(point[0] + deltaX, 0, standardWidth);
-                point[1] = Math.Clamp(point[1] + deltaY, 0, standardHeight);
+                else if (_profile.Rectangles.TryGetValue(target.Key, out var rect))
+                {
+                    states.Add(new DragState(target, [rect[0], rect[1], rect[2], rect[3]]));
+                }
             }
-            else
-            {
-                if (!_profile.Rectangles.TryGetValue(_selectedKey, out var rect))
-                {
-                    return;
-                }
 
-                var width = rect[2] - rect[0];
-                var height = rect[3] - rect[1];
-                var x1 = Math.Clamp(rect[0] + deltaX, 0, Math.Max(0, standardWidth - width));
-                var y1 = Math.Clamp(rect[1] + deltaY, 0, Math.Max(0, standardHeight - height));
-                rect[0] = x1;
-                rect[1] = y1;
-                rect[2] = x1 + width;
-                rect[3] = y1 + height;
+            if (states.Count == 0)
+            {
+                return;
+            }
+
+            var (dx, dy) = ClampGroupDelta(
+                states, deltaX, deltaY, _profile.StandardScreen[0], _profile.StandardScreen[1]);
+            if (dx == 0 && dy == 0)
+            {
+                return;
+            }
+
+            foreach (var state in states)
+            {
+                ApplyTranslation(state, dx, dy);
             }
 
             NotifyGeometryChanged();
+        }
+
+        private static (int Dx, int Dy) ClampGroupDelta(
+            IReadOnlyList<DragState> states, int deltaX, int deltaY, int width, int height)
+        {
+            var dxMin = int.MinValue;
+            var dxMax = int.MaxValue;
+            var dyMin = int.MinValue;
+            var dyMax = int.MaxValue;
+            foreach (var state in states)
+            {
+                int left;
+                int top;
+                int right;
+                int bottom;
+                if (state.Target.IsPoint)
+                {
+                    left = right = state.Values[0];
+                    top = bottom = state.Values[1];
+                }
+                else
+                {
+                    left = state.Values[0];
+                    top = state.Values[1];
+                    right = state.Values[2];
+                    bottom = state.Values[3];
+                }
+
+                dxMin = Math.Max(dxMin, -left);
+                dxMax = Math.Min(dxMax, width - right);
+                dyMin = Math.Max(dyMin, -top);
+                dyMax = Math.Min(dyMax, height - bottom);
+            }
+
+            if (dxMin > dxMax)
+            {
+                dxMin = 0;
+                dxMax = 0;
+            }
+
+            if (dyMin > dyMax)
+            {
+                dyMin = 0;
+                dyMax = 0;
+            }
+
+            return (Math.Clamp(deltaX, dxMin, dxMax), Math.Clamp(deltaY, dyMin, dyMax));
+        }
+
+        private void ApplyTranslation(DragState state, int dx, int dy)
+        {
+            if (_profile is null)
+            {
+                return;
+            }
+
+            if (state.Target.IsPoint)
+            {
+                if (_profile.Points.TryGetValue(state.Target.Key, out var point))
+                {
+                    point[0] = state.Values[0] + dx;
+                    point[1] = state.Values[1] + dy;
+                }
+            }
+            else if (_profile.Rectangles.TryGetValue(state.Target.Key, out var rect))
+            {
+                rect[0] = state.Values[0] + dx;
+                rect[1] = state.Values[1] + dy;
+                rect[2] = state.Values[2] + dx;
+                rect[3] = state.Values[3] + dy;
+            }
         }
 
         private void NotifyGeometryChanged()
