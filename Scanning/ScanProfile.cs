@@ -7,6 +7,7 @@ namespace ZZZManager.Scanning;
 public sealed class ScanProfileFile
 {
     public string Version { get; set; } = "";
+    public string? Description { get; set; }
     public List<ScanProfile> Profiles { get; set; } = new();
 
     public static ScanProfileFile Load()
@@ -159,7 +160,7 @@ public sealed class WarehousePreflightPolicy
     /// Expected English title text of the Drive Disc storage screen (as read by header OCR).
     /// Confirmed from calibration screenshots; an empty value fails closed.
     /// </summary>
-    public string WarehouseTitle { get; set; } = "Drive Discs";
+    public string WarehouseTitle { get; set; } = "Drive Disc Storage";
     public int RequiredStableFrames { get; set; } = 2;
     public int PollMilliseconds { get; set; } = 250;
     public double ExactTitleMinimumConfidence { get; set; } = 0.55;

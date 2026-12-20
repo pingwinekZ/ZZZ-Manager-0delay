@@ -7,6 +7,7 @@ namespace ZZZManager.Calibration;
 /// Draws the layout profile (grid cells, OCR rectangles and navigation points) over a captured
 /// client-area screenshot so calibration can confirm that the coordinates still match the game UI.
 /// Profile coordinates are 1920×1080 client pixels and are scaled into the destination rectangle.
+/// When a target key is selected, it is highlighted with resize handles for interactive editing.
 /// </summary>
 public static class LayoutOverlayRenderer
 {
@@ -17,8 +18,19 @@ public static class LayoutOverlayRenderer
     private static readonly Color InventoryColor = Color.FromArgb(235, 120, 255, 120);
     private static readonly Color PointColor = Color.FromArgb(255, 255, 80, 220);
     private static readonly Color CellColor = Color.FromArgb(255, 255, 220, 64);
+    private static readonly Color SelectionColor = Color.FromArgb(255, 255, 255, 255);
+    private static readonly Color SelectionBorderColor = Color.FromArgb(255, 0, 140, 200);
+    public const float HandleSize = 8f;
 
-    public static void Draw(Graphics graphics, Rectangle destination, ScanProfile profile)
+    private static bool IsGridDriverKey(string key) =>
+        key is "driveDiscOffset" or "driveDiscStep" or "selectionTileCenterOffset" or "statBackgroundOffset";
+
+    public static void Draw(
+        Graphics graphics,
+        Rectangle destination,
+        ScanProfile profile,
+        string? selectedKey = null,
+        bool selectedIsPoint = false)
     {
         var originX = destination.X;
         var originY = destination.Y;
@@ -31,6 +43,7 @@ public static class LayoutOverlayRenderer
         float SY(float height) => height * scaleY;
 
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using var labelFont = new Font("Segoe UI", 8f, FontStyle.Bold, GraphicsUnit.Point);
 
         // Grid cells: center of every visible tile (1-based row/column).
         var offset = profile.Points.GetValueOrDefault("driveDiscOffset");
@@ -51,14 +64,22 @@ public static class LayoutOverlayRenderer
                     var radius = Math.Max(2f, 5f * Math.Max(scaleX, scaleY));
                     graphics.DrawEllipse(cellPen, px - radius, py - radius, radius * 2, radius * 2);
                     graphics.FillEllipse(cellBrush, px - 1.5f, py - 1.5f, 3f, 3f);
+
+                    if (selectedIsPoint && string.Equals(selectedKey, "driveDiscOffset", StringComparison.OrdinalIgnoreCase)
+                        && row == 1 && column == 1)
+                    {
+                        // Highlight the first tile center so the grid driver (offset) is visible.
+                        using var highlightPen = new Pen(SelectionColor, 2f);
+                        graphics.DrawEllipse(highlightPen, px - radius - 3, py - radius - 3, (radius + 3) * 2, (radius + 3) * 2);
+                    }
                 }
             }
         }
 
         // Profile rectangles (x1, y1, x2, y2 in 1920×1080 client pixels).
-        using var labelFont = new Font("Segoe UI", 8f, FontStyle.Bold, GraphicsUnit.Point);
         foreach (var (key, rect) in profile.Rectangles)
         {
+            var selected = !selectedIsPoint && string.Equals(key, selectedKey, StringComparison.OrdinalIgnoreCase);
             var x = X(rect[0]);
             var y = Y(rect[1]);
             var width = SX(rect[2] - rect[0]);
@@ -72,16 +93,28 @@ public static class LayoutOverlayRenderer
                 "inventoryCount" => (InventoryColor, 2f, false),
                 _ => (RoiColor, 1.5f, false)
             };
-            using var pen = new Pen(color, thickness);
+            if (selected)
+            {
+                // Halo so the selected rectangle stands out over the normal palette.
+                using var halo = new Pen(SelectionColor, 1.25f) { DashStyle = DashStyle.Dot };
+                graphics.DrawRectangle(halo, x - 2f, y - 2f, width + 4f, height + 4f);
+            }
+
+            using var pen = new Pen(color, selected ? thickness + 0.75f : thickness);
             if (dashed)
             {
                 pen.DashStyle = DashStyle.Dash;
             }
 
             graphics.DrawRectangle(pen, x, y, width, height);
-            if (key is not ("rowAlignProbeRect" or "panelChangeProbeRect" or "detailPanel"))
+            if (selected)
             {
-                DrawLabel(graphics, labelFont, key, x, y);
+                DrawHandles(graphics, x, y, width, height);
+            }
+
+            if (selected || key is not ("rowAlignProbeRect" or "panelChangeProbeRect" or "detailPanel"))
+            {
+                DrawLabel(graphics, labelFont, selected ? key + " *" : key, x, y);
             }
         }
 
@@ -90,27 +123,69 @@ public static class LayoutOverlayRenderer
         var cross = Math.Max(4f, 7f * Math.Max(scaleX, scaleY));
         foreach (var (key, point) in profile.Points)
         {
-            if (key is "driveDiscOffset" or "driveDiscStep" or "selectionTileCenterOffset" or "statBackgroundOffset")
+            if (IsGridDriverKey(key))
             {
                 continue;
             }
 
+            var selected = selectedIsPoint && string.Equals(key, selectedKey, StringComparison.OrdinalIgnoreCase);
             var px = X(point[0]);
             var py = Y(point[1]);
+            pointPen.Width = selected ? 3f : 2f;
+            pointPen.Color = selected ? SelectionColor : PointColor;
             graphics.DrawLine(pointPen, px - cross, py, px + cross, py);
             graphics.DrawLine(pointPen, px, py - cross, px, py + cross);
             graphics.DrawEllipse(pointPen, px - cross * 0.6f, py - cross * 0.6f, cross * 1.2f, cross * 1.2f);
-            DrawLabel(graphics, labelFont, key, px + cross + 3, py - cross - 3);
+            if (selected)
+            {
+                using var highlightPen = new Pen(SelectionBorderColor, 2f);
+                graphics.DrawEllipse(highlightPen, px - cross - 2f, py - cross - 2f, (cross + 2f) * 2, (cross + 2f) * 2);
+            }
+
+            DrawLabel(graphics, labelFont, selected ? key + " *" : key, px + cross + 3, py - cross - 3);
         }
 
         // Header legend.
         var legend = $"Overlay: profile '{profile.Name}' ({profile.StandardScreen[0]}x{profile.StandardScreen[1]})";
+        if (!string.IsNullOrEmpty(selectedKey))
+        {
+            if (selectedIsPoint && profile.Points.TryGetValue(selectedKey, out var selectedPoint))
+            {
+                legend += $" | point '{selectedKey}' = ({selectedPoint[0]}, {selectedPoint[1]})";
+            }
+            else if (!selectedIsPoint && profile.Rectangles.TryGetValue(selectedKey, out var selectedRect))
+            {
+                legend += $" | rect '{selectedKey}' = ({selectedRect[0]}, {selectedRect[1]})-({selectedRect[2]}, {selectedRect[3]})";
+            }
+        }
+
         var legendSize = graphics.MeasureString(legend, labelFont);
-        using var legendBrush = new SolidBrush(Color.FromArgb(170, 0, 0, 0));
+        using var legendBrush = new SolidBrush(Color.FromArgb(180, 0, 0, 0));
         using var legendText = new SolidBrush(Color.White);
-        var legendRect = new RectangleF(originX + 6, originY + 6, legendSize.Width + 10, legendSize.Height + 4);
+        var legendRect = new RectangleF(originX + 6, originY + Math.Max(6, destination.Height - legendSize.Height - 8),
+            legendSize.Width + 10, legendSize.Height + 4);
         graphics.FillRectangle(legendBrush, legendRect);
         graphics.DrawString(legend, labelFont, legendText, legendRect.X + 5, legendRect.Y + 2);
+    }
+
+    public static void DrawHandles(Graphics graphics, float x, float y, float width, float height)
+    {
+        var handleSize = HandleSize;
+        var midX = x + (width / 2f);
+        var midY = y + (height / 2f);
+        (float X, float Y)[] handles =
+        [
+            (x, y), (midX, y), (x + width, y), (x + width, midY),
+            (x + width, y + height), (midX, y + height), (x, y + height), (x, midY)
+        ];
+        using var fill = new SolidBrush(SelectionColor);
+        using var border = new Pen(SelectionBorderColor, 1.5f);
+        foreach (var (hx, hy) in handles)
+        {
+            var rectangle = new RectangleF(hx - (handleSize / 2f), hy - (handleSize / 2f), handleSize, handleSize);
+            graphics.FillRectangle(fill, rectangle);
+            graphics.DrawRectangle(border, rectangle.X, rectangle.Y, rectangle.Width, rectangle.Height);
+        }
     }
 
     private static void DrawLabel(Graphics graphics, Font font, string text, float x, float y)

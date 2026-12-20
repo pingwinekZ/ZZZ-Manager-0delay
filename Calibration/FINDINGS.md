@@ -1,0 +1,45 @@
+# Calibration findings (English 1920×1080 client)
+
+Facts confirmed from the first calibration captures (2026-12-20, GDI capture, 1920×1080, DPI 96,
+game text in English). These drive the layout profile and the later scan/executor milestones.
+
+## Drive Disc Storage screen
+
+- Header (top-left): `Drive Disc Storage [ 1961/3000 ]` — title plus `[ current / capacity ]`.
+- Grid: 9 columns × 4 visible rows; selected tile has a yellow/green outline; tiles show rarity
+  letter, level (`Lv. 15`), equipped-by badge (top-right) and state badges (bottom-right: lock,
+  discard).
+- Detail panel (right, under `DETAIL`): disc name wraps onto two lines (e.g. `Bloodwing` /
+  `Nocturne [ 1 ]`), then slot number, set icon, rarity `S`, `Lv. 15/15`, `Main Stat` (+ value),
+  `Sub-Stats` (4 rows, value right-aligned, upgrade counter like `PEN +3` / `ATK +2` in orange),
+  `Set Effect`, then the discard (trash) and lock icon buttons and a `View` button.
+- Sub-stat labels seen: `PEN`, `CRIT DMG`, `CRIT Rate`, `ATK`, `HP`, `DEF` (the orange `+n`
+  upgrade counter follows the label, e.g. `PEN +3`, `ATK +2`; an upgraded stat row can OCR as the
+  label alone if the counter is cut off).
+- Values use thousands separators (`2,200`) and `%` for percentages (`4.8%`).
+
+## Disc states and key hints
+
+- Key hints are at the bottom-right of the storage screen: `R Discard` / `T Lock` for a normal
+  unlocked disc; `T Unlock` for a locked disc; `R Remove Discard` for a discarded disc.
+- A disc can **not** be locked and marked as discarded at the same time:
+  - Locking a discarded disc clears the discard mark and locks it.
+  - Pressing `R` (Discard) on a locked disc opens the confirmation popup
+    `This Drive Disc is locked. Switch it to discarded status?` with `Cancel` / `Confirm`.
+- Lock state is visible as a lock badge on the tile and on the lock button in the detail panel;
+  discard state is visible as a red discard badge on the tile and on the trash button.
+
+## Agent screens
+
+- The agent name is **not** shown on the `Equipment` tab. It is shown on the agent Details screen
+  with the `Base Stats` tab selected: `AGENT INFO` header contains faction + name (e.g. `Robin`)
+  and the agent bar of portraits sits at the top.
+- Tabs at the bottom of the Details screen: `Base Stats`, `Skills`, `Equipment` (the selected tab
+  is highlighted yellow).
+- Equipment tab / slot list: disc list on the left, selected disc detail in the middle (two-line
+  name, `Lv. 15/15`, `Main Stat`, `Sub-Stats`, `Set Effect`), disc loadout (6 slots) on the right.
+  Top bar: `Filter`, `R` (trash), `T` (lock), `L Dismantle`, `Drive Disc Customization`.
+  Bottom bar: `L Compare`, `Recommend`, `Unequip All`, `Remove` or `Replace` (when a different disc
+  is selected), `Enhance`.
+- Owner-switch confirm popup: `<Disc set> [ 1 ] is currently equipped by <Agent>. Switch?` with
+  `Cancel` / `Confirm` (the current owner's name is highlighted in orange).

@@ -67,16 +67,18 @@ dotnet run --project ZZZManager.csproj -c Debug
 
    | Shot id | What to show |
    |---|---|
-   | `warehouse_selected_unlocked` | Drive Discs storage, unlocked disc selected (not discarded), detail panel visible |
+   | `warehouse_selected_unlocked` | Drive Disc Storage, unlocked disc selected (not discarded), detail panel visible |
    | `warehouse_selected_locked` | Same screen, locked disc selected |
    | `warehouse_selected_discarded` | Same screen, unlocked disc selected that is marked as discarded |
-   | `lock_key_hint` | Lock key hint (button prompt including key cap) |
-   | `discard_key_hint` | Discard key hint (button prompt including key cap) |
-   | `agent_equipment_screen` | Agent equipment screen: header name + selected disc |
-   | `agent_bar` | Agent screen with the agent's name in the header/agent bar |
+   | `lock_key_hint` | Bottom-right `T Lock` / `T Unlock` key hint |
+   | `discard_key_hint` | Bottom-right `R Discard` / `R Remove Discard` key hint |
+   | `agent_name_header` | Agent Details → Base Stats screen: agent name in the AGENT INFO header / agent bar (the Equipment tab does not show the name) |
+   | `agent_equipment_screen` | Agent Details → Equipment tab: disc loadout with a disc selected and its detail preview |
 
-   Optional extras are listed in the tool (`warehouse_selected_locked_discarded`,
-   `warehouse_top_count`, `agent_slot_list`, `equip_replace_button`, `owner_switch_prompt`).
+   Optional extras are listed in the tool: `warehouse_top_count`, `discard_locked_confirm`
+   (popup shown when pressing R on a locked disc — a disc cannot be locked and discarded at the
+   same time), `agent_slot_list`, `equip_replace_button`, `owner_switch_prompt`. Confirmed English
+   UI facts are recorded in [calibration/FINDINGS.md](calibration/FINDINGS.md).
 
 `calibration/captures/` is gitignored — captures never leave your machine unless you copy them.
 The JSON sidecar records the shot id, client geometry, DPI, capture backend, image SHA-256 and

@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using ZZZManager.Calibration;
 using ZZZManager.Core;
 using ZZZManager.Interop;
@@ -10,14 +13,16 @@ namespace ZZZManager.Ui;
 
 /// <summary>
 /// M0 calibration / capture tool. It detects the running game window, captures the client area
-/// into the calibration folder for each checklist shot, previews the layout profile overlay and
-/// optionally runs the PP-OCRv5 recognizer over the profile rectangles of the last capture.
+/// into the calibration folder for each checklist shot, previews (and interactively edits) the
+/// layout profile overlay and optionally runs the PP-OCRv5 recognizer over the profile rectangles
+/// of the last capture.
 /// </summary>
 public sealed class MainForm : Form
 {
     private const int CaptureHotKeyId = 0x5A5A;
     private const string DefaultProcessName = "ZenlessZoneZero";
     private const string CaptureHotKeyText = "Ctrl+Shift+F9";
+    private const string BaseTitle = "ZZZ Manager — Calibration (M0)";
 
     private readonly ScanProfileFile _profiles;
     private readonly string _captureRoot;
@@ -44,6 +49,20 @@ public sealed class MainForm : Form
     private readonly TextBox _ocrBox = new();
     private readonly TextBox _logBox = new();
 
+    // Layout profile editor controls.
+    private readonly ComboBox _targetCombo = new();
+    private readonly NumericUpDown _x1Spin = new();
+    private readonly NumericUpDown _y1Spin = new();
+    private readonly NumericUpDown _x2Spin = new();
+    private readonly NumericUpDown _y2Spin = new();
+    private readonly Label _x1Label = new();
+    private readonly Label _y1Label = new();
+    private readonly Label _x2Label = new();
+    private readonly Label _y2Label = new();
+    private readonly Button _saveProfileButton = new();
+    private readonly Button _reloadProfileButton = new();
+    private readonly Label _dirtyLabel = new();
+
     private PaddleOcrRecognizer? _recognizer;
     private ScanProfile _profile;
     private string _currentImagePath = "";
@@ -51,6 +70,8 @@ public sealed class MainForm : Form
     private bool _busy;
     private bool _ready;
     private bool _syncingSelection;
+    private bool _updatingEditor;
+    private bool _dirty;
 
     public MainForm()
     {
@@ -58,12 +79,12 @@ public sealed class MainForm : Form
         _profiles = ScanProfileFile.Load();
         _profile = _profiles.ResolveRequired(ScanOptions.DefaultProfileName);
 
-        Text = "ZZZ Manager — Calibration (M0)";
+        Text = BaseTitle;
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(1180, 760);
         Size = new Size(1480, 940);
         Font = new Font("Segoe UI", 9f);
-        KeyPreview = true;
+        KeyPreview = false;
 
         BuildLayout();
         _ready = true;
@@ -74,8 +95,9 @@ public sealed class MainForm : Form
         RefreshShotStatuses();
         RefreshWindowStatus(probeBackend: false);
         RefreshOcrStatus();
+        SetDirty(false);
 
-        SelectShot(_currentShotId ?? FirstMissingShotId() ?? CalibrationChecklist.Shots[0].Id);
+        SelectShot(FirstMissingShotId() ?? CalibrationChecklist.Shots[0].Id);
         AppendLog($"Calibration captures folder: {_captureRoot}");
         AppendLog($"Profile file version {_profiles.Version}; {_profiles.Profiles.Count} profile(s).");
     }
@@ -117,23 +139,28 @@ public sealed class MainForm : Form
         left.Controls.Add(BuildShotsGroup(), 0, 2);
         left.Controls.Add(BuildSelectedShotGroup(), 0, 3);
 
-        // ----- Right panel: preview, OCR output, log -----
+        // ----- Right panel: layout editor, preview, OCR output, log -----
         var right = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 3,
+            RowCount = 4,
             Padding = new Padding(8),
             BackColor = SystemColors.Control
         };
         right.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        right.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         right.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        right.RowStyles.Add(new RowStyle(SizeType.Absolute, 190));
-        right.RowStyles.Add(new RowStyle(SizeType.Absolute, 150));
+        right.RowStyles.Add(new RowStyle(SizeType.Absolute, 180));
+        right.RowStyles.Add(new RowStyle(SizeType.Absolute, 130));
         mainSplit.Panel2.Controls.Add(right);
 
+        right.Controls.Add(BuildProfileEditorGroup(), 0, 0);
+
         _preview.Dock = DockStyle.Fill;
-        right.Controls.Add(_preview, 0, 0);
+        _preview.SelectionChanged += OnPreviewSelectionChanged;
+        _preview.GeometryChanged += OnPreviewGeometryChanged;
+        right.Controls.Add(_preview, 0, 1);
 
         var ocrGroup = new GroupBox { Text = "OCR test (selected profile rectangles)", Dock = DockStyle.Fill };
         _ocrBox.Dock = DockStyle.Fill;
@@ -145,7 +172,7 @@ public sealed class MainForm : Form
         _ocrBox.Font = new Font("Consolas", 9f);
         ocrGroup.Controls.Add(_ocrBox);
         ocrGroup.Padding = new Padding(6);
-        right.Controls.Add(ocrGroup, 0, 1);
+        right.Controls.Add(ocrGroup, 0, 2);
 
         var logGroup = new GroupBox { Text = "Log", Dock = DockStyle.Fill };
         _logBox.Dock = DockStyle.Fill;
@@ -156,7 +183,7 @@ public sealed class MainForm : Form
         _logBox.Font = new Font("Consolas", 8.5f);
         logGroup.Controls.Add(_logBox);
         logGroup.Padding = new Padding(6);
-        right.Controls.Add(logGroup, 0, 2);
+        right.Controls.Add(logGroup, 0, 3);
     }
 
     private Control BuildGameGroup()
@@ -190,7 +217,6 @@ public sealed class MainForm : Form
         layout.Controls.Add(MakeLabel("Process:"), 0, 0);
         _processBox.Text = DefaultProcessName;
         _processBox.Dock = DockStyle.Fill;
-        _processBox.Margin = new Padding(3, 3, 3, 3);
         layout.Controls.Add(_processBox, 1, 0);
         _findButton.Text = "Find window";
         _findButton.AutoSize = true;
@@ -210,7 +236,7 @@ public sealed class MainForm : Form
         _bringFrontCheck.AutoSize = true;
         _bringFrontCheck.Anchor = AnchorStyles.Left;
         layout.Controls.Add(_bringFrontCheck, 2, 1);
-        layout.SetColumnSpan(_bringFrontCheck, 2);
+        layout.SetColumnSpan(_bringFrontCheck, 3);
 
         // Row 2: layout profile.
         layout.Controls.Add(MakeLabel("Profile:"), 0, 2);
@@ -366,7 +392,7 @@ public sealed class MainForm : Form
         _ocrButton.Click += (_, _) => _ = RunOcrOnPreviewAsync();
         buttons.Controls.Add(_ocrButton);
 
-        _overlayCheck.Text = "Show profile overlay";
+        _overlayCheck.Text = "Show profile overlay (drag to edit)";
         _overlayCheck.AutoSize = true;
         _overlayCheck.Checked = true;
         _overlayCheck.Margin = new Padding(8, 6, 3, 3);
@@ -397,6 +423,97 @@ public sealed class MainForm : Form
         return group;
     }
 
+    private Control BuildProfileEditorGroup()
+    {
+        var group = new GroupBox
+        {
+            Text = "Layout profile editor",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(8)
+        };
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = 2
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var row = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            WrapContents = true,
+            Margin = new Padding(0)
+        };
+        row.Controls.Add(MakeLabel("Target:"));
+        _targetCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+        _targetCombo.Width = 240;
+        _targetCombo.Margin = new Padding(3, 3, 10, 3);
+        _targetCombo.SelectedIndexChanged += (_, _) => OnTargetComboChanged();
+        row.Controls.Add(_targetCombo);
+
+        AddSpin(row, _x1Label, "X1", _x1Spin);
+        AddSpin(row, _y1Label, "Y1", _y1Spin);
+        AddSpin(row, _x2Label, "X2", _x2Spin);
+        AddSpin(row, _y2Label, "Y2", _y2Spin);
+
+        _saveProfileButton.Text = "Save profile";
+        _saveProfileButton.AutoSize = true;
+        _saveProfileButton.Padding = new Padding(6, 2, 6, 2);
+        _saveProfileButton.Margin = new Padding(10, 1, 3, 1);
+        _saveProfileButton.Click += (_, _) => SaveProfile();
+        row.Controls.Add(_saveProfileButton);
+
+        _reloadProfileButton.Text = "Reload";
+        _reloadProfileButton.AutoSize = true;
+        _reloadProfileButton.Margin = new Padding(3, 1, 3, 1);
+        _reloadProfileButton.Click += (_, _) => ReloadProfile();
+        row.Controls.Add(_reloadProfileButton);
+
+        _dirtyLabel.AutoSize = true;
+        _dirtyLabel.Text = "Saved";
+        _dirtyLabel.Margin = new Padding(8, 6, 3, 3);
+        row.Controls.Add(_dirtyLabel);
+        layout.Controls.Add(row, 0, 0);
+
+        var hint = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.DimGray,
+            Margin = new Padding(3, 4, 3, 0),
+            Text = "Click a rectangle/point in the preview to select it; drag to move, drag a handle to resize; " +
+                "arrow keys nudge (Shift = 10 px). Run OCR on preview to test."
+        };
+        layout.Controls.Add(hint, 0, 1);
+
+        group.Controls.Add(layout);
+        return group;
+    }
+
+    private void AddSpin(FlowLayoutPanel row, Label label, string text, NumericUpDown spin)
+    {
+        label.Text = text;
+        label.AutoSize = true;
+        label.Anchor = AnchorStyles.Left;
+        label.Margin = new Padding(4, 6, 0, 3);
+        row.Controls.Add(label);
+
+        spin.Minimum = 0;
+        spin.Maximum = 10000;
+        spin.Increment = 1;
+        spin.Width = 64;
+        spin.Margin = new Padding(1, 3, 4, 3);
+        spin.ValueChanged += OnEditorValueChanged;
+        row.Controls.Add(spin);
+    }
+
     private static Label MakeLabel(string text)
     {
         return new Label
@@ -421,7 +538,7 @@ public sealed class MainForm : Form
         }
 
         var index = _profileCombo.Items.IndexOf(_profile.Name);
-        _profileCombo.SelectedIndex = index >= 0 ? index : 0;
+        _profileCombo.SelectedIndex = index >= 0 ? index : (_profileCombo.Items.Count > 0 ? 0 : -1);
     }
 
     private void PopulateWindowControls()
@@ -536,6 +653,8 @@ public sealed class MainForm : Form
         }
 
         _profile = resolved;
+        _preview.SetSelection(null, false);
+        PopulateTargets();
         UpdatePreviewProfile();
         AppendLog($"Layout profile selected: {_profile.Name} ({_profile.StandardScreen[0]}×{_profile.StandardScreen[1]}).");
     }
@@ -554,18 +673,338 @@ public sealed class MainForm : Form
     }
 
     // ---------------------------------------------------------------------------------------------
+    // Layout profile editor
+    // ---------------------------------------------------------------------------------------------
+
+    private sealed record EditorTarget(string Key, bool IsPoint)
+    {
+        public override string ToString() => $"{(IsPoint ? "Point" : "Rect")}: {Key}";
+    }
+
+    private EditorTarget? CurrentTarget => _targetCombo.SelectedItem as EditorTarget;
+
+    private void PopulateTargets()
+    {
+        _updatingEditor = true;
+        try
+        {
+            _targetCombo.Items.Clear();
+            foreach (var target in EnumerateTargets(_profile))
+            {
+                _targetCombo.Items.Add(target);
+            }
+
+            _targetCombo.SelectedIndex = -1;
+        }
+        finally
+        {
+            _updatingEditor = false;
+        }
+
+        UpdateEditorFieldsFromSelection();
+    }
+
+    private static IEnumerable<EditorTarget> EnumerateTargets(ScanProfile profile)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var key in profile.OrderedRoiKeys())
+        {
+            if (profile.Rectangles.ContainsKey(key) && seen.Add(key))
+            {
+                yield return new EditorTarget(key, false);
+            }
+        }
+
+        foreach (var key in profile.Rectangles.Keys.Where(key => !seen.Contains(key)).OrderBy(key => key, StringComparer.Ordinal))
+        {
+            seen.Add(key);
+            yield return new EditorTarget(key, false);
+        }
+
+        foreach (var key in profile.Points.Keys.OrderBy(key => key, StringComparer.Ordinal))
+        {
+            yield return new EditorTarget(key, true);
+        }
+    }
+
+    private void OnTargetComboChanged()
+    {
+        if (_updatingEditor)
+        {
+            return;
+        }
+
+        if (_targetCombo.SelectedItem is EditorTarget target)
+        {
+            _preview.SetSelection(target.Key, target.IsPoint);
+        }
+
+        UpdateEditorFieldsFromSelection();
+    }
+
+    private void OnPreviewSelectionChanged(string? key, bool isPoint)
+    {
+        _updatingEditor = true;
+        try
+        {
+            if (key is null)
+            {
+                _targetCombo.SelectedIndex = -1;
+            }
+            else
+            {
+                for (var i = 0; i < _targetCombo.Items.Count; i++)
+                {
+                    if (_targetCombo.Items[i] is EditorTarget target
+                        && target.IsPoint == isPoint
+                        && string.Equals(target.Key, key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _targetCombo.SelectedIndex = i;
+                        break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _updatingEditor = false;
+        }
+
+        UpdateEditorFieldsFromSelection();
+    }
+
+    private void OnPreviewGeometryChanged()
+    {
+        UpdateEditorFieldsFromSelection();
+        SetDirty(true);
+    }
+
+    private void UpdateEditorFieldsFromSelection()
+    {
+        var previous = _updatingEditor;
+        _updatingEditor = true;
+        try
+        {
+            var target = CurrentTarget;
+            var standardScreen = _profile.StandardScreen;
+            _x1Spin.Maximum = standardScreen[0];
+            _x2Spin.Maximum = standardScreen[0];
+            _y1Spin.Maximum = standardScreen[1];
+            _y2Spin.Maximum = standardScreen[1];
+
+            var enabled = target is not null;
+            _x1Spin.Enabled = enabled;
+            _y1Spin.Enabled = enabled;
+            _x2Spin.Enabled = enabled && target is { IsPoint: false };
+            _y2Spin.Enabled = enabled && target is { IsPoint: false };
+            _x1Label.Text = target is { IsPoint: true } ? "X" : "X1";
+            _y1Label.Text = target is { IsPoint: true } ? "Y" : "Y1";
+            _x2Label.Text = "X2";
+            _y2Label.Text = "Y2";
+
+            if (target is null)
+            {
+                _x1Spin.Value = 0;
+                _y1Spin.Value = 0;
+                _x2Spin.Value = 0;
+                _y2Spin.Value = 0;
+                return;
+            }
+
+            if (target.IsPoint && _profile.Points.TryGetValue(target.Key, out var point))
+            {
+                _x1Spin.Value = Math.Clamp(point[0], 0, standardScreen[0]);
+                _y1Spin.Value = Math.Clamp(point[1], 0, standardScreen[1]);
+                _x2Spin.Value = 0;
+                _y2Spin.Value = 0;
+            }
+            else if (!target.IsPoint && _profile.Rectangles.TryGetValue(target.Key, out var rect))
+            {
+                _x1Spin.Value = Math.Clamp(rect[0], 0, standardScreen[0]);
+                _y1Spin.Value = Math.Clamp(rect[1], 0, standardScreen[1]);
+                _x2Spin.Value = Math.Clamp(rect[2], 0, standardScreen[0]);
+                _y2Spin.Value = Math.Clamp(rect[3], 0, standardScreen[1]);
+            }
+        }
+        finally
+        {
+            _updatingEditor = previous;
+        }
+    }
+
+    private void OnEditorValueChanged(object? sender, EventArgs e)
+    {
+        if (_updatingEditor)
+        {
+            return;
+        }
+
+        var target = CurrentTarget;
+        if (target is null)
+        {
+            return;
+        }
+
+        var standardScreen = _profile.StandardScreen;
+        if (target.IsPoint && _profile.Points.TryGetValue(target.Key, out var point))
+        {
+            point[0] = Math.Clamp((int)_x1Spin.Value, 0, standardScreen[0]);
+            point[1] = Math.Clamp((int)_y1Spin.Value, 0, standardScreen[1]);
+        }
+        else if (!target.IsPoint && _profile.Rectangles.TryGetValue(target.Key, out var rect))
+        {
+            var x1 = Math.Clamp((int)_x1Spin.Value, 0, standardScreen[0]);
+            var y1 = Math.Clamp((int)_y1Spin.Value, 0, standardScreen[1]);
+            var x2 = Math.Clamp((int)_x2Spin.Value, 0, standardScreen[0]);
+            var y2 = Math.Clamp((int)_y2Spin.Value, 0, standardScreen[1]);
+            if (x2 <= x1)
+            {
+                x2 = Math.Min(standardScreen[0], x1 + 1);
+            }
+
+            if (y2 <= y1)
+            {
+                y2 = Math.Min(standardScreen[1], y1 + 1);
+            }
+
+            if (x2 <= x1)
+            {
+                x1 = Math.Max(0, x2 - 1);
+            }
+
+            if (y2 <= y1)
+            {
+                y1 = Math.Max(0, y2 - 1);
+            }
+
+            rect[0] = x1;
+            rect[1] = y1;
+            rect[2] = x2;
+            rect[3] = y2;
+
+            var previous = _updatingEditor;
+            _updatingEditor = true;
+            try
+            {
+                if (_x1Spin.Value != x1) _x1Spin.Value = x1;
+                if (_y1Spin.Value != y1) _y1Spin.Value = y1;
+                if (_x2Spin.Value != x2) _x2Spin.Value = x2;
+                if (_y2Spin.Value != y2) _y2Spin.Value = y2;
+            }
+            finally
+            {
+                _updatingEditor = previous;
+            }
+        }
+
+        _preview.Invalidate();
+        SetDirty(true);
+    }
+
+    private void SetDirty(bool dirty)
+    {
+        _dirty = dirty;
+        _dirtyLabel.Text = dirty ? "Unsaved changes" : "Saved";
+        _dirtyLabel.ForeColor = dirty ? Color.FromArgb(190, 90, 0) : Color.FromArgb(0, 110, 60);
+        Text = dirty ? BaseTitle + " *" : BaseTitle;
+    }
+
+    private bool SaveProfile()
+    {
+        try
+        {
+            var options = new JsonSerializerOptions(JsonDefaults.Write)
+            {
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+            };
+            var json = JsonSerializer.Serialize(_profiles, options);
+            // Keep numeric arrays on one line so the profile file stays compact and diff friendly.
+            json = Regex.Replace(
+                json,
+                @"\[\s*(-?\d+(?:\s*,\s*-?\d+)*)\s*\]",
+                match => "[ " + string.Join(", ", match.Groups[1].Value.Split(',').Select(part => part.Trim())) + " ]");
+            json += Environment.NewLine;
+
+            var outputPath = AppPaths.DataFile("scan_profiles.json");
+            var projectDirectory = AppPaths.FindProjectDirectory();
+            var sourcePath = Path.Combine(projectDirectory, "Data", "scan_profiles.json");
+            // Prefer the repository source file so edits survive the next rebuild; the build output copy
+            // is updated as well so the running app and "Reload" see the new data.
+            var target = File.Exists(sourcePath) ? sourcePath : outputPath;
+            WriteAllTextAtomic(target, json);
+            if (!string.Equals(Path.GetFullPath(target), Path.GetFullPath(outputPath), StringComparison.OrdinalIgnoreCase))
+            {
+                WriteAllTextAtomic(outputPath, json);
+            }
+
+            SetDirty(false);
+            AppendLog($"Layout profile saved: {target}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Saving the layout profile failed: {ex.GetType().Name}: {ex.Message}");
+            MessageBox.Show(this, $"Could not save scan_profiles.json:\n{ex.Message}", "Save failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
+        }
+    }
+
+    private static void WriteAllTextAtomic(string path, string text)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+        var temp = path + ".tmp";
+        File.WriteAllText(temp, text, new UTF8Encoding(false));
+        File.Move(temp, path, overwrite: true);
+    }
+
+    private void ReloadProfile()
+    {
+        if (_dirty)
+        {
+            var answer = MessageBox.Show(
+                this,
+                "Discard unsaved layout profile changes and reload Data\\scan_profiles.json from disk?",
+                "Reload profile",
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Question);
+            if (answer != DialogResult.OK)
+            {
+                return;
+            }
+        }
+
+        try
+        {
+            var fresh = ScanProfileFile.Load();
+            if (fresh.Profiles.Count == 0)
+            {
+                throw new InvalidDataException("scan_profiles.json does not contain any profiles.");
+            }
+
+            var currentName = _profile.Name;
+            _profiles.Version = fresh.Version;
+            _profiles.Profiles.Clear();
+            _profiles.Profiles.AddRange(fresh.Profiles);
+            _profile = _profiles.Find(currentName) ?? _profiles.Profiles[0];
+            _preview.SetSelection(null, false);
+            PopulateProfiles();
+            SetDirty(false);
+            AppendLog("Layout profile reloaded from disk.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Reloading the layout profile failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Shot selection / preview
     // ---------------------------------------------------------------------------------------------
 
     private void SelectShot(string shotId)
     {
         var shot = CalibrationChecklist.Find(shotId);
-        if (shot is null)
-        {
-            return;
-        }
-
-        if (_syncingSelection)
+        if (shot is null || _syncingSelection)
         {
             return;
         }
@@ -913,6 +1352,26 @@ public sealed class MainForm : Form
         base.WndProc(ref m);
     }
 
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (_dirty)
+        {
+            var result = MessageBox.Show(
+                this,
+                "Save changes to the layout profile (Data\\scan_profiles.json)?",
+                "Unsaved profile changes",
+                MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Question);
+            if (result == DialogResult.Cancel || (result == DialogResult.Yes && !SaveProfile()))
+            {
+                e.Cancel = true;
+                return;
+            }
+        }
+
+        base.OnFormClosing(e);
+    }
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         _recognizer?.Dispose();
@@ -921,19 +1380,40 @@ public sealed class MainForm : Form
         base.OnFormClosed(e);
     }
 
+    /// <summary>
+    /// Preview of the last capture with the layout profile overlay. Rectangles and points can be
+    /// selected, dragged (moved) and resized through handles; arrow keys nudge the selection.
+    /// </summary>
     private sealed class PreviewPanel : Control
     {
+        private static readonly string[] GridDriverKeys =
+            ["driveDiscOffset", "driveDiscStep", "selectionTileCenterOffset", "statBackgroundOffset"];
+
         private Bitmap? _image;
         private ScanProfile? _profile;
-        private bool _overlay;
+        private bool _overlay = true;
         private string _placeholder = "No capture yet. Select a shot and capture with Ctrl+Shift+F9.";
+        private string? _selectedKey;
+        private bool _selectedIsPoint;
+
+        private bool _dragging;
+        private string? _dragKey;
+        private bool _dragIsPoint;
+        private int _dragHandle = -1;
+        private Point _dragStartClient;
+        private int[]? _dragOriginal;
+
+        public event Action<string?, bool>? SelectionChanged;
+        public event Action? GeometryChanged;
 
         public PreviewPanel()
         {
             SetStyle(
                 ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
-                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw,
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                ControlStyles.Selectable,
                 true);
+            TabStop = true;
             BackColor = Color.FromArgb(24, 24, 28);
             Dock = DockStyle.Fill;
         }
@@ -942,11 +1422,17 @@ public sealed class MainForm : Form
         {
             _image?.Dispose();
             _image = image;
+            CancelDrag();
             Invalidate();
         }
 
         public void SetProfile(ScanProfile? profile)
         {
+            if (!ReferenceEquals(_profile, profile))
+            {
+                CancelDrag();
+            }
+
             _profile = profile;
             Invalidate();
         }
@@ -954,6 +1440,11 @@ public sealed class MainForm : Form
         public void SetOverlay(bool overlay)
         {
             _overlay = overlay;
+            if (!overlay)
+            {
+                CancelDrag();
+            }
+
             Invalidate();
         }
 
@@ -962,6 +1453,23 @@ public sealed class MainForm : Form
             _placeholder = text;
             Invalidate();
         }
+
+        public void SetSelection(string? key, bool isPoint)
+        {
+            if (string.Equals(_selectedKey, key, StringComparison.Ordinal) && _selectedIsPoint == isPoint)
+            {
+                return;
+            }
+
+            _selectedKey = key;
+            _selectedIsPoint = isPoint && key is not null;
+            CancelDrag();
+            Invalidate();
+        }
+
+        private Rectangle Fit => _image is null ? Rectangle.Empty : FitRectangle(ClientRectangle, _image.Size, 8);
+
+        // ----- Painting ------------------------------------------------------------------
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -979,13 +1487,13 @@ public sealed class MainForm : Form
                 return;
             }
 
-            var fit = FitRectangle(ClientRectangle, _image.Size, 8);
+            var fit = Fit;
             graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
             graphics.PixelOffsetMode = PixelOffsetMode.Half;
             graphics.DrawImage(_image, fit);
             if (_overlay && _profile is not null)
             {
-                LayoutOverlayRenderer.Draw(graphics, fit, _profile);
+                LayoutOverlayRenderer.Draw(graphics, fit, _profile, _selectedKey, _selectedIsPoint);
             }
 
             using var border = new Pen(Color.FromArgb(120, 120, 132), 1f);
@@ -1002,6 +1510,450 @@ public sealed class MainForm : Form
             var x = bounds.X + ((bounds.Width - width) / 2);
             var y = bounds.Y + ((bounds.Height - height) / 2);
             return new Rectangle(x, y, width, height);
+        }
+
+        // ----- Hit testing ---------------------------------------------------------------
+
+        private PointF ToProfile(Point client)
+        {
+            var fit = Fit;
+            var standardScreen = _profile!.StandardScreen;
+            return new PointF(
+                (client.X - fit.X) / (float)fit.Width * standardScreen[0],
+                (client.Y - fit.Y) / (float)fit.Height * standardScreen[1]);
+        }
+
+        private (string? Key, bool IsPoint) HitTest(Point client)
+        {
+            if (_profile is null || _image is null || !_overlay)
+            {
+                return (null, false);
+            }
+
+            var fit = Fit;
+            var scaleX = fit.Width / (float)_profile.StandardScreen[0];
+            var scaleY = fit.Height / (float)_profile.StandardScreen[1];
+
+            string? bestRect = null;
+            var bestArea = float.MaxValue;
+            foreach (var (key, rect) in _profile.Rectangles)
+            {
+                var x = fit.X + (rect[0] * scaleX);
+                var y = fit.Y + (rect[1] * scaleY);
+                var width = (rect[2] - rect[0]) * scaleX;
+                var height = (rect[3] - rect[1]) * scaleY;
+                var bounds = RectangleF.FromLTRB(x - 3f, y - 3f, x + width + 3f, y + height + 3f);
+                if (!bounds.Contains(client))
+                {
+                    continue;
+                }
+
+                var area = width * height;
+                if (area < bestArea)
+                {
+                    bestArea = area;
+                    bestRect = key;
+                }
+            }
+
+            if (bestRect is not null)
+            {
+                return (bestRect, false);
+            }
+
+            string? bestPoint = null;
+            var bestDistance = 9f;
+            foreach (var (key, point) in _profile.Points)
+            {
+                if (GridDriverKeys.Contains(key))
+                {
+                    continue;
+                }
+
+                var x = fit.X + (point[0] * scaleX);
+                var y = fit.Y + (point[1] * scaleY);
+                var distance = MathF.Sqrt(((x - client.X) * (x - client.X)) + ((y - client.Y) * (y - client.Y)));
+                if (distance <= bestDistance)
+                {
+                    bestDistance = distance;
+                    bestPoint = key;
+                }
+            }
+
+            return bestPoint is not null ? (bestPoint, true) : (null, false);
+        }
+
+        /// <summary>
+        /// Returns the handle index (0 NW, 1 N, 2 NE, 3 E, 4 SE, 5 S, 6 SW, 7 W) under the mouse
+        /// for the selected rectangle, or -1.
+        /// </summary>
+        private int HandleHit(Point client)
+        {
+            if (_profile is null || _image is null || _overlay || _selectedKey is null || _selectedIsPoint)
+            {
+                return -1;
+            }
+
+            if (!_overlay || !_profile.Rectangles.TryGetValue(_selectedKey, out var rect))
+            {
+                return -1;
+            }
+
+            var fit = Fit;
+            var scaleX = fit.Width / (float)_profile.StandardScreen[0];
+            var scaleY = fit.Height / (float)_profile.StandardScreen[1];
+            var x1 = fit.X + (rect[0] * scaleX);
+            var y1 = fit.Y + (rect[1] * scaleY);
+            var x2 = fit.X + (rect[2] * scaleX);
+            var y2 = fit.Y + (rect[3] * scaleY);
+            var midX = (x1 + x2) / 2f;
+            var midY = (y1 + y2) / 2f;
+            (float X, float Y)[] handles =
+            [
+                (x1, y1), (midX, y1), (x2, y1), (x2, midY),
+                (x2, y2), (midX, y2), (x1, y2), (x1, midY)
+            ];
+
+            var best = -1;
+            var bestDistance = LayoutOverlayRenderer.HandleSize; // half-size hit radius (8 px)
+            for (var i = 0; i < handles.Length; i++)
+            {
+                var dx = handles[i].X - client.X;
+                var dy = handles[i].Y - client.Y;
+                var distance = MathF.Sqrt((dx * dx) + (dy * dy));
+                if (distance <= bestDistance)
+                {
+                    bestDistance = distance;
+                    best = i;
+                }
+            }
+
+            return best;
+        }
+
+        // ----- Mouse / keyboard editing --------------------------------------------------
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left || _image is null || _profile is null || !_overlay)
+            {
+                return;
+            }
+
+            Focus();
+
+            if (_selectedKey is not null && !_selectedIsPoint)
+            {
+                var handle = HandleHit(e.Location);
+                if (handle >= 0)
+                {
+                    BeginDrag(e.Location, _selectedKey, false, handle);
+                    return;
+                }
+            }
+
+            var (key, isPoint) = HitTest(e.Location);
+            if (key is null)
+            {
+                if (_selectedKey is not null)
+                {
+                    _selectedKey = null;
+                    _selectedIsPoint = false;
+                    Invalidate();
+                    SelectionChanged?.Invoke(null, false);
+                }
+
+                return;
+            }
+
+            if (!string.Equals(key, _selectedKey, StringComparison.Ordinal) || isPoint != _selectedIsPoint)
+            {
+                _selectedKey = key;
+                _selectedIsPoint = isPoint;
+                Invalidate();
+                SelectionChanged?.Invoke(key, isPoint);
+            }
+
+            BeginDrag(e.Location, key, isPoint, -1);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_dragging)
+            {
+                ApplyDrag(e.Location);
+                return;
+            }
+
+            UpdateCursor(e.Location);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left && _dragging)
+            {
+                EndDrag();
+                UpdateCursor(e.Location);
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (!_dragging)
+            {
+                Cursor = Cursors.Default;
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (_image is null || _profile is null || !_overlay || _selectedKey is null)
+            {
+                return;
+            }
+
+            var step = e.Shift ? 10 : 1;
+            switch (e.KeyCode)
+            {
+                case Keys.Left:
+                    Nudge(-step, 0);
+                    e.Handled = true;
+                    break;
+                case Keys.Right:
+                    Nudge(step, 0);
+                    e.Handled = true;
+                    break;
+                case Keys.Up:
+                    Nudge(0, -step);
+                    e.Handled = true;
+                    break;
+                case Keys.Down:
+                    Nudge(0, step);
+                    e.Handled = true;
+                    break;
+            }
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            var code = keyData & Keys.KeyCode;
+            return code is Keys.Left or Keys.Right or Keys.Up or Keys.Down || base.IsInputKey(keyData);
+        }
+
+        private void UpdateCursor(Point client)
+        {
+            if (_image is null || _profile is null || !_overlay)
+            {
+                Cursor = Cursors.Default;
+                return;
+            }
+
+            if (_selectedKey is not null && !_selectedIsPoint)
+            {
+                var handle = HandleHit(client);
+                if (handle >= 0)
+                {
+                    Cursor = handle switch
+                    {
+                        0 or 4 => Cursors.SizeNWSE,
+                        2 or 6 => Cursors.SizeNESW,
+                        1 or 5 => Cursors.SizeNS,
+                        _ => Cursors.SizeWE
+                    };
+                    return;
+                }
+            }
+
+            var (key, _) = HitTest(client);
+            Cursor = key is null ? Cursors.Default : Cursors.SizeAll;
+        }
+
+        private void BeginDrag(Point client, string key, bool isPoint, int handle)
+        {
+            if (_profile is null)
+            {
+                return;
+            }
+
+            int[]? original = null;
+            if (isPoint)
+            {
+                if (_profile.Points.TryGetValue(key, out var point))
+                {
+                    original = [point[0], point[1]];
+                }
+            }
+            else if (_profile.Rectangles.TryGetValue(key, out var rect))
+            {
+                original = [rect[0], rect[1], rect[2], rect[3]];
+            }
+
+            if (original is null)
+            {
+                return;
+            }
+
+            _dragging = true;
+            _dragKey = key;
+            _dragIsPoint = isPoint;
+            _dragHandle = isPoint ? -1 : handle;
+            _dragStartClient = client;
+            _dragOriginal = original;
+            Capture = true;
+        }
+
+        private void EndDrag()
+        {
+            _dragging = false;
+            _dragKey = null;
+            _dragOriginal = null;
+            _dragHandle = -1;
+            if (Capture)
+            {
+                Capture = false;
+            }
+        }
+
+        private void CancelDrag()
+        {
+            if (_dragging)
+            {
+                EndDrag();
+            }
+        }
+
+        private void ApplyDrag(Point client)
+        {
+            if (!_dragging || _profile is null || _dragKey is null || _dragOriginal is null)
+            {
+                return;
+            }
+
+            var fit = Fit;
+            var standardWidth = _profile.StandardScreen[0];
+            var standardHeight = _profile.StandardScreen[1];
+            var scaleX = fit.Width / (float)standardWidth;
+            var scaleY = fit.Height / (float)standardHeight;
+            var deltaX = (int)Math.Round((client.X - _dragStartClient.X) / scaleX);
+            var deltaY = (int)Math.Round((client.Y - _dragStartClient.Y) / scaleY);
+
+            if (_dragIsPoint)
+            {
+                if (!_profile.Points.TryGetValue(_dragKey, out var point))
+                {
+                    return;
+                }
+
+                point[0] = Math.Clamp(_dragOriginal[0] + deltaX, 0, standardWidth);
+                point[1] = Math.Clamp(_dragOriginal[1] + deltaY, 0, standardHeight);
+                NotifyGeometryChanged();
+                return;
+            }
+
+            if (!_profile.Rectangles.TryGetValue(_dragKey, out var rect))
+            {
+                return;
+            }
+
+            if (_dragHandle < 0)
+            {
+                var width = _dragOriginal[2] - _dragOriginal[0];
+                var height = _dragOriginal[3] - _dragOriginal[1];
+                var x1 = Math.Clamp(_dragOriginal[0] + deltaX, 0, Math.Max(0, standardWidth - width));
+                var y1 = Math.Clamp(_dragOriginal[1] + deltaY, 0, Math.Max(0, standardHeight - height));
+                rect[0] = x1;
+                rect[1] = y1;
+                rect[2] = x1 + width;
+                rect[3] = y1 + height;
+            }
+            else
+            {
+                const int minimumSize = 8;
+                var x1 = _dragOriginal[0];
+                var y1 = _dragOriginal[1];
+                var x2 = _dragOriginal[2];
+                var y2 = _dragOriginal[3];
+                var left = _dragHandle is 0 or 6 or 7;
+                var right = _dragHandle is 2 or 3 or 4;
+                var top = _dragHandle is 0 or 1 or 2;
+                var bottom = _dragHandle is 4 or 5 or 6;
+                if (left)
+                {
+                    x1 = Math.Clamp(x1 + deltaX, 0, x2 - minimumSize);
+                }
+
+                if (right)
+                {
+                    x2 = Math.Clamp(x2 + deltaX, x1 + minimumSize, standardWidth);
+                }
+
+                if (top)
+                {
+                    y1 = Math.Clamp(y1 + deltaY, 0, y2 - minimumSize);
+                }
+
+                if (bottom)
+                {
+                    y2 = Math.Clamp(y2 + deltaY, y1 + minimumSize, standardHeight);
+                }
+
+                rect[0] = x1;
+                rect[1] = y1;
+                rect[2] = x2;
+                rect[3] = y2;
+            }
+
+            NotifyGeometryChanged();
+        }
+
+        private void Nudge(int deltaX, int deltaY)
+        {
+            if (_profile is null || _selectedKey is null)
+            {
+                return;
+            }
+
+            var standardWidth = _profile.StandardScreen[0];
+            var standardHeight = _profile.StandardScreen[1];
+            if (_selectedIsPoint)
+            {
+                if (!_profile.Points.TryGetValue(_selectedKey, out var point))
+                {
+                    return;
+                }
+
+                point[0] = Math.Clamp(point[0] + deltaX, 0, standardWidth);
+                point[1] = Math.Clamp(point[1] + deltaY, 0, standardHeight);
+            }
+            else
+            {
+                if (!_profile.Rectangles.TryGetValue(_selectedKey, out var rect))
+                {
+                    return;
+                }
+
+                var width = rect[2] - rect[0];
+                var height = rect[3] - rect[1];
+                var x1 = Math.Clamp(rect[0] + deltaX, 0, Math.Max(0, standardWidth - width));
+                var y1 = Math.Clamp(rect[1] + deltaY, 0, Math.Max(0, standardHeight - height));
+                rect[0] = x1;
+                rect[1] = y1;
+                rect[2] = x1 + width;
+                rect[3] = y1 + height;
+            }
+
+            NotifyGeometryChanged();
+        }
+
+        private void NotifyGeometryChanged()
+        {
+            Invalidate();
+            GeometryChanged?.Invoke();
         }
     }
 }

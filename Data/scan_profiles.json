@@ -39,7 +39,7 @@
         "requiredStableFrames": 2,
         "pollMilliseconds": 250,
         "warehousePreflight": {
-          "warehouseTitle": "Drive Discs",
+          "warehouseTitle": "Drive Disc Storage",
           "requiredStableFrames": 2,
           "pollMilliseconds": 250,
           "exactTitleMinimumConfidence": 0.55,
@@ -96,7 +96,7 @@
         "statRowBackground": [255, 22, 22, 22]
       },
       "rectangles": {
-        "inventoryCount": [70, 120, 335, 160],
+        "inventoryCount": [70, 114, 470, 162],
         "listGridRect": [96, 208, 1312, 892],
         "rowAlignProbeRect": [100, 300, 1298, 860],
         "detailPanel": [1400, 258, 1850, 775],
