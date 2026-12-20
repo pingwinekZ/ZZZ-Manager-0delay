@@ -1589,12 +1589,12 @@ public sealed class MainForm : Form
         /// </summary>
         private int HandleHit(Point client)
         {
-            if (_profile is null || _image is null || _overlay || _selectedKey is null || _selectedIsPoint)
+            if (_profile is null || _image is null || !_overlay || _selectedKey is null || _selectedIsPoint)
             {
                 return -1;
             }
 
-            if (!_overlay || !_profile.Rectangles.TryGetValue(_selectedKey, out var rect))
+            if (!_profile.Rectangles.TryGetValue(_selectedKey, out var rect))
             {
                 return -1;
             }
