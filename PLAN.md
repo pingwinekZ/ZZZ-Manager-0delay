@@ -52,6 +52,11 @@ Out of scope:
 
 ## 4. Architecture
 
+Stack: C# WinForms, x64, targeting `net10.0-windows`. .NET SDK 10.0.405 is installed at
+`C:\Users\endmin\.dotnet` and that directory is first on the system PATH (ahead of the runtime-only
+`C:\Program Files\dotnet`), so `dotnet` resolves to the SDK. The user-local install carries the .NET
+10 / WindowsDesktop 10.0.16 runtimes only; no .NET 8 runtime there.
+
 ```
 ZZZ Packet Capture 0delay
   ws://127.0.0.1:23313/ws  ── ZOD snapshots ──►  ZZZ Manager (context only)
@@ -237,7 +242,7 @@ after each key.
 
 | Phase | Deliverable |
 |---|---|
-| M0 | Install .NET 8 SDK; clone/fork `ZZZ-Scanner.Next` into `D:\AI\projects\ZZZ-Manager`; remove Chinese/optimizer/Helper/export parts; obtain PP-OCRv5 model; build calibration/capture tool. User captures 1920×1080 English screenshots: storage + selected disc (locked/unlocked, discarded/not), agent equipment screen with header name and selected disc, lock/discard key hints. |
+| M0 | Clone/fork `ZZZ-Scanner.Next` into `D:\AI\projects\ZZZ-Manager`, retarget/verify build on `net10.0-windows` with the installed SDK 10.0.405; remove Chinese/optimizer/Helper/export parts; obtain PP-OCRv5 model; build calibration/capture tool. User captures 1920×1080 English screenshots: storage + selected disc (locked/unlocked, discarded/not), agent equipment screen with header name and selected disc, lock/discard key hints. |
 | M1 | DTOs, validation, upgrade-value tables, matcher; loopback HTTP server (CORS/origin policy, health/status/result, 202 jobs, error codes); job queue/state machine; in-app test client; unit tests; dry-run plumbing. |
 | M2 | English warehouse scan: detail panel OCR, lock/discard state, ZOD-style fingerprint match, verify-only report; live feed client for context. |
 | M3 | `T`/`R` executor with post-press verification; `/lock` and `/dismantle` work end to end; tested from the site's Disc management page. |
@@ -258,8 +263,9 @@ after each key.
 
 ## 11. Immediate next steps (M0)
 
-1. Install .NET 8 SDK (runtimes 8.0.34 / 10.0.16 are present; no SDK).
-2. Clone `ZztIsolation/ZZZ-Scanner.Next` into `D:\AI\projects\ZZZ-Manager` and initialize the fork.
-3. Fetch the PP-OCRv5 ONNX model from its official release.
-4. Strip the fork to the capture/OCR/navigation/preflight foundation.
-5. Build the calibration capture tool and hand it to the user for the 1920×1080 English screenshots.
+1. SDK 10.0.405 is installed and on PATH (done). Clone `ZztIsolation/ZZZ-Scanner.Next` into
+   `D:\AI\projects\ZZZ-Manager` and initialize the fork; confirm it builds on `net10.0-windows`
+   (retarget from net8.0 if needed).
+2. Fetch the PP-OCRv5 ONNX model from its official release.
+3. Strip the fork to the capture/OCR/navigation/preflight foundation.
+4. Build the calibration capture tool and hand it to the user for the 1920×1080 English screenshots.
