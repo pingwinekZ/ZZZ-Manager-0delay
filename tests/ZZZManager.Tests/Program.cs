@@ -1,9 +1,11 @@
+using System.Drawing;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using ZZZManager.Core;
+using ZZZManager.Scanning;
 using ZZZManager.Server;
 
 internal static class Program
@@ -21,6 +23,16 @@ internal static class Program
         Run("stat tables: main stat expected values", TestMainStatValues);
         Run("matcher: fingerprint and substat matching", TestMatcher);
         Run("matcher: duplicate tie-breaking", TestDuplicateTieBreaking);
+        Run("panel: English OCR panel -> fingerprint", () => TestPanelInterpretation(catalogs));
+        Run("probe: lock/discard/rarity pixel state", () => TestStateProbe(catalogs));
+        Run("scroll: row shift decision", TestRowMotion);
+        Run("scroll: edge-safe warehouse walk plan", TestWalkPlan);
+        Run("scroll: scrollbar thumb probe and motion decisions", TestScrollbarProbeAndMotion);
+        Run("scan: dense panel-change probe", TestPanelChangeProbe);
+        Run("scroll: full warehouse walk coverage and edge safety", TestWalkCoverage);
+        Run("zod: live feed snapshot parsing and context", () => TestZodModels(catalogs));
+        Run("verify: scan result -> instruction status", () => TestWarehouseVerifier(catalogs));
+        await RunAsync("verify: executor caches the scan per job", () => TestVerifyExecutor(catalogs));
         Run("json: wire shapes and snake_case statuses", TestWireJson);
         Run("settings: origin policy", TestOriginPolicy);
 
@@ -563,6 +575,918 @@ internal static class Program
         // No match -> null.
         var none = DiscMatcher.SelectCandidate(new[] { Observed(MakeDisc("other", mainStatKey: "atk_")) }, x => x, dto, DiscActionIntent.Lock);
         AssertEqual<ObservedDisc?>(null, none, "no candidate");
+    }
+
+    private static ParsedDiscPanel ParsePanel(IDictionary<string, string> values)
+    {
+        return DiscPanelText.ParsePanel(key => values.TryGetValue(key, out var value) ? value : null);
+    }
+
+    private static ParsedDiscPanel SamplePanel()
+    {
+        return ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Monument of the Star [1]",
+            ["level"] = "Lv. 15/15",
+            ["mainStat"] = "HP",
+            ["mainStatValue"] = "2,200",
+            ["subStat1"] = "ATK+1",
+            ["subStatValue1"] = "38",
+            ["subStat2"] = "DEF +2",
+            ["subStatValue2"] = "14.4%",
+            ["subStat3"] = "CRIT Rate",
+            ["subStatValue3"] = "2.4%",
+            ["subStat4"] = "ATK +1",
+            ["subStatValue4"] = "6%",
+        });
+    }
+
+    private static void TestPanelInterpretation(GameCatalogs catalogs)
+    {
+        // Real OCR text from calibration capture (unlocked Monument of the Star [1]).
+        var result = DiscPanelInterpreter.Interpret(catalogs, SamplePanel(), "S");
+        AssertTrue(result.IsReadable, $"sample panel readable: {result.ProblemSummary}");
+        var disc = result.Disc!;
+        AssertEqual("MonumentOfTheStar", disc.SetKey, "set key");
+        AssertEqual("1", disc.SlotKey, "slot");
+        AssertEqual("S", disc.Rarity, "rarity");
+        AssertEqual(15, disc.Level, "level");
+        AssertEqual("hp", disc.MainStatKey, "main stat");
+        AssertEqual(4, disc.Substats.Count, "substat count");
+        AssertEqual("atk", disc.Substats[0].Key, "sub1 key");
+        AssertEqual(2, disc.Substats[0].Upgrades, "ATK 38 -> 2 rolls (+1 counter)");
+        AssertEqual("def_", disc.Substats[1].Key, "sub2 key");
+        AssertEqual(3, disc.Substats[1].Upgrades, "DEF 14.4% -> 3 rolls (+2 counter)");
+        AssertEqual("crit_", disc.Substats[2].Key, "sub3 key");
+        AssertEqual(1, disc.Substats[2].Upgrades, "CRIT Rate 2.4% -> 1 roll");
+        AssertEqual("atk_", disc.Substats[3].Key, "sub4 key");
+        AssertEqual(2, disc.Substats[3].Upgrades, "ATK 6% -> 2 rolls (+1 counter)");
+
+        var expected = new DiscDto
+        {
+            Id = "m1",
+            SetKey = "MonumentOfTheStar",
+            SlotKey = "1",
+            Rarity = "S",
+            Level = 15,
+            MainStatKey = "hp",
+            Substats = new()
+            {
+                Sub("crit_", 1), Sub("atk_", 2), Sub("def_", 3), Sub("atk", 2),
+            },
+        };
+        AssertTrue(DiscMatcher.Matches(expected, disc), "observed panel matches the ZOD-style fingerprint");
+
+        // Real OCR text from calibration capture (locked Bloodwing Nocturne [1]).
+        var bloodwing = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Bloodwing Nocturne [1]",
+            ["level"] = "Lv. 15/15",
+            ["mainStat"] = "HP",
+            ["mainStatValue"] = "2,200",
+            ["subStat1"] = "PEN +3",
+            ["subStatValue1"] = "36",
+            ["subStat2"] = "CRIT DMG",
+            ["subStatValue2"] = "4.8%",
+            ["subStat3"] = "CRIT Rate",
+            ["subStatValue3"] = "2.4%",
+            ["subStat4"] = "ATK +2",
+            ["subStatValue4"] = "57",
+        }), "S");
+        AssertTrue(bloodwing.IsReadable, $"bloodwing readable: {bloodwing.ProblemSummary}");
+        AssertEqual("BloodwingNocturne", bloodwing.Disc!.SetKey, "bloodwing set");
+        AssertEqual(4, bloodwing.Disc!.Substats[0].Upgrades, "PEN 36 -> 4 rolls (+3 counter)");
+        AssertEqual(1, bloodwing.Disc!.Substats[1].Upgrades, "CRIT DMG 4.8% -> 1");
+        AssertEqual(3, bloodwing.Disc!.Substats[3].Upgrades, "ATK 57 -> 3");
+
+        // Real OCR text from capture 20261221-114151-829 (Bloodwing Nocturne [2]): the title's
+        // set name OCR'd with an extra 'o' ("Bloodwingo").
+        var fuzzySet = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Bloodwingo Nocturne [2]",
+            ["level"] = "Lv. 15/15",
+            ["mainStat"] = "ATK",
+            ["mainStatValue"] = "316",
+            ["subStat1"] = "ATK+1",
+            ["subStatValue1"] = "6%",
+            ["subStat2"] = "DEF+1",
+            ["subStatValue2"] = "9.6%",
+            ["subStat3"] = "CRIT Rate +1",
+            ["subStatValue3"] = "4.8%",
+            ["subStat4"] = "DEF+1",
+            ["subStatValue4"] = "30",
+        }), "S");
+        AssertTrue(fuzzySet.IsReadable, $"OCR-typo set readable: {fuzzySet.ProblemSummary}");
+        AssertEqual("BloodwingNocturne", fuzzySet.Disc!.SetKey, "fuzzy set resolved");
+        AssertEqual("2", fuzzySet.Disc!.SlotKey, "fuzzy title slot");
+        AssertEqual("atk", fuzzySet.Disc!.MainStatKey, "ATK main");
+        AssertEqual(4, fuzzySet.Disc!.Substats.Count, "fuzzy set substat count");
+
+        // Real OCR text from capture 20261221-114212-213 (Bloodwing Nocturne [1], level 0):
+        // the main stat value OCR'd with a leading full-width colon ("：550") and level as
+        // "Lv.00/15".
+        var noisyValue = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Bloodwing Nocturne [1]",
+            ["level"] = "Lv.00/15",
+            ["mainStat"] = "HP",
+            ["mainStatValue"] = "\uFF1A550",
+            ["subStat1"] = "ATK",
+            ["subStatValue1"] = "3%",
+            ["subStat2"] = "DEF",
+            ["subStatValue2"] = "15",
+            ["subStat3"] = "HP",
+            ["subStatValue3"] = "3%",
+            ["subStat4"] = "Set Effect",
+            ["subStatValue4"] = "",
+        }), "S");
+        AssertTrue(noisyValue.IsReadable, $"noisy-value panel readable: {noisyValue.ProblemSummary}");
+        AssertEqual("hp", noisyValue.Disc!.MainStatKey, "slot 1 HP -> flat hp");
+        AssertEqual(0, noisyValue.Disc!.Level, "Lv.00/15 -> level 0");
+        AssertEqual(3, noisyValue.Disc!.Substats.Count, "level-0 panel substat count");
+
+        // If the main stat value really is unreadable, the slot disambiguates the label but the
+        // panel must still fail closed on the value.
+        var badMainValue = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Bloodwing Nocturne [1]",
+            ["level"] = "Lv.00/15",
+            ["mainStat"] = "HP",
+            ["mainStatValue"] = "abc",
+            ["subStat1"] = "ATK",
+            ["subStatValue1"] = "3%",
+            ["subStat2"] = "DEF",
+            ["subStatValue2"] = "15",
+            ["subStat3"] = "HP",
+            ["subStatValue3"] = "3%",
+            ["subStat4"] = "Set Effect",
+            ["subStatValue4"] = "",
+        }), "S");
+        AssertTrue(!badMainValue.IsReadable, "unreadable main stat value stays unreadable");
+        AssertContains(badMainValue.ProblemSummary, "main stat value", "main stat value problem");
+        AssertTrue(!badMainValue.ProblemSummary.Contains("unknown main stat", StringComparison.OrdinalIgnoreCase),
+            "slot disambiguates HP before value validation");
+
+        // Conservative fuzzy set matching: one-edit OCR slips resolve, distant/unknown names do not.
+        AssertEqual("BloodwingNocturne", DiscPanelInterpreter.ResolveSetKey(catalogs, "Bloodwingo Nocturne"), "fuzzy insertion");
+        AssertEqual("WoodpeckerElectro", DiscPanelInterpreter.ResolveSetKey(catalogs, "Woodpecker Electra"), "fuzzy substitution");
+        AssertEqual<string?>(null, DiscPanelInterpreter.ResolveSetKey(catalogs, "Totally Fake Set"), "far set stays unknown");
+        AssertEqual<string?>(null, DiscPanelInterpreter.ResolveSetKey(catalogs, "Bloodwing Noc"), "shortened far set stays unknown");
+
+        // Level-0 disc with three substats and the Set Effect heading in the fourth row.
+        var level0 = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Yunkui Tales [1]",
+            ["level"] = "Lv. 0/15",
+            ["mainStat"] = "HP",
+            ["mainStatValue"] = "550",
+            ["subStat1"] = "ATK",
+            ["subStatValue1"] = "19",
+            ["subStat2"] = "DEF",
+            ["subStatValue2"] = "15",
+            ["subStat3"] = "CRIT Rate",
+            ["subStatValue3"] = "2.4%",
+            ["subStat4"] = "et Effect",
+            ["subStatValue4"] = "",
+        }), "S");
+        AssertTrue(level0.IsReadable, $"level-0 3-substat panel readable: {level0.ProblemSummary}");
+        AssertEqual(3, level0.Disc!.Substats.Count, "level-0 substat count");
+
+        // Fail-closed checks.
+        var counterMismatch = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Monument of the Star [1]",
+            ["level"] = "Lv. 15/15",
+            ["mainStat"] = "HP",
+            ["mainStatValue"] = "2,200",
+            ["subStat1"] = "ATK +1",
+            ["subStatValue1"] = "57",
+            ["subStat2"] = "DEF +2",
+            ["subStatValue2"] = "14.4%",
+            ["subStat3"] = "CRIT Rate",
+            ["subStatValue3"] = "2.4%",
+            ["subStat4"] = "ATK +1",
+            ["subStatValue4"] = "6%",
+        }), "S");
+        AssertTrue(!counterMismatch.IsReadable, "counter mismatch rejected");
+        AssertContains(counterMismatch.ProblemSummary, "shows +1", "counter mismatch problem");
+
+        var unknownSet = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Totally Fake Set [1]",
+            ["level"] = "Lv. 15/15",
+            ["mainStat"] = "HP",
+            ["mainStatValue"] = "2,200",
+            ["subStat1"] = "ATK +1",
+            ["subStatValue1"] = "38",
+            ["subStat2"] = "DEF +2",
+            ["subStatValue2"] = "14.4%",
+            ["subStat3"] = "CRIT Rate",
+            ["subStatValue3"] = "2.4%",
+            ["subStat4"] = "ATK +1",
+            ["subStatValue4"] = "6%",
+        }), "S");
+        AssertContains(unknownSet.ProblemSummary, "unknown disc set", "unknown set problem");
+
+        var badValue = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Bloodwing Nocturne [1]",
+            ["level"] = "Lv. 15/15",
+            ["mainStat"] = "HP",
+            ["mainStatValue"] = "2,200",
+            ["subStat1"] = "PEN +3",
+            ["subStatValue1"] = "10",
+            ["subStat2"] = "CRIT DMG",
+            ["subStatValue2"] = "4.8%",
+            ["subStat3"] = "CRIT Rate",
+            ["subStatValue3"] = "2.4%",
+            ["subStat4"] = "ATK +2",
+            ["subStatValue4"] = "57",
+        }), "S");
+        AssertTrue(!badValue.IsReadable, "invalid substat value rejected");
+        AssertContains(badValue.ProblemSummary, "does not fit", "invalid roll value problem");
+
+        var missingRarity = DiscPanelInterpreter.Interpret(catalogs, SamplePanel(), null);
+        AssertTrue(!missingRarity.IsReadable, "missing rarity rejected");
+        AssertContains(missingRarity.ProblemSummary, "rarity not recognised", "missing rarity problem");
+
+        var mainEqualsSub = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Monument of the Star [4]",
+            ["level"] = "Lv. 15/15",
+            ["mainStat"] = "CRIT Rate",
+            ["mainStatValue"] = "24%",
+            ["subStat1"] = "ATK +1",
+            ["subStatValue1"] = "38",
+            ["subStat2"] = "CRIT Rate",
+            ["subStatValue2"] = "2.4%",
+        }), "S");
+        AssertContains(mainEqualsSub.ProblemSummary, "equals the main stat", "substat equals main stat");
+
+        var wrongSlotMain = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Monument of the Star [1]",
+            ["level"] = "Lv. 15/15",
+            ["mainStat"] = "CRIT Rate",
+            ["mainStatValue"] = "24%",
+            ["subStat1"] = "ATK +1",
+            ["subStatValue1"] = "38",
+            ["subStat2"] = "DEF +2",
+            ["subStatValue2"] = "14.4%",
+            ["subStat3"] = "CRIT DMG",
+            ["subStatValue3"] = "4.8%",
+            ["subStat4"] = "ATK +1",
+            ["subStatValue4"] = "6%",
+        }), "S");
+        AssertContains(wrongSlotMain.ProblemSummary, "not valid for slot 1", "slot main stat check");
+    }
+
+    private static void TestStateProbe(GameCatalogs catalogs)
+    {
+        _ = catalogs;
+        var profile = ScanProfileFile.Load().ResolveRequired("warehouse-en-1920x1080");
+        using var bitmap = new Bitmap(1920, 1080);
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.Clear(Color.Black);
+        }
+
+        // Paint a gray (active) lock button, dark trash button and an orange S badge.
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            using var activeBrush = new SolidBrush(Color.FromArgb(140, 140, 140));
+            using var rarityBrush = new SolidBrush(Color.FromArgb(242, 181, 22));
+            graphics.FillRectangle(activeBrush, 1523 - 18, 838 - 18, 36, 36);
+            graphics.FillEllipse(rarityBrush, 1433 - 18, 414 - 18, 36, 36);
+        }
+
+        var state = DiscStateProbe.Read(bitmap, profile);
+        AssertEqual<bool?>(true, state.Locked, "active lock button -> locked");
+        AssertEqual<bool?>(false, state.Discarded, "dark trash button -> not discarded");
+        AssertEqual("S", state.Rarity, "orange badge -> rarity S");
+
+        // Flip: dark lock, gray trash, magenta A badge.
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.Clear(Color.Black);
+            using var activeBrush = new SolidBrush(Color.FromArgb(140, 140, 140));
+            using var rarityBrush = new SolidBrush(Color.FromArgb(233, 0, 255));
+            graphics.FillRectangle(activeBrush, 1444 - 18, 838 - 18, 36, 36);
+            graphics.FillEllipse(rarityBrush, 1433 - 18, 414 - 18, 36, 36);
+        }
+
+        state = DiscStateProbe.Read(bitmap, profile);
+        AssertEqual<bool?>(false, state.Locked, "dark lock button -> unlocked");
+        AssertEqual<bool?>(true, state.Discarded, "active trash button -> discarded");
+        AssertEqual("A", state.Rarity, "magenta badge -> rarity A");
+    }
+
+    private static void TestRowMotion()
+    {
+        static RowVisualSignature Sig(params short[] values) => RowVisualSignatureFactory.FromLuminance(values);
+        var a = Sig(0, 0, 0, 0);
+        var b = Sig(30, 30, 30, 30);
+        var c = Sig(60, 60, 60, 60);
+        var d = Sig(90, 90, 90, 90);
+        var e = Sig(120, 120, 120, 120);
+        var f = Sig(150, 150, 150, 150);
+
+        var noMove = WarehouseRowMotion.Decide(new[] { a, b, c, d }, new[] { a, b, c, d });
+        AssertEqual(RowShiftKind.NoMove, noMove.Kind, "unchanged grid -> end of list");
+        AssertEqual<int?>(0, noMove.AcceptedRows, "no move rows");
+
+        // Scrolled one row: new rows are old rows 1..3 followed by a new row.
+        var oneRow = WarehouseRowMotion.Decide(new[] { a, b, c, d }, new[] { b, c, d, e });
+        AssertEqual(RowShiftKind.OneRow, oneRow.Kind, "one row shift");
+        AssertEqual<int?>(1, oneRow.AcceptedRows, "one row accepted");
+
+        var twoRows = WarehouseRowMotion.Decide(new[] { a, b, c, d }, new[] { c, d, e, f });
+        AssertEqual(RowShiftKind.TwoRows, twoRows.Kind, "two row shift");
+        AssertEqual<int?>(2, twoRows.AcceptedRows, "two rows accepted");
+
+        var mismatch = WarehouseRowMotion.Decide(new[] { a, b }, new[] { a, b, c });
+        AssertEqual(RowShiftKind.Ambiguous, mismatch.Kind, "row count mismatch is ambiguous");
+    }
+
+    private static void TestWalkPlan()
+    {
+        // Top view of a 4-row grid: scan rows 1-3, never the bottom row 4.
+        var top = WarehouseWalkPlan.VisibleRowsToScan(4, 0, 0, atTop: true, atBottom: false);
+        AssertEqual("0,1,2", string.Join(",", top), "top view scans rows 1-3 only");
+
+        // Small inventory fits the grid: both ends, so all 4 rows are safe.
+        var single = WarehouseWalkPlan.VisibleRowsToScan(4, 0, 0, atTop: true, atBottom: true);
+        AssertEqual("0,1,2,3", string.Join(",", single), "top and bottom at once scans all rows");
+
+        // Middle view after scrolling two rows: only visible rows 2 and 3 (global rows 3 and 4).
+        var middle = WarehouseWalkPlan.VisibleRowsToScan(4, 2, 3, atTop: false, atBottom: false);
+        AssertEqual("1,2", string.Join(",", middle), "middle view scans rows 2-3 only");
+
+        // Middle view where the inner row 2 was already scanned: only row 3 remains.
+        var partial = WarehouseWalkPlan.VisibleRowsToScan(4, 3, 5, atTop: false, atBottom: false);
+        AssertEqual("2", string.Join(",", partial), "already-read rows are skipped");
+
+        // Bottom view: row 4 becomes safe, row 1 still is not.
+        var bottom = WarehouseWalkPlan.VisibleRowsToScan(4, 5, 6, atTop: false, atBottom: true);
+        AssertEqual("1,2,3", string.Join(",", bottom), "bottom view scans rows 2-4");
+        var bottomEnd = WarehouseWalkPlan.VisibleRowsToScan(4, 6, 9, atTop: false, atBottom: true, totalRows: 10);
+        AssertEqual("3", string.Join(",", bottomEnd), "bottom view scans only the last unscanned row");
+
+        // Rows past the inventory total are not scanned.
+        var clipped = WarehouseWalkPlan.VisibleRowsToScan(4, 2, 3, atTop: false, atBottom: true, totalRows: 5);
+        AssertEqual("1,2", string.Join(",", clipped), "rows past the inventory total are skipped");
+
+        AssertEqual(3, WarehouseWalkPlan.TotalRows(19, 9), "19 discs on 9 columns -> 3 rows");
+        AssertEqual(0, WarehouseWalkPlan.TotalRows(0, 9), "empty inventory -> 0 rows");
+        AssertTrue(WarehouseWalkPlan.IsAtBottom(1, 4, 5), "first row 1 with 4 visible rows shows the last row");
+        AssertTrue(!WarehouseWalkPlan.IsAtBottom(0, 4, 6), "top view of 6 rows is not at the bottom");
+
+        static RowShiftDecision Shift(RowShiftKind kind, string reason = "test") =>
+            new(kind, kind == RowShiftKind.TwoRows ? 2 : kind == RowShiftKind.OneRow ? 1 : 0, 0, 0, reason);
+
+        var noMove = WarehouseWalkPlan.ResolveScroll(Shift(RowShiftKind.NoMove), null);
+        AssertEqual(WalkScrollKind.NoMove, noMove.Kind, "no move stays no move");
+        AssertEqual(true, noMove.BottomReached, "no move means list bottom");
+
+        var twoInOne = WarehouseWalkPlan.ResolveScroll(Shift(RowShiftKind.TwoRows), null);
+        AssertEqual(WalkScrollKind.Moved, twoInOne.Kind, "one two-row notch moves");
+        AssertEqual(2, twoInOne.ShiftRows, "two-row notch shift");
+        AssertEqual(false, twoInOne.BottomReached, "two-row notch is not the bottom");
+
+        AssertTrue(WarehouseWalkPlan.NeedsSecondNotch(Shift(RowShiftKind.OneRow)), "one-row notch needs a second notch");
+        AssertTrue(!WarehouseWalkPlan.NeedsSecondNotch(Shift(RowShiftKind.TwoRows)), "two-row notch needs no second notch");
+
+        var twoNotches = WarehouseWalkPlan.ResolveScroll(Shift(RowShiftKind.OneRow), Shift(RowShiftKind.OneRow));
+        AssertEqual(WalkScrollKind.Moved, twoNotches.Kind, "two one-row notches move");
+        AssertEqual(2, twoNotches.ShiftRows, "two one-row notches move two rows");
+        AssertEqual(false, twoNotches.BottomReached, "two one-row notches are not the bottom");
+
+        var oneThenEnd = WarehouseWalkPlan.ResolveScroll(Shift(RowShiftKind.OneRow), Shift(RowShiftKind.NoMove));
+        AssertEqual(WalkScrollKind.Moved, oneThenEnd.Kind, "one row then no move is a move");
+        AssertEqual(1, oneThenEnd.ShiftRows, "one row then no move shifts one row");
+        AssertEqual(true, oneThenEnd.BottomReached, "one row then no move reaches the bottom");
+
+        var overrun = WarehouseWalkPlan.ResolveScroll(Shift(RowShiftKind.OneRow), Shift(RowShiftKind.TwoRows));
+        AssertEqual(WalkScrollKind.Ambiguous, overrun.Kind, "three rows of shift is ambiguous");
+
+        var ambiguous = WarehouseWalkPlan.ResolveScroll(Shift(RowShiftKind.Ambiguous), null);
+        AssertEqual(WalkScrollKind.Ambiguous, ambiguous.Kind, "ambiguous notch stays ambiguous");
+
+        // Final coverage validation used by the scanner before reporting completeness.
+        AssertTrue(WarehouseWalkPlan.CoversInventory(new[] { 0, 1, 2 }, 3), "complete inventory indices");
+        AssertTrue(!WarehouseWalkPlan.CoversInventory(new[] { 0, 1, 1 }, 3), "duplicate index rejected");
+        AssertTrue(!WarehouseWalkPlan.CoversInventory(new[] { 0, 1 }, 3), "missing index rejected");
+        AssertTrue(!WarehouseWalkPlan.CoversInventory(new[] { -1, 0, 1 }, 3), "negative index rejected");
+        AssertTrue(!WarehouseWalkPlan.CoversInventory(new[] { 0, 1, 3 }, 3), "out-of-range index rejected");
+        AssertTrue(WarehouseWalkPlan.CoversInventory(new[] { 0, 1, 2 }, null), "unique indices with unknown count");
+        AssertTrue(!WarehouseWalkPlan.CoversInventory(new[] { 0, 1, 1 }, null), "duplicate with unknown count");
+        AssertTrue(WarehouseWalkPlan.CoversInventory(Array.Empty<int>(), 0), "empty inventory");
+        AssertTrue(!WarehouseWalkPlan.CoversInventory(Array.Empty<int>(), 1), "empty scan cannot cover non-empty inventory");
+    }
+
+    private static void TestScrollbarProbeAndMotion()
+    {
+        var profile = ScanProfileFile.Load().ResolveRequired("warehouse-en-1920x1080");
+
+        // Synthetic 1920x1080 frame: dark layout, arrow marks outside the track window, one light
+        // gray thumb in the strip. The probe must ignore the arrows and measure the thumb height.
+        using (var frame = new Bitmap(1920, 1080))
+        {
+            using (var graphics = Graphics.FromImage(frame))
+            {
+                graphics.Clear(Color.Black);
+                using var arrowBrush = new SolidBrush(Color.FromArgb(200, 200, 200));
+                using var thumbBrush = new SolidBrush(Color.FromArgb(128, 128, 128));
+                graphics.FillRectangle(arrowBrush, 1362, 224, 10, 6);
+                graphics.FillRectangle(arrowBrush, 1362, 874, 10, 6);
+                graphics.FillRectangle(thumbBrush, 1362, 400, 10, 300);
+            }
+
+            AssertTrue(WarehouseScrollbarProbe.TryRead(frame, profile, out var thumb, out var error), $"synthetic thumb detected ({error})");
+            AssertTrue(Math.Abs(thumb.Top - 399.5) < 2, $"thumb top {thumb.Top:F2}");
+            AssertTrue(Math.Abs(thumb.Bottom - 699.5) < 2, $"thumb bottom {thumb.Bottom:F2}");
+            AssertTrue(Math.Abs(thumb.Height - 300) < 2, $"thumb height {thumb.Height:F2}");
+            AssertTrue(WarehouseScrollMotion.IsAtTop(new WarehouseScrollbarThumb(238, 603), 242), "top thumb is at top");
+            AssertTrue(!WarehouseScrollMotion.IsAtTop(thumb, 242), "middle thumb is not at top");
+        }
+
+        using (var empty = new Bitmap(1920, 1080))
+        {
+            using (var graphics = Graphics.FromImage(empty))
+            {
+                graphics.Clear(Color.Black);
+            }
+
+            AssertTrue(!WarehouseScrollbarProbe.TryRead(empty, profile, out _, out var missingError), "missing thumb rejected");
+            AssertContains(missingError, "not detected", "missing thumb reason");
+        }
+
+        using (var split = new Bitmap(1920, 1080))
+        {
+            using (var graphics = Graphics.FromImage(split))
+            {
+                graphics.Clear(Color.Black);
+                using var thumbBrush = new SolidBrush(Color.FromArgb(128, 128, 128));
+                graphics.FillRectangle(thumbBrush, 1362, 350, 10, 50);
+                graphics.FillRectangle(thumbBrush, 1362, 500, 10, 50);
+            }
+
+            AssertTrue(!WarehouseScrollbarProbe.TryRead(split, profile, out _, out var splitError), "multiple runs rejected");
+            AssertContains(splitError, "multiple bright runs", "multiple runs reason");
+        }
+
+        // Measured 57-disc (7 rows, 4 visible) captures: top, one row down, two rows down.
+        var captures = Path.Combine(AppPaths.FindProjectDirectory(), "calibration", "captures");
+        var topPath = Path.Combine(captures, "20261221-110104-346-warehouse_selected_unlocked.png");
+        var onePath = Path.Combine(captures, "20261221-110038-385-warehouse_selected_unlocked.png");
+        var twoPath = Path.Combine(captures, "20261221-111532-824-warehouse_selected_unlocked.png");
+        if (File.Exists(topPath) && File.Exists(onePath) && File.Exists(twoPath))
+        {
+            using var topFrame = new Bitmap(topPath);
+            using var oneFrame = new Bitmap(onePath);
+            using var twoFrame = new Bitmap(twoPath);
+            AssertTrue(WarehouseScrollbarProbe.TryRead(topFrame, profile, out var topThumb, out var topError), $"top capture thumb ({topError})");
+            AssertTrue(WarehouseScrollbarProbe.TryRead(oneFrame, profile, out var oneThumb, out var oneError), $"1-row capture thumb ({oneError})");
+            AssertTrue(WarehouseScrollbarProbe.TryRead(twoFrame, profile, out var twoThumb, out var twoError), $"2-row capture thumb ({twoError})");
+
+            AssertTrue(Math.Abs(topThumb.Top - 238) < 3, $"capture top thumb top {topThumb.Top:F2}");
+            AssertTrue(Math.Abs(topThumb.Bottom - 602) < 3, $"capture top thumb bottom {topThumb.Bottom:F2}");
+            AssertEqual(RowShiftKind.OneRow, WarehouseScrollMotion.DecideShift(topThumb, oneThumb, 4).Kind, "capture top -> 1 row");
+            AssertEqual(RowShiftKind.OneRow, WarehouseScrollMotion.DecideShift(oneThumb, twoThumb, 4).Kind, "capture 1 -> 2 rows");
+            AssertEqual(RowShiftKind.TwoRows, WarehouseScrollMotion.DecideShift(topThumb, twoThumb, 4).Kind, "capture top -> 2 rows");
+            AssertTrue(WarehouseScrollMotion.IsAtTop(topThumb, 242), "capture top thumb is at top");
+            AssertTrue(!WarehouseScrollMotion.IsAtTop(oneThumb, 242), "capture 1-row thumb is not at top");
+        }
+
+        // Real large-inventory capture (short ~12px thumb) must still be measurable.
+        var largePath = Path.Combine(captures, "20261220-202119-400-warehouse_selected_unlocked.png");
+        if (File.Exists(largePath))
+        {
+            using var largeFrame = new Bitmap(largePath);
+            AssertTrue(WarehouseScrollbarProbe.TryRead(largeFrame, profile, out var largeThumb, out var largeError), $"large inventory thumb ({largeError})");
+            AssertTrue(largeThumb.Height > 4 && largeThumb.Height < 30, $"large inventory thumb height {largeThumb.Height:F2}");
+        }
+
+        // Motion decisions from measured scales: 1 row ~88px at 57 discs, ~3px at ~2000 discs.
+        var before = new WarehouseScrollbarThumb(238, 603);
+        AssertEqual(RowShiftKind.OneRow, WarehouseScrollMotion.DecideShift(before, new WarehouseScrollbarThumb(326, 691), 4).Kind, "57 discs: 88px one row");
+        AssertEqual(RowShiftKind.TwoRows, WarehouseScrollMotion.DecideShift(before, new WarehouseScrollbarThumb(413, 778), 4).Kind, "57 discs: 175px two rows");
+        AssertEqual(RowShiftKind.NoMove, WarehouseScrollMotion.DecideShift(before, new WarehouseScrollbarThumb(238.2, 603.2), 4).Kind, "subpixel settle is no move");
+        AssertEqual(RowShiftKind.Ambiguous, WarehouseScrollMotion.DecideShift(before, new WarehouseScrollbarThumb(283.6, 648.6), 4).Kind, "half row is ambiguous");
+        AssertEqual(RowShiftKind.Ambiguous, WarehouseScrollMotion.DecideShift(before, new WarehouseScrollbarThumb(150, 515), 4).Kind, "upward move while scrolling down is ambiguous");
+        AssertEqual(RowShiftKind.Ambiguous, WarehouseScrollMotion.DecideShift(before, new WarehouseScrollbarThumb(326, 791), 4).Kind, "thumb height jump is ambiguous");
+
+        var large = new WarehouseScrollbarThumb(238, 250);
+        AssertEqual(RowShiftKind.OneRow, WarehouseScrollMotion.DecideShift(large, new WarehouseScrollbarThumb(241, 253), 4).Kind, "large inventory: 3px one row");
+        AssertEqual(RowShiftKind.TwoRows, WarehouseScrollMotion.DecideShift(large, new WarehouseScrollbarThumb(244, 256), 4).Kind, "large inventory: 6px two rows");
+        AssertEqual(RowShiftKind.NoMove, WarehouseScrollMotion.DecideShift(large, new WarehouseScrollbarThumb(238.5, 250.5), 4).Kind, "large inventory: subpixel noise is no move");
+        AssertEqual(RowShiftKind.Ambiguous, WarehouseScrollMotion.DecideShift(large, new WarehouseScrollbarThumb(239.5, 251.5), 4).Kind, "large inventory: half row is ambiguous");
+        AssertEqual(RowShiftKind.Ambiguous, WarehouseScrollMotion.DecideShift(large, new WarehouseScrollbarThumb(238, 250), 0).Kind, "invalid visible row count is ambiguous");
+        AssertEqual(RowShiftKind.Ambiguous, WarehouseScrollMotion.DecideShift(new WarehouseScrollbarThumb(238, 239), new WarehouseScrollbarThumb(238, 239.2), 4).Kind, "too-small thumb is ambiguous");
+    }
+
+    private static void TestPanelChangeProbe()
+    {
+        var probeRect = new Rectangle(100, 100, 200, 120);
+
+        using var baseline = new Bitmap(400, 320);
+        using var same = new Bitmap(400, 320);
+        using var changed = new Bitmap(400, 320);
+        using var tinyNoise = new Bitmap(400, 320);
+        using (var graphics = Graphics.FromImage(baseline))
+        {
+            graphics.Clear(Color.FromArgb(16, 16, 16));
+            using var brush = new SolidBrush(Color.FromArgb(230, 230, 230));
+            graphics.FillRectangle(brush, 150, 140, 4, 20);
+        }
+
+        using (var graphics = Graphics.FromImage(same))
+        {
+            graphics.Clear(Color.FromArgb(16, 16, 16));
+            using var brush = new SolidBrush(Color.FromArgb(230, 230, 230));
+            graphics.FillRectangle(brush, 150, 140, 4, 20);
+        }
+
+        using (var graphics = Graphics.FromImage(changed))
+        {
+            graphics.Clear(Color.FromArgb(16, 16, 16));
+            using var brush = new SolidBrush(Color.FromArgb(230, 230, 230));
+            graphics.FillRectangle(brush, 150, 140, 4, 20);
+            graphics.FillRectangle(brush, 150, 140, 12, 4);
+            graphics.FillRectangle(brush, 150, 156, 12, 4);
+        }
+
+        using (var graphics = Graphics.FromImage(tinyNoise))
+        {
+            graphics.Clear(Color.FromArgb(16, 16, 16));
+            using var brush = new SolidBrush(Color.FromArgb(230, 230, 230));
+            graphics.FillRectangle(brush, 150, 140, 4, 20);
+        }
+
+        tinyNoise.SetPixel(110, 110, Color.White);
+        tinyNoise.SetPixel(120, 110, Color.White);
+        tinyNoise.SetPixel(130, 110, Color.White);
+
+        var baselineSignature = WarehousePanelChangeProbe.Capture(baseline, probeRect);
+        var sameDifference = WarehousePanelChangeProbe.Compare(
+            baselineSignature, WarehousePanelChangeProbe.Capture(same, probeRect));
+        AssertTrue(!sameDifference.Changed, "identical panel stays unchanged");
+        AssertEqual(0, sameDifference.ChangedSamples, "identical panel has no changed samples");
+
+        var changedDifference = WarehousePanelChangeProbe.Compare(
+            baselineSignature, WarehousePanelChangeProbe.Capture(changed, probeRect));
+        AssertTrue(changedDifference.Changed, $"glyph change detected ({changedDifference.ChangedSamples} samples)");
+        AssertTrue(changedDifference.ChangedSamples >= WarehousePanelChangeProbe.MinimumChangedSamples,
+            $"glyph change sample count {changedDifference.ChangedSamples}");
+
+        var noiseDifference = WarehousePanelChangeProbe.Compare(
+            baselineSignature, WarehousePanelChangeProbe.Capture(tinyNoise, probeRect));
+        AssertTrue(!noiseDifference.Changed, $"tiny noise ignored ({noiseDifference.ChangedSamples} samples)");
+
+        // Real captures of two different selected discs: the detail panels differ.
+        var captures = Path.Combine(AppPaths.FindProjectDirectory(), "calibration", "captures");
+        var firstPath = Path.Combine(captures, "20261221-114151-829-warehouse_selected_unlocked.png");
+        var secondPath = Path.Combine(captures, "20261221-114212-213-warehouse_selected_unlocked.png");
+        if (File.Exists(firstPath) && File.Exists(secondPath))
+        {
+            var profile = ScanProfileFile.Load().ResolveRequired("warehouse-en-1920x1080");
+            var raw = profile.Rectangles["panelChangeProbeRect"];
+            var rect = Rectangle.FromLTRB(raw[0], raw[1], raw[2], raw[3]);
+            using var first = new Bitmap(firstPath);
+            using var second = new Bitmap(secondPath);
+            var firstSignature = WarehousePanelChangeProbe.Capture(first, rect);
+            var secondSignature = WarehousePanelChangeProbe.Capture(second, rect);
+            AssertTrue(!WarehousePanelChangeProbe.Compare(firstSignature, firstSignature).Changed,
+                "real panel compared with itself is unchanged");
+            var realChange = WarehousePanelChangeProbe.Compare(firstSignature, secondSignature);
+            AssertTrue(realChange.Changed,
+                $"real panel change detected ({realChange.ChangedSamples}/{realChange.TotalSamples} samples)");
+            AssertTrue(realChange.ChangedSamples > WarehousePanelChangeProbe.MinimumChangedSamples,
+                $"real panel change has {realChange.ChangedSamples} changed samples");
+        }
+    }
+
+    private static void TestWalkCoverage()
+    {
+        var profile = ScanProfileFile.Load().ResolveRequired("warehouse-en-1920x1080");
+        var visibleRows = Math.Max(1, profile.VisibleRows);
+        var columns = Math.Max(1, profile.VisibleColumns);
+        const double trackTop = 238.0;
+        const double trackLength = 628.0;
+
+        var counts = new List<int>
+        {
+            1, 2, 3, 8, 9, 10, 17, 18, 19, 27, 36, 37, 45, 46, 53, 57, 58,
+            100, 1000, 1961, 2000, 2999, 3000,
+        };
+
+        var scrollModels = new (string Name, int FastEventRows)[]
+        {
+            ("two-notch event moves two rows", 2),
+            ("two-notch event clamped to one row", 1),
+        };
+        foreach (var model in scrollModels)
+        {
+            foreach (var inventory in counts)
+            {
+                var totalRows = WarehouseWalkPlan.TotalRows(inventory, columns);
+                var maxFirstRow = Math.Max(0, totalRows - visibleRows);
+
+                WarehouseScrollbarThumb ThumbAt(int firstRow)
+                {
+                    var thumbHeight = totalRows <= 0
+                        ? trackLength
+                        : trackLength * Math.Min(visibleRows, totalRows) / totalRows;
+                    var top = maxFirstRow == 0
+                        ? trackTop
+                        : trackTop + ((trackLength - thumbHeight) * firstRow / maxFirstRow);
+                    return new WarehouseScrollbarThumb(top, top + thumbHeight);
+                }
+
+                // Simulates the fast-path two-notch wheel event followed, when that event moved
+                // only one row, by a single fallback notch. In both models the thumb is clamped
+                // at the list end. ResolveScroll decides whether the page moved 0/1/2 rows.
+                WalkScrollOutcome ScrollDownFrom(int firstRow)
+                {
+                    var before = ThumbAt(firstRow);
+                    var rowAfterFast = Math.Min(firstRow + model.FastEventRows, maxFirstRow);
+                    var afterFast = ThumbAt(rowAfterFast);
+                    var first = WarehouseScrollMotion.DecideShift(before, afterFast, visibleRows);
+                    RowShiftDecision? second = null;
+                    if (WarehouseWalkPlan.NeedsSecondNotch(first))
+                    {
+                        var rowAfterSecond = Math.Min(rowAfterFast + 1, maxFirstRow);
+                        second = WarehouseScrollMotion.DecideShift(afterFast, ThumbAt(rowAfterSecond), visibleRows);
+                    }
+
+                    return WarehouseWalkPlan.ResolveScroll(first, second);
+                }
+
+                var scanned = new List<int>();
+                var firstRowIndex = 0;
+                var nextRowIndex = 0;
+                var bottomReached = false;
+                while (true)
+                {
+                    var atTop = firstRowIndex == 0;
+                    var atBottom = bottomReached
+                        || (totalRows > 0 && WarehouseWalkPlan.IsAtBottom(firstRowIndex, visibleRows, totalRows));
+                    var rowsToScan = WarehouseWalkPlan.VisibleRowsToScan(
+                        visibleRows,
+                        firstRowIndex,
+                        nextRowIndex,
+                        atTop,
+                        atBottom,
+                        totalRows);
+                    foreach (var visibleRow in rowsToScan)
+                    {
+                        AssertTrue(
+                            atTop || visibleRow != 0,
+                            $"inventory {inventory}: top edge row clicked while list is not at top (first row {firstRowIndex})");
+                        AssertTrue(
+                            atBottom || visibleRow != visibleRows - 1,
+                            $"inventory {inventory}: bottom edge row clicked while list is not at bottom (first row {firstRowIndex})");
+                        var globalRow = firstRowIndex + visibleRow;
+                        for (var column = 0; column < columns; column++)
+                        {
+                            var index = (globalRow * columns) + column;
+                            if (index >= inventory)
+                            {
+                                break;
+                            }
+
+                            scanned.Add(index);
+                        }
+
+                        nextRowIndex = Math.Max(nextRowIndex, globalRow + 1);
+                    }
+
+                    if (totalRows > 0 && nextRowIndex >= totalRows)
+                    {
+                        break;
+                    }
+
+                    if (bottomReached)
+                    {
+                        break;
+                    }
+
+                    var outcome = ScrollDownFrom(firstRowIndex);
+                    AssertTrue(
+                        !outcome.Ambiguous,
+                        $"inventory {inventory}, {model.Name}: unexpected ambiguous scroll at first row {firstRowIndex} ({outcome.Reason})");
+                    if (outcome.Moved)
+                    {
+                        var nextFirstRow = firstRowIndex + outcome.ShiftRows;
+                        AssertTrue(
+                            nextFirstRow <= maxFirstRow,
+                            $"inventory {inventory}, {model.Name}: scroll past end ({nextFirstRow} > {maxFirstRow})");
+                        firstRowIndex = nextFirstRow;
+                        bottomReached = outcome.BottomReached;
+                        continue;
+                    }
+
+                    bottomReached = true;
+                }
+
+                AssertTrue(
+                    WarehouseWalkPlan.CoversInventory(scanned, inventory),
+                    $"inventory {inventory}, {model.Name}: expected every index exactly once, read {scanned.Count} ({scanned.Distinct().Count()} distinct)");
+                AssertEqual(inventory, scanned.Count, $"inventory {inventory}, {model.Name}: tile count");
+                AssertEqual(inventory, scanned.Distinct().Count(), $"inventory {inventory}, {model.Name}: distinct tile count");
+            }
+        }
+    }
+
+    private static void TestZodModels(GameCatalogs catalogs)
+    {
+        _ = catalogs;
+        const string json = """
+            {
+              "format": "ZOD",
+              "version": 1,
+              "source": "ZZZ Packet Capture",
+              "characters": null,
+              "discs": [
+                {
+                  "setKey": "WoodpeckerElectro",
+                  "slotKey": "4",
+                  "level": 15,
+                  "rarity": "S",
+                  "mainStatKey": "crit_",
+                  "location": "Ellen",
+                  "lock": true,
+                  "trash": false,
+                  "substats": [
+                    { "key": "crit_dmg_", "upgrades": 2 },
+                    { "key": "atk_", "upgrades": 2 },
+                    { "key": "", "upgrades": 0 },
+                    { "key": "", "upgrades": 0 }
+                  ],
+                  "uid": 1234
+                }
+              ],
+              "wengines": null
+            }
+            """;
+        var snapshot = ZodSnapshot.Parse(json);
+        AssertTrue(snapshot is not null, "snapshot parsed");
+        AssertTrue(snapshot!.Characters is null, "null characters stay null");
+        var dtos = snapshot.ToDiscDtos();
+        AssertEqual(1, dtos.Count, "disc count");
+        AssertEqual("zod-1234", dtos[0].Id, "id from uid");
+        AssertEqual("WoodpeckerElectro", dtos[0].SetKey, "set key");
+        AssertEqual("Ellen", dtos[0].Location, "location");
+        AssertEqual(true, dtos[0].Lock, "lock flag");
+        AssertEqual(2, dtos[0].Substats!.Count, "empty substat padding dropped");
+        AssertEqual(2, dtos[0].Substats![0].Upgrades, "upgrades kept");
+
+        var context = ZodInventoryContext.FromSnapshot(snapshot, new DateTime(2026, 12, 21, 8, 0, 0));
+        AssertEqual(1, context.Discs.Count, "context disc count");
+        AssertEqual<string?>(null, context.PlayerUid, "context without player uid");
+        AssertEqual(1, context.CountBySet("WoodpeckerElectro"), "count by set");
+        AssertEqual(1, context.CountLocked(), "count locked");
+        AssertEqual(0, ZodInventoryContext.Empty.Discs.Count, "empty context");
+
+        var noDiscs = ZodSnapshot.Parse("{\"format\":\"ZOD\",\"version\":1,\"discs\":null,\"characters\":null}");
+        AssertTrue(noDiscs is not null, "snapshot with null categories parsed");
+        AssertEqual(0, noDiscs!.ToDiscDtos().Count, "null discs -> empty list");
+        AssertTrue(ZodSnapshot.Parse("not json") is null, "invalid json rejected");
+        AssertTrue(ZodSnapshot.Parse("{\"format\":\"OTHER\"}") is null, "non-ZOD format rejected");
+    }
+
+    private static ScannedDisc ScannedEntry(DiscDto dto, int index, bool locked = false, bool discarded = false)
+    {
+        var observation = new ObservedDisc(
+            dto.SetKey,
+            dto.SlotKey,
+            dto.Rarity,
+            dto.Level,
+            dto.MainStatKey,
+            (dto.Substats ?? new()).Select(s => new ObservedSubstat(s.Key!, s.Upgrades, s.Value)).ToList(),
+            dto.Location ?? string.Empty,
+            locked,
+            discarded);
+        return new ScannedDisc(index, 0, index, observation, dto.Rarity, locked, discarded, Array.Empty<string>(), dto.SetKey, "raw");
+    }
+
+    private static ScannedDisc UnreadableEntry(int index)
+    {
+        return new ScannedDisc(index, 1, index, null, string.Empty, null, null, new[] { "ocr failed" }, "?", "raw");
+    }
+
+    private static void TestWarehouseVerifier(GameCatalogs catalogs)
+    {
+        _ = catalogs;
+        var dto = MakeDisc("v1");
+        WarehouseScanReport Report(params ScannedDisc[] entries) =>
+            new(WarehouseScanFailure.None, null, entries.Length, 3000, entries);
+        JobInstruction Instruction(string id, JobAction action, DiscDto disc, string location = "") =>
+            new(id, action, disc, location);
+
+        // Lock: observed unlocked -> verify-only would press T; observed locked -> already_correct.
+        var unlockedReport = Report(ScannedEntry(dto, 0, locked: false));
+        var wouldLock = WarehouseVerifier.Evaluate(unlockedReport, Instruction("v1", JobAction.Lock, dto));
+        AssertEqual(InstructionOutcome.UiError, wouldLock.Outcome, "unlocked lock is verify-only ui_error");
+        AssertContains(wouldLock.Message ?? "", "would press T", "lock key hint");
+        AssertContains(wouldLock.Message ?? "", "no key was sent", "no input note");
+
+        var dryRun = WarehouseVerifier.Evaluate(unlockedReport, Instruction("v1", JobAction.Lock, dto), dryRun: true);
+        AssertEqual(InstructionOutcome.UiError, dryRun.Outcome, "dry run lock is ui_error");
+        AssertContains(dryRun.Message ?? "", "Dry run", "dry run prefix");
+
+        var lockedReport = Report(ScannedEntry(dto, 0, locked: true));
+        AssertEqual(InstructionOutcome.AlreadyCorrect,
+            WarehouseVerifier.Evaluate(lockedReport, Instruction("v1", JobAction.Lock, dto)).Outcome, "already locked");
+        var wouldUnlock = WarehouseVerifier.Evaluate(lockedReport, Instruction("v1", JobAction.Unlock, dto));
+        AssertEqual(InstructionOutcome.UiError, wouldUnlock.Outcome, "locked unlock would press T");
+        AssertContains(wouldUnlock.Message ?? "", "would press T", "unlock key hint");
+        AssertEqual(InstructionOutcome.AlreadyCorrect,
+            WarehouseVerifier.Evaluate(unlockedReport, Instruction("v1", JobAction.Unlock, dto)).Outcome, "already unlocked");
+
+        // Dismantle: unlocked/undiscarded -> would press R; locked -> refused; already marked -> already_correct.
+        var wouldDismantle = WarehouseVerifier.Evaluate(unlockedReport, Instruction("v1", JobAction.Dismantle, dto));
+        AssertEqual(InstructionOutcome.UiError, wouldDismantle.Outcome, "dismantle would press R");
+        AssertContains(wouldDismantle.Message ?? "", "would press R", "dismantle key hint");
+        var lockedDismantle = WarehouseVerifier.Evaluate(lockedReport, Instruction("v1", JobAction.Dismantle, dto));
+        AssertEqual(InstructionOutcome.UiError, lockedDismantle.Outcome, "locked disc never dismantled");
+        AssertContains(lockedDismantle.Message ?? "", "refusing", "locked dismantle message");
+        var discardedReport = Report(ScannedEntry(dto, 0, discarded: true));
+        AssertEqual(InstructionOutcome.AlreadyCorrect,
+            WarehouseVerifier.Evaluate(discardedReport, Instruction("v1", JobAction.Dismantle, dto)).Outcome, "already discarded");
+
+        // Not found vs OCR error when an unreadable tile exists.
+        var other = MakeDisc("v1", mainStatKey: "atk_");
+        var notFound = WarehouseVerifier.Evaluate(Report(ScannedEntry(other, 0)), Instruction("v1", JobAction.Lock, dto));
+        AssertEqual(InstructionOutcome.NotFound, notFound.Outcome, "no match -> not_found");
+        var ocrError = WarehouseVerifier.Evaluate(Report(ScannedEntry(other, 0), UnreadableEntry(1)), Instruction("v1", JobAction.Lock, dto));
+        AssertEqual(InstructionOutcome.OcrError, ocrError.Outcome, "unreadable tile -> ocr_error");
+
+        // Scan failures map to aborted / ui_error / ocr_error.
+        AssertEqual(InstructionOutcome.Aborted,
+            WarehouseVerifier.Evaluate(WarehouseScanReport.Failed(WarehouseScanFailure.Cancelled, "cancelled"), Instruction("v1", JobAction.Lock, dto)).Outcome,
+            "cancelled scan -> aborted");
+        AssertEqual(InstructionOutcome.UiError,
+            WarehouseVerifier.Evaluate(WarehouseScanReport.Failed(WarehouseScanFailure.UiError, "not on storage"), Instruction("v1", JobAction.Lock, dto)).Outcome,
+            "ui failure -> ui_error");
+        AssertEqual(InstructionOutcome.OcrError,
+            WarehouseVerifier.Evaluate(WarehouseScanReport.Failed(WarehouseScanFailure.OcrError, "bad ocr"), Instruction("v1", JobAction.Lock, dto)).Outcome,
+            "ocr failure -> ocr_error");
+    }
+
+    private sealed class FakeScanSource : IWarehouseScanSource
+    {
+        public int Calls;
+        public required WarehouseScanReport Report;
+
+        public Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult(Report);
+        }
+    }
+
+    private static async Task TestVerifyExecutor(GameCatalogs catalogs)
+    {
+        var dto = MakeDisc("x1", locked: false);
+        var source = new FakeScanSource
+        {
+            Report = new WarehouseScanReport(
+                WarehouseScanFailure.None,
+                null,
+                1,
+                3000,
+                new[] { ScannedEntry(dto, 0, locked: false) }),
+        };
+        using var executor = new WarehouseVerifyExecutor(catalogs, source);
+
+        // Equip is not available in M2 and must not trigger a scan.
+        var equip = await executor.ExecuteAsync(
+            new JobInstruction("e1", JobAction.Equip, dto, "Ellen"),
+            new InstructionExecutionContext("job-a", 0, 1, false),
+            CancellationToken.None);
+        AssertEqual(InstructionOutcome.UiError, equip.Outcome, "equip unavailable in M2");
+        AssertEqual(0, source.Calls, "equip did not scan");
+
+        // Two lock instructions in the same job share one scan.
+        var first = await executor.ExecuteAsync(
+            new JobInstruction("x1", JobAction.Lock, dto, string.Empty),
+            new InstructionExecutionContext("job-a", 0, 2, false),
+            CancellationToken.None);
+        var second = await executor.ExecuteAsync(
+            new JobInstruction("x1b", JobAction.Lock, dto, string.Empty),
+            new InstructionExecutionContext("job-a", 1, 2, false),
+            CancellationToken.None);
+        AssertEqual(InstructionOutcome.UiError, first.Outcome, "lock verify-only result");
+        AssertEqual(InstructionOutcome.UiError, second.Outcome, "second instruction result");
+        AssertEqual(1, source.Calls, "one scan per job");
+
+        // A new job scans again.
+        _ = await executor.ExecuteAsync(
+            new JobInstruction("x1c", JobAction.Lock, dto, string.Empty),
+            new InstructionExecutionContext("job-b", 0, 1, false),
+            CancellationToken.None);
+        AssertEqual(2, source.Calls, "new job triggers a new scan");
     }
 
     private static void TestWireJson()

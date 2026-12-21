@@ -43,6 +43,7 @@ internal static class Program
                 "--preflight" => RunPreflight(args),
                 "--capture" => RunCapture(args),
                 "--ocr-smoke" => RunOcrSmoke(args),
+                "--scan-verify" => RunScanVerify(args),
                 _ => UnknownCommand(args[0])
             };
         }
@@ -72,6 +73,9 @@ internal static class Program
                   --no-front           Do not bring the game window to the front first.
               ZZZManager.exe --ocr-smoke [--image <png>] [--profile <name>]
                                     Load PP-OCRv5 and optionally OCR a captured PNG.
+              ZZZManager.exe --scan-verify [--process <name>] [--backend gdi|dxgi]
+                              [--profile <name>] [--json]
+                                    Walk the open Drive Disc storage (verify only; no action keys).
             """);
         return 0;
     }
@@ -229,8 +233,56 @@ internal static class Program
         using var bitmap = new Bitmap(imagePath);
         var inspection = CaptureInspector.Inspect(bitmap, profile, recognizer);
         Console.WriteLine(CaptureInspector.Format(inspection, profile));
+
+        var texts = inspection.Rois.ToDictionary(reading => reading.Key, reading => reading.Text, StringComparer.Ordinal);
+        var panel = DiscPanelText.ParsePanel(key => texts.GetValueOrDefault(key));
+        var state = DiscStateProbe.Read(bitmap, profile);
+        var interpretation = DiscPanelInterpreter.Interpret(GameCatalogs.LoadDefault(), panel, state.Rarity);
+        Console.WriteLine();
+        Console.WriteLine($"Panel state: locked={FormatFlag(state.Locked)}, discarded={FormatFlag(state.Discarded)}, rarity={state.Rarity ?? "unreadable"}");
+        if (interpretation.Disc is { } disc)
+        {
+            Console.WriteLine($"Fingerprint: {disc.SetKey} [{disc.SlotKey}] {disc.Rarity} Lv.{disc.Level} {disc.MainStatKey}; " +
+                string.Join(", ", disc.Substats.Select(stat => $"{stat.Key}+{stat.Upgrades}")));
+        }
+        else
+        {
+            Console.WriteLine($"Fingerprint: UNREADABLE: {interpretation.ProblemSummary}");
+        }
+
         return 0;
     }
+
+    private static int RunScanVerify(string[] args)
+    {
+        var options = new ScanOptions
+        {
+            ProcessName = ReadOption(args, "--process") ?? "ZenlessZoneZero",
+            ProfileName = ReadOption(args, "--profile") ?? ScanOptions.DefaultProfileName,
+            CaptureMode = ResolveBackend(args),
+            BringToFront = !HasFlag(args, "--no-front"),
+        };
+        var catalogs = GameCatalogs.LoadDefault();
+        var source = new GameWarehouseScanSource(options, catalogs, message => Console.WriteLine($"log={message}"));
+        var report = Task.Run(() => source.ScanAsync(CancellationToken.None)).GetAwaiter().GetResult();
+        if (HasFlag(args, "--json"))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(report, JsonDefaults.Write));
+        }
+        else
+        {
+            Console.Write(WarehouseVerifier.FormatReport(report));
+        }
+
+        return report.Complete ? 0 : 1;
+    }
+
+    private static string FormatFlag(bool? value) => value switch
+    {
+        true => "true",
+        false => "false",
+        _ => "unreadable",
+    };
 
     private static int UnknownCommand(string command)
     {

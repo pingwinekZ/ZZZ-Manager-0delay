@@ -79,6 +79,7 @@ public sealed class MainForm : Form
     private readonly CheckBox _serverEnabledCheck = new();
     private readonly CheckBox _serverDryRunCheck = new();
     private readonly Button _serverToggleButton = new();
+    private readonly Button _scanVerifyButton = new();
     private readonly Label _serverStatusLabel = new();
     private readonly TextBox _originsBox = new();
     private readonly ComboBox _testEndpointCombo = new();
@@ -93,6 +94,7 @@ public sealed class MainForm : Form
     private readonly ManagerSettings _managerSettings;
     private readonly GameCatalogs _catalogs;
     private readonly JobEngine _jobEngine;
+    private readonly WarehouseVerifyExecutor _verifyExecutor;
     private readonly ManagerServer _managerServer;
     private readonly HttpClient _serverHttp = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     {
@@ -103,6 +105,8 @@ public sealed class MainForm : Form
     private volatile string _serverProcessName = DefaultProcessName;
     private bool _populatingManager;
     private bool _testJobRunning;
+    private bool _verifyScanRunning;
+    private readonly ZodFeedClient _zodFeed = new();
 
     private PaddleOcrRecognizer? _recognizer;
     private ScanProfile _profile;
@@ -122,10 +126,16 @@ public sealed class MainForm : Form
 
         _managerSettings = ManagerSettings.Load();
         _catalogs = GameCatalogs.LoadDefault();
-        _jobEngine = new JobEngine(new PlaceholderInstructionExecutor(), _catalogs, _managerSettings);
+        var scanOptions = new ScanOptions();
+        _verifyExecutor = new WarehouseVerifyExecutor(
+            _catalogs,
+            new GameWarehouseScanSource(scanOptions, _catalogs, AppendManagerLog));
+        _jobEngine = new JobEngine(_verifyExecutor, _catalogs, _managerSettings);
         _managerServer = new ManagerServer(_jobEngine, _managerSettings, IsGameProcessRunning);
         _jobEngine.Log += AppendManagerLog;
         _managerServer.Log += AppendManagerLog;
+        _zodFeed.Log += AppendManagerLog;
+        _zodFeed.Start();
 
         Text = BaseTitle;
         StartPosition = FormStartPosition.CenterScreen;
@@ -1682,6 +1692,13 @@ public sealed class MainForm : Form
         _serverToggleButton.Click += (_, _) => ToggleManagerServer();
         row.Controls.Add(_serverToggleButton);
 
+        _scanVerifyButton.Text = "Scan warehouse (verify only)";
+        _scanVerifyButton.AutoSize = true;
+        _scanVerifyButton.Padding = new Padding(6, 2, 6, 2);
+        _scanVerifyButton.Margin = new Padding(3, 1, 8, 1);
+        _scanVerifyButton.Click += (_, _) => _ = RunVerifyScanAsync();
+        row.Controls.Add(_scanVerifyButton);
+
         _serverStatusLabel.AutoSize = true;
         _serverStatusLabel.ForeColor = Color.DimGray;
         _serverStatusLabel.Margin = new Padding(3, 6, 3, 3);
@@ -1695,8 +1712,8 @@ public sealed class MainForm : Form
             Margin = new Padding(3, 4, 3, 0),
             Text = "The server binds 127.0.0.1 only. Loopback origins (localhost, 127.0.0.1, [::1]) on any port " +
                 "are always allowed. Settings are stored in the output folder's Data\\manager_settings.json. " +
-                "In M1 the executor is a fail-closed placeholder: accepted jobs complete with ui_error and " +
-                "never send input to the game."
+                "M2: jobs scan the open Drive Disc storage and verify the fingerprint (no action keys are " +
+                "pressed); the ZOD live feed at ws://127.0.0.1:23313/ws is read for in-app context only."
         };
         layout.Controls.Add(hint, 0, 1);
 
@@ -1969,16 +1986,52 @@ public sealed class MainForm : Form
             "completed" => $"last completed ({status.JobId})",
             _ => "idle",
         };
+        var feed = _zodFeed;
+        var feedText = feed.Status switch
+        {
+            ZodFeedStatus.Connected => $"connected ({feed.Context.Discs.Count} discs, {feed.Context.UpdatedAt:HH:mm:ss})",
+            ZodFeedStatus.Connecting => "connecting (no feed yet)",
+            _ => "off",
+        };
         _serverStatusLabel.Text =
             $"{(running ? $"Listening on http://127.0.0.1:{_managerServer.Port}" : "Stopped")} | " +
             $"Manager: {(_managerSettings.Enabled ? "enabled" : "paused")} | " +
             $"Dry run: {(_managerSettings.DryRun ? "on" : "off")} | " +
-            $"Game: {(gameAlive ? "running" : "not found")} | Job: {jobText}";
+            $"Game: {(gameAlive ? "running" : "not found")} | Job: {jobText} | ZOD feed: {feedText}";
         _serverStatusLabel.ForeColor = running ? Color.FromArgb(0, 110, 60) : Color.DimGray;
         _serverToggleButton.Text = running ? "Stop server" : "Start server";
         _serverPortSpin.Enabled = !running && !_populatingManager;
         _testCancelButton.Enabled = _jobEngine.IsBusy;
         _testSendButton.Enabled = running && !_jobEngine.IsBusy && !_testJobRunning;
+        _scanVerifyButton.Enabled = !_verifyScanRunning && !_jobEngine.IsBusy;
+    }
+
+    private async Task RunVerifyScanAsync()
+    {
+        if (_verifyScanRunning || _jobEngine.IsBusy)
+        {
+            return;
+        }
+
+        _verifyScanRunning = true;
+        RefreshManagerStatus();
+        AppendTestResponse("Warehouse verify-only scan started (open Drive Disc storage first; no action keys are pressed)…\n");
+        try
+        {
+            var source = new GameWarehouseScanSource(new ScanOptions(), _catalogs, AppendManagerLog);
+            var report = await Task.Run(() => source.ScanAsync(CancellationToken.None)).ConfigureAwait(true);
+            AppendTestResponse(WarehouseVerifier.FormatReport(report, _zodFeed.Context));
+        }
+        catch (Exception ex)
+        {
+            AppendTestResponse($"Warehouse scan failed: {ex.Message}\n");
+            AppendManagerLog($"Warehouse scan failed: {ex.Message}");
+        }
+        finally
+        {
+            _verifyScanRunning = false;
+            RefreshManagerStatus();
+        }
     }
 
     private bool IsGameProcessRunning()
@@ -2418,6 +2471,8 @@ public sealed class MainForm : Form
         _testJobPollCts = null;
         _managerServer.Dispose();
         _jobEngine.Dispose();
+        _zodFeed.Dispose();
+        _verifyExecutor.Dispose();
         _serverHttp.Dispose();
         _managerTimer.Dispose();
 

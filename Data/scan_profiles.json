@@ -101,7 +101,10 @@
         "selectionTileCenterOffset": [ -49, -53 ],
         "driveDiscStep": [ 135, 175 ],
         "dismantleButton": [ 236, 929 ],
-        "statBackgroundOffset": [ 10, 20 ]
+        "statBackgroundOffset": [ 10, 20 ],
+        "lockButton": [ 1523, 838 ],
+        "trashButton": [ 1444, 838 ],
+        "rarityBadge": [ 1433, 414 ]
       },
       "colors": {
         "scrollBar": [ 255, 128, 128, 128 ],
@@ -119,7 +122,7 @@
         "rowAlignProbeRect": [ 100, 300, 1298, 860 ],
         "detailPanel": [ 1400, 258, 1850, 775 ],
         "panelChangeProbeRect": [ 1410, 270, 1830, 760 ],
-        "name": [ 1410, 270, 1635, 335 ],
+        "name": [ 1409, 270, 1687, 335 ],
         "level": [ 1465, 405, 1600, 435 ],
         "mainStat": [ 1418, 489, 1720, 530 ],
         "mainStatValue": [ 1730, 489, 1830, 530 ],

@@ -9,9 +9,10 @@ ZZZ Manager is a fork of [ZZZ-Scanner.Next](https://github.com/ZztIsolation/ZZZ-
 foundation. The optimizer web integration, Helper/Launcher, Chinese data/strings, fast-OCR shadow
 tooling and the export/cleaning pipeline were removed. See [PLAN.md](PLAN.md) for the roadmap.
 
-## Current status: M1 — local API, job engine and matcher
+## Current status: M2 — English warehouse scan (verify only)
 
-The M0 calibration foundation and the M1 server/matching layer are in place:
+The M0 calibration foundation, the M1 server/matching layer and the M2 verify-only warehouse
+scan are in place:
 
 - Game window detection (`ZenlessZoneZero` by default) with client size, DPI and capture backend
   reporting; refuses to run when the game needs elevation.
@@ -38,9 +39,24 @@ The M0 calibration foundation and the M1 server/matching layer are in place:
 - **In-app Manager tab**: server start/stop, port, enabled/paused, dry-run, additional allowed
   origins, status, job log, and a test client that posts real `/lock` / `/dismantle` / `/equip`
   requests and shows the same `/status` and `/result` payloads the website receives.
-- **Dry-run plumbing**: the flag reaches every instruction context; the M1 executor is a
-  fail-closed placeholder that reports `ui_error` and never sends game input (scanning/execution
-  arrive in M2–M5).
+- **English warehouse scan (M2)**: `Scanning/WarehouseScanner.cs` walks the open Drive Disc
+  storage (tile clicks + two-row wheel scrolling verified against the list scrollbar thumb), reads each
+  detail panel with PP-OCRv5, reads the lock/discard buttons and rarity badge from pixels, and
+  turns the panel into a ZOD-style fingerprint (`DiscPanelInterpreter`: set/slot/level/main stat,
+  substats with `upgrades` inferred from displayed values, cross-checked against the `+n`
+  counters, main-stat expected value and total roll bounds). Unreadable panels are reported, and
+  an ambiguous scroll stops the scan (fail closed). The walk avoids the game's edge auto-scroll:
+  it scans the first 3 rows at the top, then scrolls two rows and scans only the inner rows (2nd
+  and 3rd) until the bottom, where it also reads the 4th row. A final index check refuses to report
+  completion if any inventory tile was skipped or duplicated. `--scan-verify` and **Scan warehouse
+  (verify only)** print the report.
+- **Verify-only executor (M2)**: `/lock` and `/dismantle` jobs scan once per job and report
+  `already_correct` when the disc already has the requested state, `not_found` / `ocr_error` when
+  no readable match exists, and `ui_error` with a "would press T/R" note when the state differs —
+  no action keys are sent until M3. `/equip` reports `ui_error` until M4–M5.
+- **ZOD live feed client (M2)**: connects to `ws://127.0.0.1:23313/ws`, reconnects every 5 s and
+  keeps the latest snapshot as in-app context (Manager status line; never used instead of
+  on-screen verification).
 - Dependency-free unit tests under `tests/ZZZManager.Tests` covering validation, tables, matcher,
   wire JSON, CORS/origin policy, the HTTP server and job state machine.
 
@@ -75,12 +91,16 @@ dotnet run --project tests\ZZZManager.Tests\ZZZManager.Tests.csproj -c Debug
    public site origin under additional allowed origins (loopback origins are always allowed).
 3. Click **Start server**. `GET http://127.0.0.1:8765/health` should report `"status":"ok"`.
 4. Pick an endpoint, adjust the example JSON if needed and click **Send job**. The test client
-   posts to the real endpoint, polls `/status` and displays the `/result` payload. In M1 every
-   instruction completes with `ui_error` (`not implemented yet`) because the executor is still the
-   fail-closed placeholder — no game input is sent.
-5. **Cancel job** (or `Ctrl+Alt+Q`) cancels a running job in-app; remaining instructions are
+   posts to the real endpoint, polls `/status` and displays the `/result` payload. In M2 the job
+   scans the open Drive Disc storage: a matched disc that already has the requested state returns
+   `already_correct`; a matched disc that needs `T`/`R` returns `ui_error` with a "would press
+   T/R" note because no action key is sent yet (M3); `/equip` returns `ui_error` until M4–M5.
+5. Click **Scan warehouse (verify only)** (with Drive Disc storage open in the game) to print the
+   scanned discs, their state and any unreadable panels. The status line also shows the ZOD live
+   feed state and disc count when the packet-capture app is running.
+6. **Cancel job** (or `Ctrl+Alt+Q`) cancels a running job in-app; remaining instructions are
    reported as `aborted`.
-6. Settings are saved to `Data\manager_settings.json` in the build output folder.
+7. Settings are saved to `Data\manager_settings.json` in the build output folder.
 
 ### Capturing the calibration screenshots
 
@@ -126,7 +146,10 @@ ZZZManager.exe --capture <shot-id> [--process name] [--backend gdi|dxgi] [--out 
                [--profile name] [--note text] [--no-front]
                                                         Capture a shot without opening the window.
 ZZZManager.exe --ocr-smoke [--image <png>] [--profile name]
-                                                        Load the OCR runtime and optionally OCR a capture.
+                                                        Load the OCR runtime and optionally OCR a capture
+                                                        (prints panel state and fingerprint too).
+ZZZManager.exe --scan-verify [--process name] [--backend gdi|dxgi] [--profile name] [--json]
+                                                        Walk the open Drive Disc storage (verify only).
 ```
 
 ## Project layout

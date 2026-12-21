@@ -1,6 +1,6 @@
 # ZZZ Manager — Implementation Plan
 
-Status: planned, not started. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
+Status: M0, M1 and M2 are implemented; M3 (T/R executor) is next. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
 
 ## 1. Goal
 
@@ -261,11 +261,9 @@ after each key.
   any key is pressed in a live game.
 - Layout profiles blocked until English 1920×1080 calibration screenshots are captured.
 
-## 11. Immediate next steps (M0)
+## 11. Next steps
 
-1. SDK 10.0.405 is installed and on PATH (done). Clone `ZztIsolation/ZZZ-Scanner.Next` into
-   `D:\AI\projects\ZZZ-Manager` and initialize the fork; confirm it builds on `net10.0-windows`
-   (retarget from net8.0 if needed).
-2. Fetch the PP-OCRv5 ONNX model from its official release.
-3. Strip the fork to the capture/OCR/navigation/preflight foundation.
-4. Build the calibration capture tool and hand it to the user for the 1920×1080 English screenshots.
+M0–M2 are done (calibration
+foundation, local API/job engine/matcher, English warehouse scan with verify-only report and the
+ZOD live feed client). Next is **M3**: the `T`/`R` executor with post-press verification so `/lock`
+and `/dismantle` work end to end from the site's Disc management page.

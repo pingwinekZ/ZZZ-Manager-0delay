@@ -11,8 +11,11 @@ public readonly record struct ParsedDiscTitle(string SetName, int? Slot, string 
     public string NameKey => DiscPanelText.NameKey(SetName);
 }
 
-/// <summary>One substat row: label (without the optional "+n" upgrade counter) and displayed value.</summary>
-public readonly record struct ParsedSubStat(string Label, string Value, double NumericValue, bool IsPercent);
+/// <summary>
+/// One substat row: label (without the optional "+n" upgrade counter), displayed value and the
+/// OCR'd upgrade counter when present (<c>+3</c> means three level-up rolls, so four total rolls).
+/// </summary>
+public readonly record struct ParsedSubStat(string Label, string Value, double NumericValue, bool IsPercent, int? Counter = null);
 
 /// <summary>Structured view of an OCR'd disc detail panel.</summary>
 public sealed record ParsedDiscPanel(
@@ -47,6 +50,19 @@ public static class DiscPanelText
     private static readonly Regex Whitespace = new(
         @"\s+",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex ThousandsSeparator = new(
+        @"^\d{1,3}(?:,\d{3})+$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    // Stray punctuation PP-OCRv5 sometimes puts around a value (" :550 ", "550|", full-width
+    // "：550"). Only non-numeric punctuation is stripped; digits, signs, decimal/thousands
+    // separators and '%' stay untouched so malformed values still fail closed.
+    private static readonly char[] ValueEdgeNoise =
+    [
+        ':', ';', '\'', '"', '|', '!', '`', '~', '^', '_', '*', '=', '[', ']', '{', '}',
+        '(', ')', '、', '。', '·', '•', '–', '—', '―', '“', '”', '‘', '’', '«', '»',
+    ];
 
     public static string Clean(string? text)
     {
@@ -164,6 +180,21 @@ public static class DiscPanelText
         return match.Success ? match.Groups["name"].Value.TrimEnd() : cleaned;
     }
 
+    /// <summary>Reads the orange "+n" upgrade counter from a substat label when OCR kept it.</summary>
+    public static bool TryParseUpgradeCounter(string? label, out int counter)
+    {
+        counter = 0;
+        var cleaned = Clean(label);
+        if (cleaned.Length == 0)
+        {
+            return false;
+        }
+
+        var match = UpgradeSuffix.Match(cleaned);
+        return match.Success
+            && int.TryParse(match.Groups["upgrades"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out counter);
+    }
+
     /// <summary>True when the OCR text is the "Set Effect" heading (including truncated "et Effect").</summary>
     public static bool IsSetEffectHeading(string? label)
     {
@@ -181,6 +212,14 @@ public static class DiscPanelText
             return false;
         }
 
+        // The Chinese PP-OCRv5 model occasionally emits full-width digits or punctuation
+        // (U+FF1A '：' before "550", U+FF05 '％'). NFKC maps those to their ASCII forms.
+        cleaned = Clean(cleaned.Normalize(NormalizationForm.FormKC)).Trim(ValueEdgeNoise);
+        if (cleaned.Length == 0)
+        {
+            return false;
+        }
+
         var match = NumberValue.Match(cleaned);
         if (!match.Success)
         {
@@ -188,7 +227,18 @@ public static class DiscPanelText
         }
 
         percent = match.Groups["percent"].Success;
-        var number = match.Groups["number"].Value.Replace(',', '.');
+        var number = match.Groups["number"].Value;
+        // The game writes thousands with a comma ("2,200"), while a decimal comma is rare OCR
+        // noise ("4,8%"). A comma followed by exactly three digits is a thousands separator.
+        if (ThousandsSeparator.IsMatch(number))
+        {
+            number = number.Replace(",", string.Empty);
+        }
+        else
+        {
+            number = number.Replace(',', '.');
+        }
+
         return double.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
     }
 
@@ -213,7 +263,8 @@ public static class DiscPanelText
                 break;
             }
 
-            result.Add(new ParsedSubStat(baseLabel, Clean(value), number, percent));
+            int? counter = TryParseUpgradeCounter(label, out var parsedCounter) ? parsedCounter : null;
+            result.Add(new ParsedSubStat(baseLabel, Clean(value), number, percent, counter));
         }
 
         return result;

@@ -537,7 +537,13 @@ internal enum RowAdvanceDecision
     Ambiguous
 }
 
-internal readonly record struct RowVisualSignature(ulong Hash, short[] NormalizedLuminance);
+public readonly record struct RowVisualSignature(ulong Hash, short[] NormalizedLuminance);
+
+/// <summary>Test seam: builds a row signature from explicit normalized luminance samples.</summary>
+public static class RowVisualSignatureFactory
+{
+    public static RowVisualSignature FromLuminance(params short[] normalized) => new(0, normalized);
+}
 
 internal static class RowVisualSignatureExtractor
 {

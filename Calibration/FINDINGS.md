@@ -26,6 +26,53 @@ game text in English). These drive the layout profile and the later scan/executo
     slot digit and extracts slots 1–6. Set-name keys ignore spaces/punctuation (`Bunnyin` =
     `Bunny in`).
 
+## M2 verify-only scan findings (2026-12-21)
+
+- The English detail panel omits `%` on percent stat labels: the `DEF` row shows `14.4%` and the
+  `ATK` row shows `6%`. The `%` on the value tells flat (`def`, `atk`) and percent (`def_`, `atk_`)
+  keys apart; `DiscPanelInterpreter` resolves with that hint.
+- The orange counter is the number of level-up rolls; total `upgrades` = counter + 1, which always
+  equals the roll count derived from the displayed value (e.g. `PEN +3` and `36` = 4 rolls,
+  `ATK +1` and `38` = 2 rolls).
+- Main-stat values use a thousands comma (`2,200` = 2200, not 2.2).
+- PP-OCRv5 runs a Chinese model even on the English UI and occasionally emits full-width
+  punctuation/numerals: the level-0 Bloodwing Nocturne [1] capture reads the main stat value as
+  `：550` (U+FF1A) instead of `550`. `DiscPanelText.TryParseStatValue` applies NFKC and trims
+  stray edge punctuation before parsing. When the value still cannot be parsed, the slot's
+  allowed main-stat keys disambiguate labels like `HP` (slot 1 = flat `hp`, slot 4–6 = `hp_`);
+  the panel still fails closed on the unreadable value.
+- Set names are matched with a conservative edit-distance fallback after exact matching: a
+  one-edit OCR slip on a long set name (`Bloodwingo Nocturne` → `Bloodwing Nocturne`) resolves
+  when the runner-up catalog entry is at least two edits farther away; short or ambiguous names
+  stay unknown.
+- Detail-panel state probes at 1920×1080 (profile points `lockButton` [1523,838],
+  `trashButton` [1444,838], `rarityBadge` [1433,414]): an active (locked / discarded) button has a
+  light-gray circle with a dark glyph (median luminance in a 40×40 box ≈ 89–141) while an inactive
+  button is dark with a bright glyph (≈ 0–12); threshold 50 separates them. The rarity badge's
+  saturated pixels average to the profile rarity colors (S ≈ (242,181,22)).
+- The Drive Disc Storage grid auto-scrolls the list when a disc in the top visible row or the
+  bottom visible row is selected while the list is not at that end (this cannot be disabled).
+  The scan walk avoids both edge rows: at the list top it reads rows 1–3, then scrolls two rows
+  per step and reads only rows 2–3, and at the list bottom it also reads row 4 (safe there).
+- Panel-change waits use a dense probe over `panelChangeProbeRect`: a 2 px luminance grid with a
+  ≥28-level difference threshold (at least 8 changed samples). The earlier 4×12 sparse signature
+  missed one-digit/substat differences on similar discs and fell through to the 1.2 s load
+  timeout, making those cells ~1 s slower. The scanner now logs the timing summary and any slow
+  cells (≥300 ms panel wait or timeout).
+- Scrolling is verified from the list scrollbar thumb, not from row pixels: the thumb is a solid
+  light-gray bar (≈ RGB 128,128,128) in the strip at x≈1364–1367 between arrow marks at
+  y≈224–229 and y≈874–879. The profile points `scrollBarTop` [1366,242] and `scrollBarBottom`
+  [1366,862] bound the sampled track; the thumb's subpixel top/bottom (luminance-weighted
+  centroid, threshold 45% of `colors.scrollBar`) gives a height of ≈365 px at 57 discs / 4 visible
+  rows and ≈12 px at 1961 discs. One wheel notch moves one row, shifting the thumb by
+  thumb-height / visible-rows ≈ 88 px at 57 discs and ≈3 px at 1961 discs; two-row scrolling uses
+  two 1-row notches. Row-pixel signatures were ambiguous on near-identical disc rows, so the walk
+  decides scroll movement from the thumb displacement and fails closed if the thumb is missing or
+  the shift is not clearly 0, 1 or 2 rows.
+- `--ocr-smoke --image` on the three warehouse captures prints the fingerprint and state:
+  unlocked → `locked=false, discarded=false, rarity=S`; locked → `locked=true, discarded=false`;
+  discarded → `locked=false, discarded=true`.
+
 ## Disc states and key hints
 
 - Key hints are at the bottom-right of the storage screen: `R Discard` / `T Lock` for a normal
