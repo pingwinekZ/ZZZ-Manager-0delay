@@ -179,6 +179,51 @@ public static class WarehousePreflightEvaluator
             normalized);
     }
 
+    /// <summary>
+    /// Evaluates a header whose title and [ current / capacity ] count are read from separate
+    /// rectangles (the count rectangle contains only the number, because a region spanning title
+    /// and count fails OCR). Title detection uses <paramref name="titleText"/>; the inventory
+    /// count is parsed from <paramref name="countText"/> (or from the title text when no separate
+    /// count text is supplied).
+    /// </summary>
+    public static WarehouseHeaderProbeResult EvaluateHeader(
+        string? titleText,
+        float titleConfidence,
+        string? countText,
+        WarehousePreflightPolicy? policy = null,
+        bool usedNormalizedImage = false)
+    {
+        var result = EvaluateHeader(titleText, titleConfidence, policy, usedNormalizedImage);
+        if (string.IsNullOrWhiteSpace(countText))
+        {
+            return result;
+        }
+
+        policy ??= new WarehousePreflightPolicy();
+        var normalizedCount = NormalizeHeaderText(countText);
+        int? inventoryCount = null;
+        int? inventoryCapacity = null;
+        var match = InventoryCountPattern.Match(normalizedCount);
+        if (match.Success
+            && int.TryParse(match.Groups["current"].Value, out var current)
+            && int.TryParse(match.Groups["capacity"].Value, out var capacity)
+            && current >= 0
+            && current <= capacity
+            && capacity >= policy.MinimumInventoryCapacity
+            && capacity <= policy.MaximumInventoryCapacity)
+        {
+            inventoryCount = current;
+            inventoryCapacity = capacity;
+        }
+
+        return result with
+        {
+            InventoryCount = inventoryCount,
+            InventoryCapacity = inventoryCapacity,
+            NormalizedText = result.NormalizedText.Length > 0 ? result.NormalizedText : normalizedCount
+        };
+    }
+
     public static WarehouseHeaderProbeResult ChooseHeaderResult(
         WarehouseHeaderProbeResult original,
         WarehouseHeaderProbeResult normalized)

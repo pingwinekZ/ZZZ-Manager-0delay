@@ -223,10 +223,19 @@ public sealed class PaddleOcrRecognizer : IDisposable
                 maxIndex--;
                 if (maxIndex == _characterDict.Length)
                 {
-                    break;
-                }
+                    // The PP-OCRv5 recognition head has one extra class after the dictionary for
+                    // the ASCII space; PP-OCR dictionaries list a different blank-like space
+                    // character, so the space must be emitted here instead of ending the text.
+                    if (maxIndex != previous)
+                    {
+                        chars.Add(" ");
+                        score += maxScore;
+                        count++;
+                    }
 
-                if (maxIndex >= 0 && maxIndex < _characterDict.Length)
+                    previous = maxIndex;
+                }
+                else if (maxIndex >= 0 && maxIndex < _characterDict.Length)
                 {
                     if (maxIndex != previous)
                     {
@@ -244,7 +253,7 @@ public sealed class PaddleOcrRecognizer : IDisposable
             }
 
             list.Add(count > 0
-                ? new OcrResult(score / count, string.Concat(chars))
+                ? new OcrResult(score / count, string.Concat(chars).Trim())
                 : new OcrResult(0, string.Empty));
         }
 

@@ -75,6 +75,13 @@ public sealed class ScanProfile
     public Dictionary<string, int[]> Colors { get; set; } = new();
     public Dictionary<string, int[]> Rectangles { get; set; } = new();
 
+    /// <summary>
+    /// Optional dynamic row anchoring (see <see cref="RowAnchorLayout"/>). Null keeps the
+    /// rectangles fixed (warehouse profile); the agent Equipment preview enables it because the
+    /// stats block shifts down with a two-line disc title.
+    /// </summary>
+    public RowAnchorLayout? RowAnchor { get; set; }
+
     public PointF Point(string key)
     {
         var point = Points[key];
@@ -139,6 +146,45 @@ public sealed class ScanProfile
             "subStatValue4"
         ];
     }
+}
+
+/// <summary>
+/// Dynamic row anchoring for preview panels whose content shifts vertically with the number of
+/// title lines (the agent Equipment tab preview). The anchor row (the dark level pill) is located
+/// inside a vertical search band; every ordered preview rectangle except the title is shifted by
+/// the measured offset relative to the seed layout, and the title lines are laid out between the
+/// fixed title top and <see cref="TitleLevelGap"/> above the detected anchor row.
+/// </summary>
+public sealed class RowAnchorLayout
+{
+    /// <summary>"levelPill" enables anchoring; empty or any other value keeps rectangles fixed.</summary>
+    public string Mode { get; set; } = "";
+
+    /// <summary>Rectangle key of the anchor row (default: the level pill).</summary>
+    public string AnchorKey { get; set; } = "level";
+
+    /// <summary>Rectangle key of the multi-line title (default: name).</summary>
+    public string TitleKey { get; set; } = "name";
+
+    /// <summary>Top of the anchor pill in the seed layout (the two-line title capture).</summary>
+    public int SeedAnchorTop { get; set; }
+
+    public int SearchTop { get; set; }
+    public int SearchBottom { get; set; }
+    public int ProbeX1 { get; set; }
+    public int ProbeX2 { get; set; }
+    public int DarkThreshold { get; set; } = 12;
+    public double MinimumDarkFraction { get; set; } = 0.55;
+    public int MinimumRunHeight { get; set; } = 24;
+    public int TitleLevelGap { get; set; } = 16;
+    public int TitleLinePitch { get; set; } = 33;
+    public int SeedTitleLines { get; set; } = 2;
+    public int MaximumTitleLines { get; set; } = 3;
+
+    /// <summary>Split rectangles that contain two or more stacked text lines (wrapped name/labels) into one OCR region per line.</summary>
+    public bool SplitWrappedLines { get; set; } = true;
+
+    public bool IsEnabled => string.Equals(Mode, "levelPill", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed class VisualProbeOptions

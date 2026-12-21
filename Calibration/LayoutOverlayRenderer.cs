@@ -22,10 +22,9 @@ public static class LayoutOverlayRenderer
     private static readonly Color SelectionColor = Color.FromArgb(255, 255, 255, 255);
     private static readonly Color SelectionBorderColor = Color.FromArgb(255, 0, 140, 200);
     private static readonly Color GroupSelectionColor = Color.FromArgb(255, 120, 255, 140);
-    public const float HandleSize = 8f;
+    private const float GridHandleHitSize = 9f;
 
-    private static bool IsGridDriverKey(string key) =>
-        key is "driveDiscOffset" or "driveDiscStep" or "selectionTileCenterOffset" or "statBackgroundOffset";
+    public const float HandleSize = 8f;
 
     public static void Draw(
         Graphics graphics,
@@ -68,24 +67,42 @@ public static class LayoutOverlayRenderer
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
         using var labelFont = new Font("Segoe UI", 8f, FontStyle.Bold, GraphicsUnit.Point);
 
-        // Grid cells: center of every visible tile (1-based row/column).
-        var offset = profile.Points.GetValueOrDefault("driveDiscOffset");
-        var step = profile.Points.GetValueOrDefault("driveDiscStep");
-        var centerOffset = profile.Points.GetValueOrDefault("selectionTileCenterOffset", [-49, -53]);
-        if (offset is not null && step is not null)
+        // Grid cells: center of every visible tile (1-based row/column). The spacing handles sit
+        // halfway between the first two cells of the first row/column.
+        var grid = GridGeometry.FromProfile(profile);
+        if (grid is { } geometry)
         {
             using var cellPen = new Pen(CellColor, 1.5f);
             using var cellBrush = new SolidBrush(Color.FromArgb(210, CellColor));
             var offsetSelected = selected.Contains(new ProfileTarget("driveDiscOffset", true));
-            for (var row = 1; row <= profile.VisibleRows; row++)
+            var stepSelected = selected.Contains(new ProfileTarget("driveDiscStep", true));
+            var radius = Math.Max(2f, 5f * Math.Max(scaleX, scaleY));
+
+            using var guidePen = new Pen(Color.FromArgb(150, CellColor), 1f)
             {
-                for (var column = 1; column <= profile.VisibleColumns; column++)
+                DashStyle = DashStyle.Dash
+            };
+            if (geometry.ColumnSpacingHandle is { } columnHandle)
+            {
+                var first = geometry.CellCenter(1, 1);
+                var second = geometry.CellCenter(1, 2);
+                graphics.DrawLine(guidePen, X(first.X), Y(first.Y), X(second.X), Y(second.Y));
+            }
+
+            if (geometry.RowSpacingHandle is { } rowHandle)
+            {
+                var first = geometry.CellCenter(1, 1);
+                var second = geometry.CellCenter(2, 1);
+                graphics.DrawLine(guidePen, X(first.X), Y(first.Y), X(second.X), Y(second.Y));
+            }
+
+            for (var row = 1; row <= geometry.Rows; row++)
+            {
+                for (var column = 1; column <= geometry.Columns; column++)
                 {
-                    var cx = offset[0] + (column * step[0]) + centerOffset[0];
-                    var cy = offset[1] + (row * step[1]) + centerOffset[1];
+                    var (cx, cy) = geometry.CellCenter(row, column);
                     var px = X(cx);
                     var py = Y(cy);
-                    var radius = Math.Max(2f, 5f * Math.Max(scaleX, scaleY));
                     graphics.DrawEllipse(cellPen, px - radius, py - radius, radius * 2, radius * 2);
                     graphics.FillEllipse(cellBrush, px - 1.5f, py - 1.5f, 3f, 3f);
 
@@ -96,6 +113,17 @@ public static class LayoutOverlayRenderer
                         graphics.DrawEllipse(highlightPen, px - radius - 3, py - radius - 3, (radius + 3) * 2, (radius + 3) * 2);
                     }
                 }
+            }
+
+            // Spacing handles: squares between the first two cells of the first row and column.
+            if (geometry.ColumnSpacingHandle is { } columnPoint)
+            {
+                DrawGridHandle(graphics, X((float)columnPoint.X), Y((float)columnPoint.Y), stepSelected, horizontal: true);
+            }
+
+            if (geometry.RowSpacingHandle is { } rowPoint)
+            {
+                DrawGridHandle(graphics, X((float)rowPoint.X), Y((float)rowPoint.Y), stepSelected, horizontal: false);
             }
         }
 
@@ -115,7 +143,7 @@ public static class LayoutOverlayRenderer
                 "rowAlignProbeRect" => (ProbeColor, 1.5f, true),
                 "detailPanel" => (PanelColor, 2.5f, false),
                 "panelChangeProbeRect" => (ProbeColor, 1.5f, true),
-                "inventoryCount" => (InventoryColor, 2f, false),
+                "inventoryCount" or "warehouseTitle" => (InventoryColor, 2f, false),
                 _ => (RoiColor, 1.5f, false)
             };
             if (isSelected)
@@ -153,7 +181,14 @@ public static class LayoutOverlayRenderer
         var cross = Math.Max(4f, 7f * Math.Max(scaleX, scaleY));
         foreach (var (key, point) in profile.Points)
         {
-            if (IsGridDriverKey(key) && !selected.Contains(new ProfileTarget(key, true)))
+            // The grid offset/step drivers are represented by the yellow cell dots and the spacing
+            // handles instead of crosshairs.
+            if (key is "driveDiscOffset" or "driveDiscStep")
+            {
+                continue;
+            }
+
+            if (GridGeometry.IsDriverKey(key) && !selected.Contains(new ProfileTarget(key, true)))
             {
                 continue;
             }
@@ -199,6 +234,13 @@ public static class LayoutOverlayRenderer
             }
         }
 
+        if (grid is { } gridInfo
+            && primary is { IsPoint: true } gridTarget
+            && gridTarget.Key is "driveDiscOffset" or "driveDiscStep" or "selectionTileCenterOffset")
+        {
+            legend += $" | grid first=({gridInfo.FirstCenterX},{gridInfo.FirstCenterY}) step=({gridInfo.StepX},{gridInfo.StepY})";
+        }
+
         if (multiple)
         {
             legend += $" | {selected.Count} targets selected (drag or arrow keys moves all)";
@@ -211,6 +253,33 @@ public static class LayoutOverlayRenderer
             legendSize.Width + 10, legendSize.Height + 4);
         graphics.FillRectangle(legendBrush, legendRect);
         graphics.DrawString(legend, labelFont, legendText, legendRect.X + 5, legendRect.Y + 2);
+    }
+
+    private static void DrawGridHandle(Graphics graphics, float x, float y, bool selected, bool horizontal)
+    {
+        var size = GridHandleHitSize;
+        var half = size / 2f;
+        var rectangle = new RectangleF(x - half, y - half, size, size);
+        using var fill = new SolidBrush(CellColor);
+        using var border = new Pen(Color.FromArgb(40, 32, 0), 1.5f);
+        graphics.FillRectangle(fill, rectangle);
+        graphics.DrawRectangle(border, rectangle.X, rectangle.Y, rectangle.Width, rectangle.Height);
+        if (selected)
+        {
+            using var halo = new Pen(SelectionColor, 2f);
+            graphics.DrawRectangle(halo, rectangle.X - 2f, rectangle.Y - 2f, rectangle.Width + 4f, rectangle.Height + 4f);
+        }
+
+        // Small tick showing the axis the handle controls.
+        using var tick = new Pen(Color.FromArgb(50, 40, 0), 1.5f);
+        if (horizontal)
+        {
+            graphics.DrawLine(tick, x - 3f, y, x + 3f, y);
+        }
+        else
+        {
+            graphics.DrawLine(tick, x, y - 3f, x, y + 3f);
+        }
     }
 
     public static void DrawHandles(Graphics graphics, float x, float y, float width, float height)

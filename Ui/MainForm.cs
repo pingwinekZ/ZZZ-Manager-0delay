@@ -497,7 +497,10 @@ public sealed class MainForm : Form
             Text = "Click a rectangle/point to select it. Ctrl+click toggles targets in/out of the selection " +
                 "(Shift+click adds); dragging any selected target, or using the arrow keys (Shift = 10 px), " +
                 "moves every selected target together. Drag a white square handle to resize (single rectangle " +
-                "only); X1/Y1/X2/Y2 edit the primary target. Esc clears the selection. Run OCR on preview to test."
+                "only). Yellow dots are the disc grid cells: drag any dot to move the whole grid; drag the " +
+                "yellow squares between the first two dots of the first row/column to change column/row " +
+                "spacing (arrow keys fine-tune when driveDiscStep is selected). X1/Y1/X2/Y2 edit the primary " +
+                "target. Esc clears the selection. Run OCR on preview to test."
         };
         layout.Controls.Add(hint, 0, 1);
 
@@ -869,8 +872,23 @@ public sealed class MainForm : Form
         var standardScreen = _profile.StandardScreen;
         if (selected.IsPoint && _profile.Points.TryGetValue(selected.Key, out var point))
         {
-            point[0] = Math.Clamp((int)_x1Spin.Value, 0, standardScreen[0]);
-            point[1] = Math.Clamp((int)_y1Spin.Value, 0, standardScreen[1]);
+            var nextX = Math.Clamp((int)_x1Spin.Value, 0, standardScreen[0]);
+            var nextY = Math.Clamp((int)_y1Spin.Value, 0, standardScreen[1]);
+            if (selected.Key == "driveDiscStep"
+                && _profile.Points.TryGetValue("driveDiscOffset", out var offset)
+                && offset.Length >= 2
+                && point.Length >= 2)
+            {
+                // The first grid cell is offset + step (+ selection center offset). Keep that
+                // anchor fixed when the step is typed in, exactly like dragging the spacing handle.
+                nextX = Math.Clamp(nextX, 1, Math.Max(1, point[0] + offset[0]));
+                nextY = Math.Clamp(nextY, 1, Math.Max(1, point[1] + offset[1]));
+                offset[0] += point[0] - nextX;
+                offset[1] += point[1] - nextY;
+            }
+
+            point[0] = nextX;
+            point[1] = nextY;
         }
         else if (!selected.IsPoint && _profile.Rectangles.TryGetValue(selected.Key, out var rect))
         {
@@ -1409,8 +1427,7 @@ public sealed class MainForm : Form
     /// </summary>
     private sealed class PreviewPanel : Control
     {
-        private static readonly string[] GridDriverKeys =
-            ["driveDiscOffset", "driveDiscStep", "selectionTileCenterOffset", "statBackgroundOffset"];
+        private const int MinimumGridStep = 16;
 
         private readonly record struct DragState(ProfileTarget Target, int[] Values);
 
@@ -1424,6 +1441,8 @@ public sealed class MainForm : Form
         private readonly List<DragState> _dragOriginals = new();
         private bool _dragging;
         private int _dragHandle = -1;
+        private int _dragGridHandle;
+        private int[]? _dragGridOriginals;
         private Point _dragStartClient;
         private bool _dragMoved;
         private ProfileTarget? _collapseTargetOnClick;
@@ -1602,6 +1621,28 @@ public sealed class MainForm : Form
             var scaleX = fit.Width / (float)_profile.StandardScreen[0];
             var scaleY = fit.Height / (float)_profile.StandardScreen[1];
 
+            // Grid cell dots are drawn on top of every rectangle, so they take priority over the
+            // rectangle under the cursor; dragging a dot moves the whole grid (driveDiscOffset).
+            if (GridGeometry.FromProfile(_profile) is { } geometry)
+            {
+                var radius = Math.Max(7f, (5f * Math.Max(scaleX, scaleY)) + 3f);
+                for (var row = 1; row <= geometry.Rows; row++)
+                {
+                    for (var column = 1; column <= geometry.Columns; column++)
+                    {
+                        var (cx, cy) = geometry.CellCenter(row, column);
+                        var px = fit.X + (cx * scaleX);
+                        var py = fit.Y + (cy * scaleY);
+                        var dx = px - client.X;
+                        var dy = py - client.Y;
+                        if ((dx * dx) + (dy * dy) <= radius * radius)
+                        {
+                            return new ProfileTarget("driveDiscOffset", true);
+                        }
+                    }
+                }
+            }
+
             string? bestRect = null;
             var bestArea = float.MaxValue;
             foreach (var (key, rect) in _profile.Rectangles)
@@ -1633,7 +1674,7 @@ public sealed class MainForm : Form
             var bestDistance = 9f;
             foreach (var (key, point) in _profile.Points)
             {
-                if (GridDriverKeys.Contains(key))
+                if (GridGeometry.IsDriverKey(key))
                 {
                     continue;
                 }
@@ -1699,6 +1740,55 @@ public sealed class MainForm : Form
             return best;
         }
 
+        /// <summary>
+        /// Returns which grid spacing handle (column or row) is under the mouse, or 0.
+        /// </summary>
+        private int GridHandleHit(Point client)
+        {
+            if (_profile is null || _image is null || !_overlay || GridGeometry.FromProfile(_profile) is not { } geometry)
+            {
+                return 0;
+            }
+
+            var fit = Fit;
+            var scaleX = fit.Width / (float)_profile.StandardScreen[0];
+            var scaleY = fit.Height / (float)_profile.StandardScreen[1];
+            const float hitRadius = 10f;
+            var best = 0;
+            var bestDistance = hitRadius;
+
+            float Distance((double X, double Y) point)
+            {
+                var x = fit.X + ((float)point.X * scaleX);
+                var y = fit.Y + ((float)point.Y * scaleY);
+                var dx = x - client.X;
+                var dy = y - client.Y;
+                return MathF.Sqrt((dx * dx) + (dy * dy));
+            }
+
+            if (geometry.ColumnSpacingHandle is { } column)
+            {
+                var distance = Distance(column);
+                if (distance <= bestDistance)
+                {
+                    bestDistance = distance;
+                    best = GridGeometry.ColumnStepHandle;
+                }
+            }
+
+            if (geometry.RowSpacingHandle is { } row)
+            {
+                var distance = Distance(row);
+                if (distance <= bestDistance)
+                {
+                    bestDistance = distance;
+                    best = GridGeometry.RowStepHandle;
+                }
+            }
+
+            return best;
+        }
+
         // ----- Mouse / keyboard editing --------------------------------------------------
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -1720,6 +1810,19 @@ public sealed class MainForm : Form
                     BeginDrag(e.Location, handle);
                     return;
                 }
+            }
+
+            var gridHandle = GridHandleHit(e.Location);
+            if (gridHandle != 0)
+            {
+                var stepTarget = new ProfileTarget("driveDiscStep", true);
+                if (!(_selection.Count == 1 && _selection.Contains(stepTarget) && Equals(_primary, stepTarget)))
+                {
+                    ApplySelection([stepTarget], stepTarget);
+                }
+
+                BeginDrag(e.Location, -1, gridHandle);
+                return;
             }
 
             var ctrl = (ModifierKeys & Keys.Control) == Keys.Control;
@@ -1894,10 +1997,17 @@ public sealed class MainForm : Form
                 }
             }
 
+            var gridHandle = GridHandleHit(client);
+            if (gridHandle != 0)
+            {
+                Cursor = gridHandle == GridGeometry.ColumnStepHandle ? Cursors.SizeWE : Cursors.SizeNS;
+                return;
+            }
+
             Cursor = HitTest(client) is null ? Cursors.Default : Cursors.SizeAll;
         }
 
-        private void BeginDrag(Point client, int handle)
+        private void BeginDrag(Point client, int handle, int gridHandle = 0)
         {
             if (_profile is null || _selection.Count == 0)
             {
@@ -1905,7 +2015,21 @@ public sealed class MainForm : Form
             }
 
             _dragOriginals.Clear();
-            if (handle >= 0)
+            _dragGridHandle = 0;
+            _dragGridOriginals = null;
+            if (gridHandle != 0)
+            {
+                if (!_profile.Points.TryGetValue("driveDiscStep", out var step)
+                    || !_profile.Points.TryGetValue("driveDiscOffset", out var offset))
+                {
+                    return;
+                }
+
+                // [stepX, stepY, offsetX, offsetY]
+                _dragGridHandle = gridHandle;
+                _dragGridOriginals = [step[0], step[1], offset[0], offset[1]];
+            }
+            else if (handle >= 0)
             {
                 var target = SingleRectTarget;
                 if (target is not { } rectTarget || !_profile.Rectangles.TryGetValue(rectTarget.Key, out var rect))
@@ -1933,7 +2057,7 @@ public sealed class MainForm : Form
                 }
             }
 
-            if (_dragOriginals.Count == 0)
+            if (_dragOriginals.Count == 0 && _dragGridHandle == 0)
             {
                 return;
             }
@@ -1950,6 +2074,8 @@ public sealed class MainForm : Form
             _dragging = false;
             _dragOriginals.Clear();
             _dragHandle = -1;
+            _dragGridHandle = 0;
+            _dragGridOriginals = null;
             _dragMoved = false;
             _collapseTargetOnClick = null;
             if (Capture)
@@ -1968,7 +2094,7 @@ public sealed class MainForm : Form
 
         private void ApplyDrag(Point client)
         {
-            if (!_dragging || _profile is null || _dragOriginals.Count == 0)
+            if (!_dragging || _profile is null || (_dragOriginals.Count == 0 && _dragGridHandle == 0))
             {
                 return;
             }
@@ -1983,6 +2109,52 @@ public sealed class MainForm : Form
             if (deltaX != 0 || deltaY != 0)
             {
                 _dragMoved = true;
+            }
+
+            if (_dragGridHandle != 0 && _dragGridOriginals is { Length: 4 } gridOriginals
+                && GridGeometry.FromProfile(_profile) is { } geometry)
+            {
+                // The spacing handles sit halfway between the first two cells of the first
+                // row/column, so moving a handle by delta changes the step by 2*delta. The
+                // anchor (offset + step, i.e. the first cell) stays fixed.
+                if (!_profile.Points.TryGetValue("driveDiscStep", out var step)
+                    || !_profile.Points.TryGetValue("driveDiscOffset", out var offset))
+                {
+                    return;
+                }
+
+                var changed = false;
+                if (_dragGridHandle == GridGeometry.ColumnStepHandle)
+                {
+                    var anchored = gridOriginals[0] + gridOriginals[2];
+                    var maximum = MaxGridStep(geometry.FirstCenterX, geometry.Columns, standardWidth, anchored);
+                    var next = Math.Clamp(gridOriginals[0] + (2 * deltaX), MinimumGridStep, maximum);
+                    if (next != step[0])
+                    {
+                        step[0] = next;
+                        offset[0] = anchored - next;
+                        changed = true;
+                    }
+                }
+                else
+                {
+                    var anchored = gridOriginals[1] + gridOriginals[3];
+                    var maximum = MaxGridStep(geometry.FirstCenterY, geometry.Rows, standardHeight, anchored);
+                    var next = Math.Clamp(gridOriginals[1] + (2 * deltaY), MinimumGridStep, maximum);
+                    if (next != step[1])
+                    {
+                        step[1] = next;
+                        offset[1] = anchored - next;
+                        changed = true;
+                    }
+                }
+
+                if (changed)
+                {
+                    NotifyGeometryChanged();
+                }
+
+                return;
             }
 
             if (_dragHandle >= 0)
@@ -2054,6 +2226,12 @@ public sealed class MainForm : Form
                 return;
             }
 
+            if (_selection.Count == 1 && _selection[0] == new ProfileTarget("driveDiscStep", true))
+            {
+                NudgeGridStep(deltaX, deltaY);
+                return;
+            }
+
             var states = new List<DragState>();
             foreach (var target in _selection)
             {
@@ -2088,6 +2266,64 @@ public sealed class MainForm : Form
             }
 
             NotifyGeometryChanged();
+        }
+
+        /// <summary>
+        /// Arrow keys on the selected driveDiscStep point adjust the column/row spacing by 1 px
+        /// while compensating driveDiscOffset so the first grid cell stays anchored.
+        /// </summary>
+        private void NudgeGridStep(int deltaStepX, int deltaStepY)
+        {
+            if (_profile is null || GridGeometry.FromProfile(_profile) is not { } geometry
+                || !_profile.Points.TryGetValue("driveDiscStep", out var step)
+                || !_profile.Points.TryGetValue("driveDiscOffset", out var offset))
+            {
+                return;
+            }
+
+            var changed = false;
+            if (deltaStepX != 0 && geometry.Columns >= 2)
+            {
+                var anchored = offset[0] + step[0];
+                var maximum = MaxGridStep(geometry.FirstCenterX, geometry.Columns, _profile.StandardScreen[0], anchored);
+                var next = Math.Clamp(step[0] + deltaStepX, MinimumGridStep, maximum);
+                if (next != step[0])
+                {
+                    step[0] = next;
+                    offset[0] = anchored - next;
+                    changed = true;
+                }
+            }
+
+            if (deltaStepY != 0 && geometry.Rows >= 2)
+            {
+                var anchored = offset[1] + step[1];
+                var maximum = MaxGridStep(geometry.FirstCenterY, geometry.Rows, _profile.StandardScreen[1], anchored);
+                var next = Math.Clamp(step[1] + deltaStepY, MinimumGridStep, maximum);
+                if (next != step[1])
+                {
+                    step[1] = next;
+                    offset[1] = anchored - next;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                NotifyGeometryChanged();
+            }
+        }
+
+        /// <summary>
+        /// Largest allowed grid step: keeps the last visible cell on screen and keeps
+        /// driveDiscOffset non-negative (offset + step is the anchored first-cell driver).
+        /// </summary>
+        private static int MaxGridStep(int firstCenter, int count, int standardExtent, int anchoredOffsetPlusStep)
+        {
+            var lastCellLimit = count > 1
+                ? (standardExtent - 4 - firstCenter) / (count - 1)
+                : standardExtent - 4 - firstCenter;
+            return Math.Max(MinimumGridStep, Math.Min(anchoredOffsetPlusStep, lastCellLimit));
         }
 
         private static (int Dx, int Dy) ClampGroupDelta(

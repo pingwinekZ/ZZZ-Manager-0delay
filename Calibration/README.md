@@ -28,3 +28,24 @@ Sidecar fields: `shotId`, `shotTitle`, `requiredShot`, `note`, `capturedAt`, `ap
 `meanLuminance`, `edgeDensityPermille`, `log`.
 
 See [FINDINGS.md](FINDINGS.md) for the English UI facts confirmed from these captures.
+
+## Profiles and layout editor
+
+- `warehouse-en-1920x1080` — Drive Disc Storage grid + detail panel. The header is split into
+  `warehouseTitle` (title text only) and `inventoryCount` (the number only, e.g. `1961/3000`),
+  because a single rectangle spanning `Drive Disc Storage [ 1961/3000 ]` fails OCR.
+- `agent-en-1920x1080` — Agent Equipment tab preview panel. Uses `rowAnchor` to locate the level
+  pill and shift the stat rows for one-line or two-line disc titles automatically.
+
+Editor tips:
+
+- Click a rectangle/point to select it. Ctrl+click toggles, Shift+click adds; drag any selected
+  target (or use the arrow keys, Shift = 10 px) to move all selected targets together.
+- Drag the white square handles on a single selected rectangle to resize it. X1/Y1/X2/Y2 edit the
+  primary target.
+- Yellow dots are the disc grid cell centers: drag any dot to move the whole grid
+  (`driveDiscOffset`). Drag the yellow squares halfway between the first two dots of the first
+  row/column to change column/row spacing (`driveDiscStep`); the first cell stays anchored.
+  With `driveDiscStep` selected, arrow keys fine-tune the spacing by 1 px.
+- Use **Save profile** to write `Data\scan_profiles.json` (source and build output), then run
+  `ZZZManager.exe --ocr-smoke --image <capture.png> --profile <name>` to check OCR values.

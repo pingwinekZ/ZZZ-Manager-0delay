@@ -43,3 +43,18 @@ game text in English). These drive the layout profile and the later scan/executo
   is selected), `Enhance`.
 - Owner-switch confirm popup: `<Disc set> [ 1 ] is currently equipped by <Agent>. Switch?` with
   `Cancel` / `Confirm` (the current owner's name is highlighted in orange).
+
+## Agent Equipment preview panel (calibration profile `agent-en-1920x1080`)
+
+- The selected disc preview in the middle of the Equipment tab has a 4×5 visible disc grid on the
+  left (4 columns, 5 rows) and a detail panel on the right (disc title, level pill, main stat row,
+  four sub-stat rows).
+- The disc title can be one line (`Yunkui Tales [ 1 ]`) or two lines (`Bunny in Wonderland` /
+  `[ 1 ]`). A wrapped title pushes the level pill and every stat row below it down by the same
+  amount (33 px at 1920×1080); row heights stay the same.
+- Because of that shift, the profile uses `rowAnchor` instead of separate profiles per title
+  length: the dark level pill is located in a vertical search band, the title lines are laid out
+  between the fixed title top and the gap above the pill, and every other preview rectangle is
+  shifted by the measured offset.
+- Wrapped labels (e.g. `Anomaly Proficiency` with `+1` on the next line) still fit in the same
+  row height and are OCR'd line by line, then joined with spaces.

@@ -12,13 +12,15 @@ public sealed record CaptureInspection(
     IReadOnlyList<OcrRoiReading> Rois,
     string HeaderText,
     float HeaderConfidence,
-    WarehouseHeaderProbeResult HeaderProbe,
-    double OcrMilliseconds);
+    string InventoryCountText,
+    WarehouseHeaderProbeResult? HeaderProbe,
+    double OcrMilliseconds,
+    RowAnchorInfo? RowAnchor = null);
 
 /// <summary>
-/// Runs the PP-OCRv5 recognizer over the layout profile's detail-panel rectangles of a captured
-/// client-area screenshot and evaluates the warehouse header probe. Used by the calibration tool to
-/// confirm the English wording and coordinates before any live-game action is enabled.
+/// Runs the PP-OCRv5 recognizer over the layout profile's rectangles of a captured client-area
+/// screenshot and evaluates the warehouse header probe. Used by the calibration tool to confirm
+/// the English wording and coordinates before any live-game action is enabled.
 /// </summary>
 public static class CaptureInspector
 {
@@ -46,31 +48,62 @@ public static class CaptureInspector
         PaddleOcrRecognizer recognizer,
         IReadOnlyList<string>? keys = null)
     {
+        return RecognizeCore(bitmap, profile, recognizer, keys).Readings;
+    }
+
+    private static (IReadOnlyList<OcrRoiReading> Readings, ResolvedProfileLayout Layout) RecognizeCore(
+        Bitmap bitmap,
+        ScanProfile profile,
+        PaddleOcrRecognizer recognizer,
+        IReadOnlyList<string>? keys)
+    {
         var requestedKeys = keys is { Count: > 0 } ? keys : profile.OrderedRoiKeys();
-        var entries = new List<(string Key, Rectangle Rect)>();
-        foreach (var key in requestedKeys)
+        var layout = ProfileRoiResolver.Resolve(profile, bitmap, requestedKeys);
+        var regions = new List<Rectangle>();
+        foreach (var roi in layout.Rois)
         {
-            if (profile.Rectangles.TryGetValue(key, out var points) && points.Length == 4)
+            foreach (var region in roi.OcrRegions)
             {
-                var rect = Rectangle.FromLTRB(points[0], points[1], points[2], points[3]);
-                entries.Add((key, ScaleProfileRect(profile, rect, bitmap.Size)));
+                regions.Add(ScaleProfileRect(profile, region, bitmap.Size));
             }
         }
 
-        if (entries.Count == 0)
+        var results = regions.Count == 0
+            ? []
+            : recognizer.Recognize(bitmap, regions.ToArray());
+
+        var readings = new List<OcrRoiReading>(layout.Rois.Count);
+        var index = 0;
+        foreach (var roi in layout.Rois)
         {
-            return [];
+            var parts = new List<string>(roi.OcrRegions.Count);
+            var scoreSum = 0f;
+            var scoreCount = 0;
+            for (var i = 0; i < roi.OcrRegions.Count; i++)
+            {
+                var result = index < results.Count ? results[index] : new OcrResult(0, string.Empty);
+                index++;
+                var text = result.Text?.Trim() ?? string.Empty;
+                if (text.Length > 0)
+                {
+                    parts.Add(text);
+                }
+
+                if (text.Length > 0 || result.Score > 0)
+                {
+                    scoreSum += result.Score;
+                    scoreCount++;
+                }
+            }
+
+            readings.Add(new OcrRoiReading(
+                roi.Key,
+                ScaleProfileRect(profile, roi.Rect, bitmap.Size),
+                scoreCount > 0 ? scoreSum / scoreCount : 0f,
+                string.Join(" ", parts)));
         }
 
-        var results = recognizer.Recognize(bitmap, entries.Select(entry => entry.Rect).ToArray());
-        var readings = new List<OcrRoiReading>(entries.Count);
-        for (var i = 0; i < entries.Count; i++)
-        {
-            var result = i < results.Count ? results[i] : new OcrResult(0, "");
-            readings.Add(new OcrRoiReading(entries[i].Key, entries[i].Rect, result.Score, result.Text));
-        }
-
-        return readings;
+        return (readings, layout);
     }
 
     public static CaptureInspection Inspect(
@@ -80,36 +113,64 @@ public static class CaptureInspector
     {
         var health = WarehousePreflightEvaluator.EvaluateCaptureHealth(bitmap);
 
-        // Read every rectangle that has a known key (ROIs + header/count region).
+        // Read every rectangle that has a known key (preview ROIs + header title/count).
         var keys = new List<string>(profile.OrderedRoiKeys());
+        if (profile.Rectangles.ContainsKey("warehouseTitle"))
+        {
+            keys.Add("warehouseTitle");
+        }
+
         if (profile.Rectangles.ContainsKey("inventoryCount"))
         {
             keys.Add("inventoryCount");
         }
 
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        var readings = RecognizeProfileRois(bitmap, profile, recognizer, keys);
+        var (readings, layout) = RecognizeCore(bitmap, profile, recognizer, keys);
         watch.Stop();
 
-        // The header probe reads the whole inventory-count rectangle text (title + count).
-        var headerText = "";
-        var headerConfidence = 0f;
+        // The header title and the [ current / capacity ] count are separate rectangles. Legacy
+        // profiles without a warehouseTitle rectangle keep reading both from inventoryCount.
+        var titleReading = readings.FirstOrDefault(reading => reading.Key == "warehouseTitle");
         var countReading = readings.FirstOrDefault(reading => reading.Key == "inventoryCount");
-        if (countReading is not null)
+        string headerText;
+        float headerConfidence;
+        string countText;
+        if (titleReading is not null)
+        {
+            headerText = titleReading.Text;
+            headerConfidence = titleReading.Score;
+            countText = countReading?.Text ?? string.Empty;
+        }
+        else if (countReading is not null)
         {
             headerText = countReading.Text;
             headerConfidence = countReading.Score;
+            countText = countReading.Text;
+        }
+        else
+        {
+            headerText = string.Empty;
+            headerConfidence = 0f;
+            countText = string.Empty;
         }
 
-        var policy = profile.VisualProbes.WarehousePreflight;
-        var headerProbe = WarehousePreflightEvaluator.EvaluateHeader(headerText, headerConfidence, policy);
+        WarehouseHeaderProbeResult? headerProbe = null;
+        if (titleReading is not null || countReading is not null)
+        {
+            var policy = profile.VisualProbes.WarehousePreflight;
+            headerProbe = WarehousePreflightEvaluator.EvaluateHeader(headerText, headerConfidence, countText, policy);
+        }
+
         return new CaptureInspection(
             health,
             readings,
             headerText,
             headerConfidence,
+            countText,
             headerProbe,
-            watch.Elapsed.TotalMilliseconds);
+            watch.Elapsed.TotalMilliseconds,
+            layout.Anchor);
     }
 
     public static string Format(CaptureInspection inspection, ScanProfile profile)
@@ -118,20 +179,37 @@ public static class CaptureInspector
         builder.AppendLine($"Capture health: {(inspection.CaptureHealth.Passed ? "PASS" : "FAIL")} " +
             $"(score {inspection.CaptureHealth.Score}, mean luminance {inspection.CaptureHealth.MeanLuminance}, " +
             $"edge density {inspection.CaptureHealth.EdgeDensityPermille}‰)");
-        builder.AppendLine($"Profile '{profile.Name}' rectangles ({inspection.Rois.Count} regions, OCR {inspection.OcrMilliseconds:F0} ms):");
+        builder.AppendLine($"Profile '{profile.Name}' rectangles ({inspection.Rois.Count} ROIs, OCR {inspection.OcrMilliseconds:F0} ms):");
         foreach (var reading in inspection.Rois)
         {
             builder.AppendLine($"  {reading.Key,-16} [{reading.Rect.X},{reading.Rect.Y} {reading.Rect.Width}x{reading.Rect.Height}] " +
                 $"{reading.Score * 100,5:F1}%  \"{reading.Text}\"");
         }
 
-        builder.AppendLine();
-        builder.AppendLine($"Header probe (expected title \"{profile.VisualProbes.WarehousePreflight.WarehouseTitle}\"): " +
-            $"{(inspection.HeaderProbe.HeaderDetected ? "DETECTED" : "not detected")}, " +
-            $"score {inspection.HeaderProbe.HeaderScore}, edit distance {inspection.HeaderProbe.TitleEditDistance}, " +
-            $"confidence {inspection.HeaderConfidence * 100:F1}%");
-        builder.AppendLine($"  header text: \"{inspection.HeaderText}\"");
-        builder.AppendLine($"  inventory count: {(inspection.HeaderProbe.InventoryCountDetected ? $"{inspection.HeaderProbe.InventoryCount} / {inspection.HeaderProbe.InventoryCapacity}" : "not parsed")}");
+        if (inspection.RowAnchor is { } anchor)
+        {
+            builder.AppendLine();
+            builder.AppendLine(anchor.Detected
+                ? $"Row anchor: DETECTED at y={anchor.AnchorTop} (seed {anchor.SeedAnchorTop}, dy {anchor.OffsetY:+0;-0;0}), title lines {anchor.TitleLineCount}"
+                : $"Row anchor: not detected (using seed y={anchor.SeedAnchorTop}, title lines {anchor.TitleLineCount})");
+        }
+
+        if (inspection.HeaderProbe is { } probe)
+        {
+            builder.AppendLine();
+            builder.AppendLine($"Header probe (expected title \"{profile.VisualProbes.WarehousePreflight.WarehouseTitle}\"): " +
+                $"{(probe.HeaderDetected ? "DETECTED" : "not detected")}, " +
+                $"score {probe.HeaderScore}, edit distance {probe.TitleEditDistance}, " +
+                $"confidence {inspection.HeaderConfidence * 100:F1}%");
+            builder.AppendLine($"  header text: \"{inspection.HeaderText}\"");
+            if (!string.Equals(inspection.InventoryCountText, inspection.HeaderText, StringComparison.Ordinal))
+            {
+                builder.AppendLine($"  count text: \"{inspection.InventoryCountText}\"");
+            }
+
+            builder.AppendLine($"  inventory count: {(probe.InventoryCountDetected ? $"{probe.InventoryCount} / {probe.InventoryCapacity}" : "not parsed")}");
+        }
+
         return builder.ToString();
     }
 }
