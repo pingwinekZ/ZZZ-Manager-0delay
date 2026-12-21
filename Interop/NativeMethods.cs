@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace ZZZManager.Interop;
 
@@ -64,6 +65,22 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int dwData, UIntPtr dwExtraInfo);
+
+    private const uint KeyEventFKeyUp = 0x0002;
+
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    [DllImport("user32.dll")]
+    public static extern uint MapVirtualKey(uint code, uint mapType);
+
+    public static void SendKeyPress(byte virtualKey, byte scanCode)
+    {
+        keybd_event(virtualKey, scanCode, 0, UIntPtr.Zero);
+        Thread.Sleep(10);
+        keybd_event(virtualKey, scanCode, KeyEventFKeyUp, UIntPtr.Zero);
+        Thread.Sleep(30);
+    }
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

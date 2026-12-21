@@ -1,6 +1,6 @@
 # ZZZ Manager — Implementation Plan
 
-Status: M0, M1 and M2 are implemented; M3 (T/R executor) is next. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
+Status: M0, M1, M2 and M3 are implemented; M4 (agent equip) and M5 (hardening/scale) remain. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
 
 ## 1. Goal
 

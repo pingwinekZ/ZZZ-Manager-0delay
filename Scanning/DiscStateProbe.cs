@@ -21,7 +21,7 @@ public static class DiscStateProbe
 {
     public const int ButtonBoxHalfSize = 20;
     public const int RarityBoxHalfSize = 21;
-    public const int ActiveMedianLuminance = 50;
+    public const int ActiveMedianLuminance = 80;
     public const int MinimumRaritySamples = 30;
 
     public static DiscPanelState Read(Bitmap frame, ScanProfile profile)

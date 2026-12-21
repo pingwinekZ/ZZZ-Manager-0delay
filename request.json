@@ -1,0 +1,21 @@
+{
+  "lock": [
+    {
+      "id": "woodpecker-electro-slot-2",
+      "setKey": "WoodpeckerElectro",
+      "slotKey": "2",
+      "rarity": "S",
+      "level": 15,
+      "mainStatKey": "atk",
+      "substats": [
+        { "key": "pen", "value": 27 },
+        { "key": "crit_dmg_", "value": 0.096 },
+        { "key": "hp_", "value": 0.06 },
+        { "key": "atk_", "value": 0.03 }
+      ],
+      "location": "",
+      "lock": false
+    }
+  ],
+  "unlock": []
+}

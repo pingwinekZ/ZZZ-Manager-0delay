@@ -56,6 +56,7 @@ public sealed class ScanProfile
     public int PanelChangedMinimumAcceptMs { get; set; } = 120;
     public int PanelUnchangedFallbackMs { get; set; } = 180;
     public int MinPanelUnchangedFallbackMs { get; set; } = 80;
+    public int PostKeyPressDelayMs { get; set; } = 50;
     public int ListStableTimeoutMs { get; set; } = 500;
     public int MinListStableTimeoutMs { get; set; } = 180;
     public int MinScrollTickDelayMs { get; set; } = 40;

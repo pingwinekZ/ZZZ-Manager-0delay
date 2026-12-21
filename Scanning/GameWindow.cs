@@ -134,6 +134,19 @@ public sealed class GameWindow : IDisposable
         NativeMethods.mouse_event(NativeMethods.MouseEventWheel, 0, 0, delta, UIntPtr.Zero);
     }
 
+    public void PressKey(char key, int holdMs = 40)
+    {
+        EnsureInputAllowed();
+        var virtualKey = key switch
+        {
+            'T' or 't' => (byte)0x54,
+            'R' or 'r' => (byte)0x52,
+            _ => throw new ArgumentException($"No hardcoded key binding for '{key}'.", nameof(key)),
+        };
+        var scanCode = (byte)NativeMethods.MapVirtualKey(virtualKey, 0);
+        NativeMethods.SendKeyPress(virtualKey, scanCode);
+    }
+
     public void LeftDrag(Point start, Point end, int durationMs = 120)
     {
         EnsureInputAllowed();

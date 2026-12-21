@@ -182,7 +182,7 @@ public static class WarehouseScrollbarProbe
 /// </summary>
 public static class WarehouseScrollMotion
 {
-    public const double RowToleranceRows = 0.30;
+    public const double RowToleranceRows = 0.35;
     public const double NoMoveToleranceRows = 0.30;
     public const double MaximumHeightDriftRatio = 0.15;
     public const double MinimumThumbHeightPixels = 2.0;
@@ -247,5 +247,52 @@ public static class WarehouseScrollMotion
     {
         return thumb.Top <= trackTopY + tolerancePixels
             && thumb.Bottom >= trackTopY - tolerancePixels;
+    }
+
+    public static RowShiftDecision DecideShiftUp(
+        WarehouseScrollbarThumb before,
+        WarehouseScrollbarThumb after,
+        int visibleRows)
+    {
+        if (visibleRows <= 0)
+        {
+            return new RowShiftDecision(RowShiftKind.Ambiguous, 0, 0, 0, "invalid visible row count");
+        }
+
+        var height = before.Height;
+        if (height < MinimumThumbHeightPixels || after.Height < MinimumThumbHeightPixels)
+        {
+            return new RowShiftDecision(RowShiftKind.Ambiguous, 0, 0, 0, "scrollbar thumb is too small");
+        }
+
+        if (Math.Abs(after.Height - height) > Math.Max(1.0, height * MaximumHeightDriftRatio))
+        {
+            return new RowShiftDecision(RowShiftKind.Ambiguous, 0, 0, 0, "scrollbar thumb height changed");
+        }
+
+        var pixelsPerRow = height / visibleRows;
+        var delta = before.Center - after.Center;
+        var rows = delta / pixelsPerRow;
+        if (Math.Abs(rows) <= NoMoveToleranceRows)
+        {
+            return new RowShiftDecision(RowShiftKind.NoMove, 0, 0, 0, $"scrollbar unchanged ({delta:F2}px)");
+        }
+
+        if (Math.Abs(rows - 1) <= RowToleranceRows)
+        {
+            return new RowShiftDecision(RowShiftKind.OneRow, 1, 0, 0, $"scrollbar moved up one row ({delta:F2}px)");
+        }
+
+        if (Math.Abs(rows - 2) <= RowToleranceRows)
+        {
+            return new RowShiftDecision(RowShiftKind.TwoRows, 2, 0, 0, $"scrollbar moved up two rows ({delta:F2}px)");
+        }
+
+        if (rows > NoMoveToleranceRows)
+        {
+            return new RowShiftDecision(RowShiftKind.Ambiguous, 0, 0, 0, $"scrollbar moved down while scrolling up ({delta:F2}px)");
+        }
+
+        return new RowShiftDecision(RowShiftKind.Ambiguous, 0, 0, 0, $"scrollbar moved {rows:F2} rows ({delta:F2}px)");
     }
 }

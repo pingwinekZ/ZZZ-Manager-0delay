@@ -8,7 +8,7 @@ namespace ZZZManager.Scanning;
 /// <summary>Source of a warehouse scan (the live game in production, a fake in tests).</summary>
 public interface IWarehouseScanSource
 {
-    Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken);
+    Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken, Func<ScannedDisc, bool>? shouldStop = null);
 }
 
 /// <summary>
@@ -29,7 +29,7 @@ public sealed class GameWarehouseScanSource : IWarehouseScanSource
         _log = log;
     }
 
-    public async Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken)
+    public async Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken, Func<ScannedDisc, bool>? shouldStop = null)
     {
         var profile = ScanProfileFile.Load().ResolveRequired(_options.ProfileName);
         var preflight = OcrModelPreflight.Check(loadSession: false);
@@ -52,7 +52,7 @@ public sealed class GameWarehouseScanSource : IWarehouseScanSource
 
             recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
             var scanner = new WarehouseScanner(window, profile, _catalogs, recognizer, _log);
-            return await scanner.ScanAsync(cancellationToken).ConfigureAwait(false);
+            return await scanner.ScanAsync(cancellationToken, shouldStop).ConfigureAwait(false);
         }
         finally
         {
@@ -63,16 +63,17 @@ public sealed class GameWarehouseScanSource : IWarehouseScanSource
 }
 
 /// <summary>
-/// M2 verify-only executor. For a /lock or /dismantle job it scans the warehouse once per job and
-/// reports what the fingerprint match found:
+/// Verify-only executor. For a /lock or /dismantle job it scans the warehouse once per job and
+/// reports what the fingerprint match found without sending action keys:
 /// <list type="bullet">
 /// <item>matched and already in the requested state → <c>already_correct</c>;</item>
-/// <item>matched but the state differs → <c>ui_error</c> with a "would press T/R" note (M2 sends no
-/// action keys; the real T/R executor arrives in M3);</item>
+/// <item>matched but the state differs → <c>ui_error</c> with a "would press T/R" note;</item>
 /// <item>no match → <c>not_found</c>, or <c>ocr_error</c> when some panels could not be read;</item>
 /// <item>scan failed → <c>ui_error</c> / <c>ocr_error</c> / <c>aborted</c>;</item>
 /// <item>/equip → <c>ui_error</c> (equip recognition arrives in M4–M5).</item>
 /// </list>
+/// The live /lock and /dismantle path uses <see cref="WarehouseActionExecutor"/>, which presses T/R
+/// and re-reads the panel to verify; this class is kept for the verify-only path and tests.
 /// </summary>
 public sealed class WarehouseVerifyExecutor : IInstructionExecutor, IDisposable
 {
@@ -230,7 +231,7 @@ public static class WarehouseVerifier
         return $"{observed.SetKey} [{observed.SlotKey}] {observed.Rarity} Lv.{observed.Level} {observed.MainStatKey}";
     }
 
-    private static string AlreadyStateText(DiscActionIntent intent, ObservedDisc observed)
+    public static string AlreadyStateText(DiscActionIntent intent, ObservedDisc observed)
     {
         return intent switch
         {

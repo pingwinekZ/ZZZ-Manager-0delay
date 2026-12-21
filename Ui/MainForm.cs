@@ -94,7 +94,8 @@ public sealed class MainForm : Form
     private readonly ManagerSettings _managerSettings;
     private readonly GameCatalogs _catalogs;
     private readonly JobEngine _jobEngine;
-    private readonly WarehouseVerifyExecutor _verifyExecutor;
+    private readonly WarehouseActionExecutor _actionExecutor;
+    private readonly GameWarehouseActionSource _actionSource;
     private readonly ManagerServer _managerServer;
     private readonly HttpClient _serverHttp = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     {
@@ -127,10 +128,9 @@ public sealed class MainForm : Form
         _managerSettings = ManagerSettings.Load();
         _catalogs = GameCatalogs.LoadDefault();
         var scanOptions = new ScanOptions();
-        _verifyExecutor = new WarehouseVerifyExecutor(
-            _catalogs,
-            new GameWarehouseScanSource(scanOptions, _catalogs, AppendManagerLog));
-        _jobEngine = new JobEngine(_verifyExecutor, _catalogs, _managerSettings);
+        _actionSource = new GameWarehouseActionSource(scanOptions, _catalogs, AppendManagerLog);
+        _actionExecutor = new WarehouseActionExecutor(_actionSource);
+        _jobEngine = new JobEngine(_actionExecutor, _catalogs, _managerSettings);
         _managerServer = new ManagerServer(_jobEngine, _managerSettings, IsGameProcessRunning);
         _jobEngine.Log += AppendManagerLog;
         _managerServer.Log += AppendManagerLog;
@@ -1712,8 +1712,9 @@ public sealed class MainForm : Form
             Margin = new Padding(3, 4, 3, 0),
             Text = "The server binds 127.0.0.1 only. Loopback origins (localhost, 127.0.0.1, [::1]) on any port " +
                 "are always allowed. Settings are stored in the output folder's Data\\manager_settings.json. " +
-                "M2: jobs scan the open Drive Disc storage and verify the fingerprint (no action keys are " +
-                "pressed); the ZOD live feed at ws://127.0.0.1:23313/ws is read for in-app context only."
+                "M3: /lock and /dismantle jobs scan the open Drive Disc storage, match the full fingerprint, " +
+                "press T/R and re-read the panel to verify; /equip still waits for M4-M5. " +
+                "The ZOD live feed at ws://127.0.0.1:23313/ws is read for in-app context only."
         };
         layout.Controls.Add(hint, 0, 1);
 
@@ -2472,7 +2473,8 @@ public sealed class MainForm : Form
         _managerServer.Dispose();
         _jobEngine.Dispose();
         _zodFeed.Dispose();
-        _verifyExecutor.Dispose();
+        _actionExecutor.Dispose();
+        _actionSource.Dispose();
         _serverHttp.Dispose();
         _managerTimer.Dispose();
 

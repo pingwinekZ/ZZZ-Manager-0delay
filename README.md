@@ -9,7 +9,7 @@ ZZZ Manager is a fork of [ZZZ-Scanner.Next](https://github.com/ZztIsolation/ZZZ-
 foundation. The optimizer web integration, Helper/Launcher, Chinese data/strings, fast-OCR shadow
 tooling and the export/cleaning pipeline were removed. See [PLAN.md](PLAN.md) for the roadmap.
 
-## Current status: M2 — English warehouse scan (verify only)
+## Current status: M3 — T/R action execution with post-press verification (/lock, /dismantle)
 
 The M0 calibration foundation, the M1 server/matching layer and the M2 verify-only warehouse
 scan are in place:
@@ -50,10 +50,18 @@ scan are in place:
   and 3rd) until the bottom, where it also reads the 4th row. A final index check refuses to report
   completion if any inventory tile was skipped or duplicated. `--scan-verify` and **Scan warehouse
   (verify only)** print the report.
-- **Verify-only executor (M2)**: `/lock` and `/dismantle` jobs scan once per job and report
-  `already_correct` when the disc already has the requested state, `not_found` / `ocr_error` when
-  no readable match exists, and `ui_error` with a "would press T/R" note when the state differs —
-  no action keys are sent until M3. `/equip` reports `ui_error` until M4–M5.
+- **Verify-only executor (M2)**: kept for tests/reference; it scans once per job and reports
+  `already_correct` / `not_found` / `ocr_error` / `ui_error` with a "would press T/R" note
+  without sending action keys. The `--scan-verify` and "Scan warehouse (verify only)" paths use
+  the same scanner directly and likewise press no keys.
+- **T/R action executor (M3)**: `/lock` and `/dismantle` jobs scan the open Drive Disc storage once
+  per job, then press T (lock / unlock) or R (mark discarded / clear the discard mark) on the
+  matched tile, re-read the detail panel and verify the resulting lock/discard state. A failed
+  verification retries once and then reports `ui_error`; a locked disc is never sent R; a tile that
+  cannot be re-read before or after the press reports `ocr_error`; a cancelled scan reports
+  `aborted`. The executor re-selects the tile by inventory index (scrollbar-verified scrolling to
+  the row, never an edge-row click) so actions work after the list has moved. `/equip` still
+  reports `ui_error` until M4–M5.
 - **ZOD live feed client (M2)**: connects to `ws://127.0.0.1:23313/ws`, reconnects every 5 s and
   keeps the latest snapshot as in-app context (Manager status line; never used instead of
   on-screen verification).
@@ -91,10 +99,11 @@ dotnet run --project tests\ZZZManager.Tests\ZZZManager.Tests.csproj -c Debug
    public site origin under additional allowed origins (loopback origins are always allowed).
 3. Click **Start server**. `GET http://127.0.0.1:8765/health` should report `"status":"ok"`.
 4. Pick an endpoint, adjust the example JSON if needed and click **Send job**. The test client
-   posts to the real endpoint, polls `/status` and displays the `/result` payload. In M2 the job
-   scans the open Drive Disc storage: a matched disc that already has the requested state returns
-   `already_correct`; a matched disc that needs `T`/`R` returns `ui_error` with a "would press
-   T/R" note because no action key is sent yet (M3); `/equip` returns `ui_error` until M4–M5.
+   posts to the real endpoint, polls `/status` and displays the `/result` payload. In M3 the job
+   scans the open Drive Disc storage, then acts on the matched disc: a disc that already has the
+   requested state returns `already_correct`; a disc that needs T/R is acted on and re-read to
+   verify the new lock/discard state (success); no readable match returns `not_found` / `ocr_error`;
+   `/equip` returns `ui_error` until M4–M5.
 5. Click **Scan warehouse (verify only)** (with Drive Disc storage open in the game) to print the
    scanned discs, their state and any unreadable panels. The status line also shows the ZOD live
    feed state and disc count when the packet-capture app is running.
@@ -163,7 +172,7 @@ ZZZManager.exe --scan-verify [--process name] [--backend gdi|dxgi] [--profile na
 | `Server/` | Loopback HTTP server (`ManagerServer.cs`) and job queue/state machine (`JobEngine.cs`). |
 | `Interop/NativeMethods.cs` | Win32 P/Invoke (window metrics, input, DPI, hotkeys, elevation check). |
 | `Ocr/` | PP-OCRv5 recognizer wrapper (`PaddleOcrRecognizer`), model preflight, diagnostics. |
-| `Scanning/` | Game window, GDI/DXGI capture sources, click/wheel/drag input, selection-anchor scrolling, scan profile, visual probe and warehouse preflight evaluators. |
+| `Scanning/` | Game window, GDI/DXGI capture sources, click/wheel/drag/key input, selection-anchor scrolling, scan profile, visual probe and warehouse preflight evaluators; the M3 action executor and its live action source. |
 | `Data/scan_profiles.json` | English 1920×1080 layout profiles (coordinates, colours, OCR rectangles, preflight policy). |
 | `Data/catalogs/` | English disc set names, agent names and stat labels (see its README). |
 | `tests/ZZZManager.Tests/` | Dependency-free console test runner for the Core + Server layers. |

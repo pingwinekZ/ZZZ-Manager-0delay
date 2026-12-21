@@ -33,6 +33,8 @@ internal static class Program
         Run("zod: live feed snapshot parsing and context", () => TestZodModels(catalogs));
         Run("verify: scan result -> instruction status", () => TestWarehouseVerifier(catalogs));
         await RunAsync("verify: executor caches the scan per job", () => TestVerifyExecutor(catalogs));
+        await RunAsync("action: T/R executor presses and verifies", () => TestActionExecutor());
+        await RunAsync("action: executor caches the scan per job", () => TestActionExecutorScanCache());
         Run("json: wire shapes and snake_case statuses", TestWireJson);
         Run("settings: origin policy", TestOriginPolicy);
 
@@ -1083,6 +1085,11 @@ internal static class Program
         AssertEqual(RowShiftKind.Ambiguous, WarehouseScrollMotion.DecideShift(large, new WarehouseScrollbarThumb(239.5, 251.5), 4).Kind, "large inventory: half row is ambiguous");
         AssertEqual(RowShiftKind.Ambiguous, WarehouseScrollMotion.DecideShift(large, new WarehouseScrollbarThumb(238, 250), 0).Kind, "invalid visible row count is ambiguous");
         AssertEqual(RowShiftKind.Ambiguous, WarehouseScrollMotion.DecideShift(new WarehouseScrollbarThumb(238, 239), new WarehouseScrollbarThumb(238, 239.2), 4).Kind, "too-small thumb is ambiguous");
+        AssertEqual(RowShiftKind.OneRow, WarehouseScrollMotion.DecideShiftUp(new WarehouseScrollbarThumb(326, 691), new WarehouseScrollbarThumb(238, 603), 4).Kind, "57 discs: one row up");
+        AssertEqual(RowShiftKind.TwoRows, WarehouseScrollMotion.DecideShiftUp(new WarehouseScrollbarThumb(413, 778), new WarehouseScrollbarThumb(238, 603), 4).Kind, "57 discs: two rows up");
+        AssertEqual(RowShiftKind.NoMove, WarehouseScrollMotion.DecideShiftUp(new WarehouseScrollbarThumb(238.2, 603.2), new WarehouseScrollbarThumb(238, 603), 4).Kind, "subpixel settle up is no move");
+        AssertEqual(RowShiftKind.Ambiguous, WarehouseScrollMotion.DecideShiftUp(new WarehouseScrollbarThumb(326, 691), new WarehouseScrollbarThumb(283.6, 648.6), 4).Kind, "half row up is ambiguous");
+        AssertEqual(RowShiftKind.Ambiguous, WarehouseScrollMotion.DecideShiftUp(new WarehouseScrollbarThumb(238, 603), new WarehouseScrollbarThumb(326, 691), 4).Kind, "downward move while scrolling up is ambiguous");
     }
 
     private static void TestPanelChangeProbe()
@@ -1434,12 +1441,240 @@ internal static class Program
             "ocr failure -> ocr_error");
     }
 
+    private sealed class FakeActionSource : IWarehouseActionSource
+    {
+        public WarehouseScanReport Report;
+        public readonly List<ObservedDisc> Live = new();
+        public readonly List<char> Keys = new();
+        public int ScanCalls;
+        public bool SelectFails;
+        public bool PressFails;
+        public bool PressIgnoresKey;
+
+        public FakeActionSource(WarehouseScanReport report)
+        {
+            Report = report;
+            foreach (var entry in report.Discs)
+            {
+                Live.Add(entry.Observation is { } observation
+                    ? observation
+                    : new ObservedDisc("Unknown", "1", "S", 0, "atk", Array.Empty<ObservedSubstat>()));
+            }
+        }
+
+        public Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken, Func<ScannedDisc, bool>? shouldStop = null)
+        {
+            ScanCalls++;
+            return Task.FromResult(Report);
+        }
+
+        public Task<ScannedDisc?> SelectTileAsync(int index, CancellationToken cancellationToken)
+        {
+            if (SelectFails || index < 0 || index >= Live.Count)
+            {
+                return Task.FromResult<ScannedDisc?>(null);
+            }
+
+            return Task.FromResult<ScannedDisc?>(ToEntry(index, Live[index]));
+        }
+
+        public Task<ScannedDisc?> PressKeyAsync(char key, int index, CancellationToken cancellationToken)
+        {
+            Keys.Add(key);
+            if (PressFails || index < 0 || index >= Live.Count)
+            {
+                return Task.FromResult<ScannedDisc?>(null);
+            }
+
+            if (PressIgnoresKey)
+            {
+                return Task.FromResult<ScannedDisc?>(ToEntry(index, Live[index]));
+            }
+
+            var current = Live[index];
+            ObservedDisc updated;
+            if (key == 'T')
+            {
+                updated = current.Locked
+                    ? current with { Locked = false, Discarded = false }
+                    : current with { Locked = true, Discarded = false };
+            }
+            else
+            {
+                updated = current.Locked ? current : current with { Discarded = !current.Discarded };
+            }
+
+            Live[index] = updated;
+            return Task.FromResult<ScannedDisc?>(ToEntry(index, updated));
+        }
+
+        private static ScannedDisc ToEntry(int index, ObservedDisc observed) => new(
+            index,
+            0,
+            index,
+            observed,
+            observed.Rarity,
+            observed.Locked,
+            observed.Discarded,
+            Array.Empty<string>(),
+            observed.SetKey,
+            "raw");
+    }
+
+    private static async Task TestActionExecutor()
+    {
+        var dto = MakeDisc("a1");
+
+        async Task<InstructionExecutionResult> Run(JobAction action, WarehouseScanReport report, FakeActionSource source, bool dryRun = false)
+        {
+            using var executor = new WarehouseActionExecutor(source);
+            return await executor.ExecuteAsync(
+                new JobInstruction("a1", action, dto, string.Empty),
+                new InstructionExecutionContext("job-a", 0, 1, dryRun),
+                CancellationToken.None).ConfigureAwait(false);
+        }
+
+        var unlockedReport = new WarehouseScanReport(
+            WarehouseScanFailure.None, null, 1, 3000, new[] { ScannedEntry(dto, 0, locked: false) });
+
+        var lockSource = new FakeActionSource(unlockedReport);
+        var lockResult = await Run(JobAction.Lock, unlockedReport, lockSource);
+        AssertEqual(InstructionOutcome.Success, lockResult.Outcome, "lock unlocked succeeds");
+        AssertEqual(1, lockSource.Keys.Count, "lock pressed once");
+        AssertEqual('T', lockSource.Keys[0], "lock uses T");
+        AssertTrue(lockResult.Message?.Contains("pressed T", StringComparison.OrdinalIgnoreCase) == true, "lock message notes the key");
+        AssertTrue(lockSource.Live[0].Locked, "lock state applied by the fake");
+
+        var lockedReport = new WarehouseScanReport(
+            WarehouseScanFailure.None, null, 1, 3000, new[] { ScannedEntry(dto, 0, locked: true) });
+        var alreadyLock = new FakeActionSource(lockedReport);
+        AssertEqual(InstructionOutcome.AlreadyCorrect,
+            (await Run(JobAction.Lock, lockedReport, alreadyLock)).Outcome, "already locked");
+        AssertEqual(0, alreadyLock.Keys.Count, "already locked presses nothing");
+
+        var unlockSource = new FakeActionSource(lockedReport);
+        var unlockResult = await Run(JobAction.Unlock, lockedReport, unlockSource);
+        AssertEqual(InstructionOutcome.Success, unlockResult.Outcome, "unlock locked succeeds");
+        AssertEqual(1, unlockSource.Keys.Count, "unlock pressed once");
+        AssertEqual('T', unlockSource.Keys[0], "unlock uses T");
+        AssertTrue(!unlockSource.Live[0].Locked, "unlock state applied by the fake");
+
+        var dismantleSource = new FakeActionSource(unlockedReport);
+        var dismantleResult = await Run(JobAction.Dismantle, unlockedReport, dismantleSource);
+        AssertEqual(InstructionOutcome.Success, dismantleResult.Outcome, "dismantle unlocked succeeds");
+        AssertEqual(1, dismantleSource.Keys.Count, "dismantle pressed once");
+        AssertEqual('R', dismantleSource.Keys[0], "dismantle uses R");
+        AssertTrue(dismantleSource.Live[0].Discarded, "dismantle state applied by the fake");
+
+        var discardedReport = new WarehouseScanReport(
+            WarehouseScanFailure.None, null, 1, 3000, new[] { ScannedEntry(dto, 0, discarded: true) });
+        var alreadyDismantle = new FakeActionSource(discardedReport);
+        AssertEqual(InstructionOutcome.AlreadyCorrect,
+            (await Run(JobAction.Dismantle, discardedReport, alreadyDismantle)).Outcome, "already discarded");
+        AssertEqual(0, alreadyDismantle.Keys.Count, "already discarded presses nothing");
+
+        var lockedDismantle = new FakeActionSource(lockedReport);
+        var refused = await Run(JobAction.Dismantle, lockedReport, lockedDismantle);
+        AssertEqual(InstructionOutcome.UiError, refused.Outcome, "locked disc never dismantled");
+        AssertContains(refused.Message ?? "", "refusing", "locked dismantle message");
+        AssertEqual(0, lockedDismantle.Keys.Count, "locked dismantle presses nothing");
+
+        var unmarkSource = new FakeActionSource(discardedReport);
+        var unmarkResult = await Run(JobAction.Unmark, discardedReport, unmarkSource);
+        AssertEqual(InstructionOutcome.Success, unmarkResult.Outcome, "unmark discarded succeeds");
+        AssertEqual(1, unmarkSource.Keys.Count, "unmark pressed once");
+        AssertEqual('R', unmarkSource.Keys[0], "unmark uses R");
+        AssertTrue(!unmarkSource.Live[0].Discarded, "unmark state applied by the fake");
+
+        var alreadyUnmark = new FakeActionSource(unlockedReport);
+        AssertEqual(InstructionOutcome.AlreadyCorrect,
+            (await Run(JobAction.Unmark, unlockedReport, alreadyUnmark)).Outcome, "unmark not discarded is already correct");
+        AssertEqual(0, alreadyUnmark.Keys.Count, "unmark not discarded presses nothing");
+
+        var dryRun = await Run(JobAction.Lock, unlockedReport, new FakeActionSource(unlockedReport), dryRun: true);
+        AssertEqual(InstructionOutcome.UiError, dryRun.Outcome, "dry run does not execute");
+        AssertContains(dryRun.Message ?? "", "Dry run", "dry run prefix");
+        AssertContains(dryRun.Message ?? "", "would press T", "dry run key hint");
+
+        var ignoring = new FakeActionSource(unlockedReport) { PressIgnoresKey = true };
+        var retry = await Run(JobAction.Lock, unlockedReport, ignoring);
+        AssertEqual(InstructionOutcome.UiError, retry.Outcome, "unverified press fails after retries");
+        AssertEqual(2, ignoring.Keys.Count, "retry presses once more");
+
+        var selectFails = new FakeActionSource(unlockedReport) { SelectFails = true };
+        var reRead = await Run(JobAction.Lock, unlockedReport, selectFails);
+        AssertEqual(InstructionOutcome.OcrError, reRead.Outcome, "failed re-read is ocr_error");
+        AssertEqual(0, selectFails.Keys.Count, "failed re-read presses nothing");
+
+        var pressFails = new FakeActionSource(unlockedReport) { PressFails = true };
+        var pressNull = await Run(JobAction.Lock, unlockedReport, pressFails);
+        AssertEqual(InstructionOutcome.UiError, pressNull.Outcome, "null post-press fails after retries");
+        AssertEqual(2, pressFails.Keys.Count, "null post-press retry presses once more");
+
+        var other = MakeDisc("other", mainStatKey: "atk_");
+        var notFoundReport = new WarehouseScanReport(
+            WarehouseScanFailure.None, null, 1, 3000, new[] { ScannedEntry(other, 0) });
+        var notFound = new FakeActionSource(notFoundReport);
+        AssertEqual(InstructionOutcome.NotFound,
+            (await Run(JobAction.Lock, notFoundReport, notFound)).Outcome, "no match -> not_found");
+        AssertEqual(0, notFound.Keys.Count, "not_found presses nothing");
+
+        var ocrReport = new WarehouseScanReport(
+            WarehouseScanFailure.None,
+            null,
+            2,
+            3000,
+            new[] { ScannedEntry(other, 0), UnreadableEntry(1) });
+        var ocrError = new FakeActionSource(ocrReport);
+        AssertEqual(InstructionOutcome.OcrError,
+            (await Run(JobAction.Lock, ocrReport, ocrError)).Outcome, "unreadable tile -> ocr_error");
+        AssertEqual(0, ocrError.Keys.Count, "ocr_error presses nothing");
+
+        AssertEqual(InstructionOutcome.Aborted,
+            (await Run(JobAction.Lock, WarehouseScanReport.Failed(WarehouseScanFailure.Cancelled, "cancelled"), new FakeActionSource(WarehouseScanReport.Failed(WarehouseScanFailure.Cancelled, "cancelled")))).Outcome,
+            "cancelled scan -> aborted");
+        AssertEqual(InstructionOutcome.UiError,
+            (await Run(JobAction.Lock, WarehouseScanReport.Failed(WarehouseScanFailure.UiError, "ui"), new FakeActionSource(WarehouseScanReport.Failed(WarehouseScanFailure.UiError, "ui")))).Outcome,
+            "ui failure -> ui_error");
+        AssertEqual(InstructionOutcome.OcrError,
+            (await Run(JobAction.Lock, WarehouseScanReport.Failed(WarehouseScanFailure.OcrError, "ocr"), new FakeActionSource(WarehouseScanReport.Failed(WarehouseScanFailure.OcrError, "ocr")))).Outcome,
+            "ocr failure -> ocr_error");
+
+        var equipSource = new FakeActionSource(unlockedReport);
+        var equip = await Run(JobAction.Equip, unlockedReport, equipSource);
+        AssertEqual(InstructionOutcome.UiError, equip.Outcome, "equip unavailable in M3");
+        AssertEqual(0, equipSource.ScanCalls, "equip did not scan");
+    }
+
+    private static async Task TestActionExecutorScanCache()
+    {
+        var dto = MakeDisc("a1");
+        var report = new WarehouseScanReport(
+            WarehouseScanFailure.None, null, 1, 3000, new[] { ScannedEntry(dto, 0, locked: false) });
+        var source = new FakeActionSource(report);
+        using var executor = new WarehouseActionExecutor(source);
+
+        var first = await executor.ExecuteAsync(
+            new JobInstruction("a1", JobAction.Lock, dto, string.Empty),
+            new InstructionExecutionContext("job-cache", 0, 2, false),
+            CancellationToken.None).ConfigureAwait(false);
+        var second = await executor.ExecuteAsync(
+            new JobInstruction("a1b", JobAction.Lock, dto, string.Empty),
+            new InstructionExecutionContext("job-cache", 1, 2, false),
+            CancellationToken.None).ConfigureAwait(false);
+
+        AssertEqual(InstructionOutcome.Success, first.Outcome, "first lock succeeds");
+        AssertEqual(InstructionOutcome.AlreadyCorrect, second.Outcome, "second lock is already correct after the first");
+        AssertEqual(1, source.ScanCalls, "one scan per job");
+        AssertEqual(1, source.Keys.Count, "only one key press for the state change");
+    }
+
     private sealed class FakeScanSource : IWarehouseScanSource
     {
         public int Calls;
         public required WarehouseScanReport Report;
 
-        public Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken)
+        public Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken, Func<ScannedDisc, bool>? shouldStop = null)
         {
             Calls++;
             return Task.FromResult(Report);
