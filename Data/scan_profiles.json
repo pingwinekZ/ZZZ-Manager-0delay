@@ -260,8 +260,7 @@
         "titleLinePitch": 33,
         "seedTitleLines": 2,
         "maximumTitleLines": 3,
-        "splitWrappedLines": true,
-        "isEnabled": true
+        "splitWrappedLines": true
       }
     }
   ]

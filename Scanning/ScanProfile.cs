@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using ZZZManager.Core;
 
 namespace ZZZManager.Scanning;
@@ -184,6 +185,7 @@ public sealed class RowAnchorLayout
     /// <summary>Split rectangles that contain two or more stacked text lines (wrapped name/labels) into one OCR region per line.</summary>
     public bool SplitWrappedLines { get; set; } = true;
 
+    [JsonIgnore]
     public bool IsEnabled => string.Equals(Mode, "levelPill", StringComparison.OrdinalIgnoreCase);
 }
 
