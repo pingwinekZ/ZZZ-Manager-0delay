@@ -1,0 +1,498 @@
+using ZZZManager.Core;
+
+namespace ZZZManager.Server;
+
+public sealed record JobAcceptResult(bool Accepted, JobAccepted? Job, int StatusCode, string? Error);
+
+/// <summary>
+/// In-process job queue / state machine: accepts one validated job at a time, executes its
+/// instructions sequentially through an <see cref="IInstructionExecutor"/>, records per-instruction
+/// results and exposes the website's <c>/status</c> and <c>/result</c> shapes.
+/// </summary>
+public sealed class JobEngine : IDisposable
+{
+    private const int MaxStoredJobs = 100;
+
+    private sealed class JobRecord
+    {
+        public required string JobId { get; init; }
+        public required string Operation { get; init; }
+        public required List<JobInstruction> Instructions { get; init; }
+        public List<InstructionResult> Results { get; } = new();
+        public int Completed { get; set; }
+        public string? Phase { get; set; }
+        public JobResult? Result { get; set; }
+    }
+
+    private readonly IInstructionExecutor _executor;
+    private readonly GameCatalogs _catalogs;
+    private readonly ManagerSettings _settings;
+    private readonly object _gate = new();
+    private readonly Dictionary<string, JobRecord> _jobs = new(StringComparer.Ordinal);
+    private readonly Queue<string> _jobOrder = new();
+
+    private JobRecord? _activeJob;
+    private JobRecord? _lastCompleted;
+    private CancellationTokenSource? _activeCancellation;
+    private bool _disposed;
+
+    public event Action<string>? Log;
+    public event Action? StateChanged;
+
+    public JobEngine(IInstructionExecutor executor, GameCatalogs catalogs, ManagerSettings settings)
+    {
+        _executor = executor;
+        _catalogs = catalogs;
+        _settings = settings;
+    }
+
+    public bool IsBusy
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _activeJob is not null;
+            }
+        }
+    }
+
+    public JobAcceptResult AcceptLock(LockRequest? request)
+    {
+        lock (_gate)
+        {
+            var gate = CheckCanAccept();
+            if (gate is not null)
+            {
+                return gate;
+            }
+
+            var errors = JobValidation.ValidateLock(request, _catalogs);
+            if (errors.Count > 0)
+            {
+                return new JobAcceptResult(false, null, 400, string.Join("; ", errors));
+            }
+
+            var instructions = new List<JobInstruction>();
+            foreach (var disc in request!.Lock ?? new List<DiscDto>())
+            {
+                instructions.Add(new JobInstruction(disc.Id!, JobAction.Lock, disc, string.Empty));
+            }
+
+            foreach (var disc in request.Unlock ?? new List<DiscDto>())
+            {
+                instructions.Add(new JobInstruction(disc.Id!, JobAction.Unlock, disc, string.Empty));
+            }
+
+            return AcceptUnderLock("lock", instructions);
+        }
+    }
+
+    public JobAcceptResult AcceptDismantle(DismantleRequest? request)
+    {
+        lock (_gate)
+        {
+            var gate = CheckCanAccept();
+            if (gate is not null)
+            {
+                return gate;
+            }
+
+            var errors = JobValidation.ValidateDismantle(request, _catalogs);
+            if (errors.Count > 0)
+            {
+                return new JobAcceptResult(false, null, 400, string.Join("; ", errors));
+            }
+
+            var instructions = new List<JobInstruction>();
+            foreach (var disc in request!.Dismantle ?? new List<DiscDto>())
+            {
+                instructions.Add(new JobInstruction(disc.Id!, JobAction.Dismantle, disc, string.Empty));
+            }
+
+            foreach (var disc in request.Unmark ?? new List<DiscDto>())
+            {
+                instructions.Add(new JobInstruction(disc.Id!, JobAction.Unmark, disc, string.Empty));
+            }
+
+            return AcceptUnderLock("dismantle", instructions);
+        }
+    }
+
+    public JobAcceptResult AcceptEquip(EquipRequest? request)
+    {
+        lock (_gate)
+        {
+            var gate = CheckCanAccept();
+            if (gate is not null)
+            {
+                return gate;
+            }
+
+            var errors = JobValidation.ValidateEquip(request, _catalogs);
+            if (errors.Count > 0)
+            {
+                return new JobAcceptResult(false, null, 400, string.Join("; ", errors));
+            }
+
+            var instructions = new List<JobInstruction>();
+            foreach (var entry in request!.Equip!)
+            {
+                instructions.Add(new JobInstruction(
+                    entry.Disc!.Id!,
+                    JobAction.Equip,
+                    entry.Disc,
+                    entry.Location ?? string.Empty));
+            }
+
+            return AcceptUnderLock("equip", instructions);
+        }
+    }
+
+    /// <summary>Requests cancellation of the running job; remaining instructions become aborted.</summary>
+    public bool CancelCurrent()
+    {
+        CancellationTokenSource? cancellation;
+        string? jobId;
+        lock (_gate)
+        {
+            cancellation = _activeCancellation;
+            jobId = _activeJob?.JobId;
+        }
+
+        if (cancellation is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            cancellation.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+
+        SafeLog($"Cancellation requested for job {jobId}.");
+        return true;
+    }
+
+    public JobStatusResponse GetStatus()
+    {
+        lock (_gate)
+        {
+            if (_activeJob is { } active)
+            {
+                return new JobStatusResponse
+                {
+                    State = "running",
+                    JobId = active.JobId,
+                    Progress = new JobProgress
+                    {
+                        Completed = active.Completed,
+                        Total = active.Instructions.Count,
+                        Phase = active.Phase,
+                    },
+                };
+            }
+
+            if (_lastCompleted is { Result: { } result } done)
+            {
+                return new JobStatusResponse
+                {
+                    State = "completed",
+                    JobId = done.JobId,
+                    Summary = CloneSummary(result.Summary),
+                };
+            }
+
+            return new JobStatusResponse { State = "idle" };
+        }
+    }
+
+    public JobResult? GetResult(string jobId)
+    {
+        lock (_gate)
+        {
+            if (_jobs.TryGetValue(jobId, out var job) && job.Result is { } result)
+            {
+                return new JobResult
+                {
+                    Results = result.Results.Select(CloneInstructionResult).ToList(),
+                    Summary = CloneSummary(result.Summary),
+                };
+            }
+
+            return null;
+        }
+    }
+
+    private JobAcceptResult? CheckCanAccept()
+    {
+        if (_disposed)
+        {
+            return new JobAcceptResult(false, null, 503, "Manager is shutting down");
+        }
+
+        if (!_settings.Enabled)
+        {
+            return new JobAcceptResult(false, null, 503, "Manager is paused");
+        }
+
+        if (_activeJob is not null)
+        {
+            return new JobAcceptResult(false, null, 409, "Manager is busy with another job");
+        }
+
+        return null;
+    }
+
+    private JobAcceptResult AcceptUnderLock(string operation, List<JobInstruction> instructions)
+    {
+        var jobId = Guid.NewGuid().ToString("N");
+        var job = new JobRecord
+        {
+            JobId = jobId,
+            Operation = operation,
+            Instructions = instructions,
+        };
+
+        _jobs[jobId] = job;
+        _jobOrder.Enqueue(jobId);
+        TrimStoredJobs();
+
+        var cancellation = new CancellationTokenSource();
+        _activeCancellation = cancellation;
+        _activeJob = job;
+        job.Phase = "starting";
+
+        SafeLog($"Job {jobId} accepted: {instructions.Count} {operation} instruction(s)" +
+            (_settings.DryRun ? " [dry-run]" : string.Empty) + ".");
+        _ = Task.Run(() => RunJobAsync(job, cancellation.Token));
+        return new JobAcceptResult(true, new JobAccepted { JobId = jobId, Total = instructions.Count }, 202, null);
+    }
+
+    private void TrimStoredJobs()
+    {
+        while (_jobOrder.Count > MaxStoredJobs)
+        {
+            var oldest = _jobOrder.Peek();
+            if (_activeJob?.JobId == oldest)
+            {
+                break;
+            }
+
+            _jobOrder.Dequeue();
+            _jobs.Remove(oldest);
+        }
+    }
+
+    private async Task RunJobAsync(JobRecord job, CancellationToken cancellationToken)
+    {
+        try
+        {
+            for (var index = 0; index < job.Instructions.Count; index++)
+            {
+                var instruction = job.Instructions[index];
+                InstructionExecutionResult executionResult;
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    executionResult = InstructionExecutionResult.Aborted("Job cancelled");
+                }
+                else
+                {
+                    UpdateProgress(job, index, $"{instruction.Action} {instruction.Id}");
+                    try
+                    {
+                        var context = new InstructionExecutionContext(
+                            job.JobId,
+                            index,
+                            job.Instructions.Count,
+                            _settings.DryRun);
+                        executionResult = await _executor.ExecuteAsync(instruction, context, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        executionResult = InstructionExecutionResult.Aborted("Job cancelled");
+                    }
+                    catch (Exception ex)
+                    {
+                        executionResult = InstructionExecutionResult.UiError($"Unhandled executor error: {ex.Message}");
+                    }
+                }
+
+                var status = ToStatus(executionResult.Outcome);
+                var result = new InstructionResult
+                {
+                    Id = instruction.Id,
+                    Status = status,
+                    Message = executionResult.Message,
+                };
+
+                lock (_gate)
+                {
+                    job.Results.Add(result);
+                    job.Completed = job.Results.Count;
+                    job.Phase = $"{instruction.Action} {instruction.Id}";
+                }
+
+                SafeLog($"Job {job.JobId} [{job.Results.Count}/{job.Instructions.Count}] {instruction.Id}: {status}" +
+                    (string.IsNullOrEmpty(result.Message) ? string.Empty : $" — {result.Message}"));
+                StateChanged?.Invoke();
+            }
+        }
+        catch (Exception ex)
+        {
+            SafeLog($"Job {job.JobId} failed unexpectedly: {ex.Message}");
+            lock (_gate)
+            {
+                for (var index = job.Results.Count; index < job.Instructions.Count; index++)
+                {
+                    job.Results.Add(new InstructionResult
+                    {
+                        Id = job.Instructions[index].Id,
+                        Status = InstructionStatus.UiError,
+                        Message = $"Job engine error: {ex.Message}",
+                    });
+                }
+            }
+        }
+        finally
+        {
+            JobResult result;
+            lock (_gate)
+            {
+                result = new JobResult
+                {
+                    Results = job.Results.Select(CloneInstructionResult).ToList(),
+                    Summary = BuildSummary(job.Results, cancellationToken.IsCancellationRequested),
+                };
+                job.Result = result;
+                job.Completed = job.Instructions.Count;
+                job.Phase = null;
+                _activeJob = null;
+                _lastCompleted = job;
+                _activeCancellation?.Dispose();
+                _activeCancellation = null;
+            }
+
+            SafeLog($"Job {job.JobId} completed: {result.Summary.Success} success, " +
+                $"{result.Summary.AlreadyCorrect} already correct, {result.Summary.NotFound} not found, " +
+                $"{result.Summary.Errors} error(s), {result.Summary.Aborted} aborted.");
+            StateChanged?.Invoke();
+        }
+    }
+
+    private void UpdateProgress(JobRecord job, int completed, string phase)
+    {
+        lock (_gate)
+        {
+            job.Completed = completed;
+            job.Phase = phase;
+        }
+
+        StateChanged?.Invoke();
+    }
+
+    private static InstructionStatus ToStatus(InstructionOutcome outcome)
+    {
+        return outcome switch
+        {
+            InstructionOutcome.Success => InstructionStatus.Success,
+            InstructionOutcome.AlreadyCorrect => InstructionStatus.AlreadyCorrect,
+            InstructionOutcome.NotFound => InstructionStatus.NotFound,
+            InstructionOutcome.OcrError => InstructionStatus.OcrError,
+            InstructionOutcome.UiError => InstructionStatus.UiError,
+            InstructionOutcome.Aborted => InstructionStatus.Aborted,
+            _ => InstructionStatus.UiError,
+        };
+    }
+
+    private static ResultSummary BuildSummary(List<InstructionResult> results, bool cancelled)
+    {
+        var summary = new ResultSummary { Total = results.Count };
+        foreach (var result in results)
+        {
+            switch (result.Status)
+            {
+                case InstructionStatus.Success:
+                    summary.Success++;
+                    break;
+                case InstructionStatus.AlreadyCorrect:
+                    summary.AlreadyCorrect++;
+                    break;
+                case InstructionStatus.NotFound:
+                    summary.NotFound++;
+                    break;
+                case InstructionStatus.Aborted:
+                    summary.Aborted++;
+                    break;
+                default:
+                    summary.Errors++;
+                    break;
+            }
+        }
+
+        if (cancelled)
+        {
+            summary.Note = "cancelled";
+        }
+
+        return summary;
+    }
+
+    private static InstructionResult CloneInstructionResult(InstructionResult source) => new()
+    {
+        Id = source.Id,
+        Status = source.Status,
+        Message = source.Message,
+    };
+
+    private static ResultSummary CloneSummary(ResultSummary source) => new()
+    {
+        Total = source.Total,
+        Success = source.Success,
+        AlreadyCorrect = source.AlreadyCorrect,
+        NotFound = source.NotFound,
+        Errors = source.Errors,
+        Aborted = source.Aborted,
+        Note = source.Note,
+    };
+
+    private void SafeLog(string message)
+    {
+        try
+        {
+            Log?.Invoke(message);
+        }
+        catch
+        {
+            // Logging must never break the job runner.
+        }
+    }
+
+    public void Dispose()
+    {
+        CancellationTokenSource? cancellation;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            cancellation = _activeCancellation;
+        }
+
+        try
+        {
+            cancellation?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+}

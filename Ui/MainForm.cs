@@ -8,21 +8,28 @@ using ZZZManager.Core;
 using ZZZManager.Interop;
 using ZZZManager.Ocr;
 using ZZZManager.Scanning;
+using ZZZManager.Server;
 
 namespace ZZZManager.Ui;
 
 /// <summary>
-/// M0 calibration / capture tool. It detects the running game window, captures the client area
-/// into the calibration folder for each checklist shot, previews (and interactively edits) the
-/// layout profile overlay and optionally runs the PP-OCRv5 recognizer over the profile rectangles
-/// of the last capture.
+/// Calibration / capture tool (M0) plus the local Manager tab (M1): loopback HTTP server, job
+/// queue controls, dry-run switch and an in-app test client that posts to the real endpoints.
+/// The calibration view detects the running game window, captures the client area into the
+/// calibration folder for each checklist shot, previews (and interactively edits) the layout
+/// profile overlay and optionally runs the PP-OCRv5 recognizer over the profile rectangles of
+/// the last capture.
 /// </summary>
 public sealed class MainForm : Form
 {
     private const int CaptureHotKeyId = 0x5A5A;
+    private const int CancelHotKeyId = 0x5A5B;
     private const string DefaultProcessName = "ZenlessZoneZero";
     private const string CaptureHotKeyText = "Ctrl+Shift+F9";
-    private const string BaseTitle = "ZZZ Manager — Calibration (M0)";
+    private const string CancelHotKeyText = "Ctrl+Alt+Q";
+    private const string BaseTitle = "ZZZ Manager — Calibration (M0) & Server (M1)";
+    private const string TestHintDefault =
+        "Send posts the JSON to the real local HTTP server, polls /status and fetches /result.";
 
     private readonly ScanProfileFile _profiles;
     private readonly string _captureRoot;
@@ -67,6 +74,36 @@ public sealed class MainForm : Form
     private readonly Label _dirtyLabel = new();
     private readonly Label _selectionInfoLabel = new();
 
+    // Manager server + test panel controls (M1).
+    private readonly NumericUpDown _serverPortSpin = new();
+    private readonly CheckBox _serverEnabledCheck = new();
+    private readonly CheckBox _serverDryRunCheck = new();
+    private readonly Button _serverToggleButton = new();
+    private readonly Label _serverStatusLabel = new();
+    private readonly TextBox _originsBox = new();
+    private readonly ComboBox _testEndpointCombo = new();
+    private readonly Button _testLoadExampleButton = new();
+    private readonly Button _testSendButton = new();
+    private readonly Button _testCancelButton = new();
+    private readonly Label _testHintLabel = new();
+    private readonly TextBox _testRequestBox = new();
+    private readonly TextBox _testResponseBox = new();
+    private readonly TextBox _managerLogBox = new();
+
+    private readonly ManagerSettings _managerSettings;
+    private readonly GameCatalogs _catalogs;
+    private readonly JobEngine _jobEngine;
+    private readonly ManagerServer _managerServer;
+    private readonly HttpClient _serverHttp = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+    {
+        Timeout = TimeSpan.FromSeconds(10),
+    };
+    private readonly System.Windows.Forms.Timer _managerTimer = new() { Interval = 500 };
+    private CancellationTokenSource? _testJobPollCts;
+    private volatile string _serverProcessName = DefaultProcessName;
+    private bool _populatingManager;
+    private bool _testJobRunning;
+
     private PaddleOcrRecognizer? _recognizer;
     private ScanProfile _profile;
     private string _currentImagePath = "";
@@ -82,6 +119,13 @@ public sealed class MainForm : Form
         _captureRoot = CalibrationPaths.ResolveCaptureRoot();
         _profiles = ScanProfileFile.Load();
         _profile = _profiles.ResolveRequired(ScanOptions.DefaultProfileName);
+
+        _managerSettings = ManagerSettings.Load();
+        _catalogs = GameCatalogs.LoadDefault();
+        _jobEngine = new JobEngine(new PlaceholderInstructionExecutor(), _catalogs, _managerSettings);
+        _managerServer = new ManagerServer(_jobEngine, _managerSettings, IsGameProcessRunning);
+        _jobEngine.Log += AppendManagerLog;
+        _managerServer.Log += AppendManagerLog;
 
         Text = BaseTitle;
         StartPosition = FormStartPosition.CenterScreen;
@@ -100,6 +144,10 @@ public sealed class MainForm : Form
         RefreshWindowStatus(probeBackend: false);
         RefreshOcrStatus();
         SetDirty(false);
+        PopulateManagerControls();
+        _managerTimer.Tick += (_, _) => RefreshManagerStatus();
+        _managerTimer.Start();
+        RefreshManagerStatus();
 
         SelectShot(FirstMissingShotId() ?? CalibrationChecklist.Shots[0].Id);
         AppendLog($"Calibration captures folder: {_captureRoot}");
@@ -112,6 +160,22 @@ public sealed class MainForm : Form
 
     private void BuildLayout()
     {
+        var tabs = new TabControl
+        {
+            Dock = DockStyle.Fill
+        };
+        var calibrationPage = new TabPage("Calibration & capture (M0)")
+        {
+            UseVisualStyleBackColor = true
+        };
+        var managerPage = new TabPage("Manager server & test panel (M1)")
+        {
+            UseVisualStyleBackColor = true
+        };
+        tabs.TabPages.Add(calibrationPage);
+        tabs.TabPages.Add(managerPage);
+        Controls.Add(tabs);
+
         var mainSplit = new SplitContainer
         {
             Dock = DockStyle.Fill,
@@ -119,7 +183,7 @@ public sealed class MainForm : Form
             SplitterWidth = 6,
             BackColor = Color.FromArgb(60, 60, 66)
         };
-        Controls.Add(mainSplit);
+        calibrationPage.Controls.Add(mainSplit);
         mainSplit.SplitterDistance = 620;
 
         // ----- Left panel: game window, OCR runtime, screenshot checklist, selected shot -----
@@ -188,6 +252,8 @@ public sealed class MainForm : Form
         logGroup.Controls.Add(_logBox);
         logGroup.Padding = new Padding(6);
         right.Controls.Add(logGroup, 0, 3);
+
+        managerPage.Controls.Add(BuildManagerTab());
     }
 
     private Control BuildGameGroup()
@@ -632,6 +698,8 @@ public sealed class MainForm : Form
             return;
         }
 
+        _serverProcessName = processName;
+
         try
         {
             using var window = GameWindow.Find(processName);
@@ -650,6 +718,7 @@ public sealed class MainForm : Form
                 : "not 1920×1080 — set the game to 1920×1080 windowed/borderless for calibration";
             _windowStatusLabel.Text =
                 $"Window found: client {client.Width}×{client.Height} at ({client.X},{client.Y}), DPI {window.Dpi}, {backendText}. {sizeNote}.";
+            _serverProcessName = processName;
             _windowStatusLabel.ForeColor = client.Width == 1920 && client.Height == 1080
                 ? Color.FromArgb(0, 110, 60)
                 : Color.FromArgb(170, 70, 0);
@@ -1530,6 +1599,725 @@ public sealed class MainForm : Form
     }
 
     // ---------------------------------------------------------------------------------------------
+    // Manager tab (M1): loopback server controls + in-app HTTP test client
+    // ---------------------------------------------------------------------------------------------
+
+    private Control BuildManagerTab()
+    {
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 4,
+            Padding = new Padding(8),
+            BackColor = SystemColors.Control
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 58));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 42));
+        root.Controls.Add(BuildServerGroup(), 0, 0);
+        root.Controls.Add(BuildOriginsGroup(), 0, 1);
+        root.Controls.Add(BuildTestPanelGroup(), 0, 2);
+        root.Controls.Add(BuildManagerLogGroup(), 0, 3);
+        return root;
+    }
+
+    private Control BuildServerGroup()
+    {
+        var group = new GroupBox
+        {
+            Text = "Local manager server",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(8)
+        };
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = 2
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var row = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            WrapContents = true,
+            Margin = new Padding(0)
+        };
+
+        row.Controls.Add(MakeLabel("Port:"));
+        _serverPortSpin.Minimum = 1;
+        _serverPortSpin.Maximum = 65535;
+        _serverPortSpin.Increment = 1;
+        _serverPortSpin.Width = 80;
+        _serverPortSpin.Margin = new Padding(1, 3, 8, 3);
+        _serverPortSpin.ValueChanged += (_, _) => OnManagerSettingsChanged();
+        row.Controls.Add(_serverPortSpin);
+
+        _serverEnabledCheck.Text = "Manager enabled (accept jobs)";
+        _serverEnabledCheck.AutoSize = true;
+        _serverEnabledCheck.Margin = new Padding(3, 6, 12, 3);
+        _serverEnabledCheck.CheckedChanged += (_, _) => OnManagerSettingsChanged();
+        row.Controls.Add(_serverEnabledCheck);
+
+        _serverDryRunCheck.Text = "Dry run (scan + verify, no game input)";
+        _serverDryRunCheck.AutoSize = true;
+        _serverDryRunCheck.Margin = new Padding(3, 6, 12, 3);
+        _serverDryRunCheck.CheckedChanged += (_, _) => OnManagerSettingsChanged();
+        row.Controls.Add(_serverDryRunCheck);
+
+        _serverToggleButton.Text = "Start server";
+        _serverToggleButton.AutoSize = true;
+        _serverToggleButton.Padding = new Padding(6, 2, 6, 2);
+        _serverToggleButton.Margin = new Padding(3, 1, 8, 1);
+        _serverToggleButton.Click += (_, _) => ToggleManagerServer();
+        row.Controls.Add(_serverToggleButton);
+
+        _serverStatusLabel.AutoSize = true;
+        _serverStatusLabel.ForeColor = Color.DimGray;
+        _serverStatusLabel.Margin = new Padding(3, 6, 3, 3);
+        row.Controls.Add(_serverStatusLabel);
+        layout.Controls.Add(row, 0, 0);
+
+        var hint = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.DimGray,
+            Margin = new Padding(3, 4, 3, 0),
+            Text = "The server binds 127.0.0.1 only. Loopback origins (localhost, 127.0.0.1, [::1]) on any port " +
+                "are always allowed. Settings are stored in the output folder's Data\\manager_settings.json. " +
+                "In M1 the executor is a fail-closed placeholder: accepted jobs complete with ui_error and " +
+                "never send input to the game."
+        };
+        layout.Controls.Add(hint, 0, 1);
+
+        group.Controls.Add(layout);
+        return group;
+    }
+
+    private Control BuildOriginsGroup()
+    {
+        var group = new GroupBox
+        {
+            Text = "Additional allowed origins (comma or newline separated, e.g. https://example.com)",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(6)
+        };
+        _originsBox.Multiline = true;
+        _originsBox.Height = 48;
+        _originsBox.Dock = DockStyle.Top;
+        _originsBox.ScrollBars = ScrollBars.Vertical;
+        _originsBox.Font = new Font("Consolas", 9f);
+        _originsBox.TextChanged += (_, _) => OnManagerSettingsChanged();
+        _originsBox.Leave += (_, _) => SaveManagerSettingsQuietly();
+        group.Controls.Add(_originsBox);
+        return group;
+    }
+
+    private Control BuildTestPanelGroup()
+    {
+        var group = new GroupBox
+        {
+            Text = "Test client — exercises the real local HTTP endpoints",
+            Dock = DockStyle.Fill,
+            Padding = new Padding(6)
+        };
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var controls = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            WrapContents = true,
+            Margin = new Padding(0)
+        };
+        controls.Controls.Add(MakeLabel("Endpoint:"));
+        _testEndpointCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+        _testEndpointCombo.Width = 160;
+        _testEndpointCombo.Margin = new Padding(1, 3, 8, 3);
+        _testEndpointCombo.SelectedIndexChanged += (_, _) =>
+        {
+            if (!_populatingManager)
+            {
+                LoadTestExample();
+            }
+        };
+        controls.Controls.Add(_testEndpointCombo);
+
+        _testLoadExampleButton.Text = "Load example";
+        _testLoadExampleButton.AutoSize = true;
+        _testLoadExampleButton.Margin = new Padding(3, 1, 3, 1);
+        _testLoadExampleButton.Click += (_, _) => LoadTestExample();
+        controls.Controls.Add(_testLoadExampleButton);
+
+        _testSendButton.Text = "Send job";
+        _testSendButton.AutoSize = true;
+        _testSendButton.Padding = new Padding(6, 2, 6, 2);
+        _testSendButton.Margin = new Padding(8, 1, 3, 1);
+        _testSendButton.Click += (_, _) => _ = SendTestJobAsync();
+        controls.Controls.Add(_testSendButton);
+
+        _testCancelButton.Text = $"Cancel job ({CancelHotKeyText})";
+        _testCancelButton.AutoSize = true;
+        _testCancelButton.Margin = new Padding(3, 1, 8, 1);
+        _testCancelButton.Enabled = false;
+        _testCancelButton.Click += (_, _) => CancelTestJob();
+        controls.Controls.Add(_testCancelButton);
+
+        _testHintLabel.AutoSize = true;
+        _testHintLabel.ForeColor = Color.DimGray;
+        _testHintLabel.Margin = new Padding(3, 6, 3, 3);
+        _testHintLabel.Text = TestHintDefault;
+        controls.Controls.Add(_testHintLabel);
+        layout.Controls.Add(controls, 0, 0);
+
+        var boxes = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0, 4, 0, 0)
+        };
+        boxes.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        boxes.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        boxes.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var requestGroup = new GroupBox { Text = "Request JSON", Dock = DockStyle.Fill, Padding = new Padding(4) };
+        _testRequestBox.Dock = DockStyle.Fill;
+        _testRequestBox.Multiline = true;
+        _testRequestBox.AcceptsReturn = true;
+        _testRequestBox.ScrollBars = ScrollBars.Both;
+        _testRequestBox.WordWrap = false;
+        _testRequestBox.Font = new Font("Consolas", 9f);
+        _testRequestBox.BackColor = Color.White;
+        requestGroup.Controls.Add(_testRequestBox);
+        boxes.Controls.Add(requestGroup, 0, 0);
+
+        var responseGroup = new GroupBox { Text = "Response (real /status + /result)", Dock = DockStyle.Fill, Padding = new Padding(4) };
+        _testResponseBox.Dock = DockStyle.Fill;
+        _testResponseBox.Multiline = true;
+        _testResponseBox.ReadOnly = true;
+        _testResponseBox.ScrollBars = ScrollBars.Both;
+        _testResponseBox.WordWrap = false;
+        _testResponseBox.Font = new Font("Consolas", 9f);
+        _testResponseBox.BackColor = Color.FromArgb(250, 250, 250);
+        responseGroup.Controls.Add(_testResponseBox);
+        boxes.Controls.Add(responseGroup, 1, 0);
+        layout.Controls.Add(boxes, 0, 1);
+
+        var hint = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.DimGray,
+            Margin = new Padding(3, 4, 3, 0),
+            Text = "Validated JSON posts return 202 {\"jobId\",\"total\"}; the client then polls /status until " +
+                "completed and shows /result?jobId=... (same payload the website receives). Invalid requests " +
+                "show the HTTP error body instead."
+        };
+        layout.Controls.Add(hint, 0, 2);
+
+        group.Controls.Add(layout);
+        return group;
+    }
+
+    private Control BuildManagerLogGroup()
+    {
+        var group = new GroupBox { Text = "Manager job log", Dock = DockStyle.Fill, Padding = new Padding(6) };
+        _managerLogBox.Dock = DockStyle.Fill;
+        _managerLogBox.Multiline = true;
+        _managerLogBox.ReadOnly = true;
+        _managerLogBox.ScrollBars = ScrollBars.Vertical;
+        _managerLogBox.BackColor = Color.FromArgb(250, 250, 250);
+        _managerLogBox.Font = new Font("Consolas", 8.5f);
+        group.Controls.Add(_managerLogBox);
+        return group;
+    }
+
+    private void PopulateManagerControls()
+    {
+        _populatingManager = true;
+        try
+        {
+            _serverPortSpin.Minimum = 1;
+            _serverPortSpin.Maximum = 65535;
+            _serverPortSpin.Value = Math.Clamp(_managerSettings.Port, 1, 65535);
+            _serverEnabledCheck.Checked = _managerSettings.Enabled;
+            _serverDryRunCheck.Checked = _managerSettings.DryRun;
+            _originsBox.Text = string.Join(Environment.NewLine, _managerSettings.AllowedOrigins);
+            _testEndpointCombo.Items.Clear();
+            _testEndpointCombo.Items.AddRange(["POST /lock", "POST /dismantle", "POST /equip"]);
+            _testEndpointCombo.SelectedIndex = 0;
+            LoadTestExample();
+        }
+        finally
+        {
+            _populatingManager = false;
+        }
+    }
+
+    private void OnManagerSettingsChanged()
+    {
+        if (!_ready || _populatingManager)
+        {
+            return;
+        }
+
+        ApplyManagerSettingsFromControls(save: true);
+        RefreshManagerStatus();
+    }
+
+    private void ApplyManagerSettingsFromControls(bool save)
+    {
+        _managerSettings.Port = (int)_serverPortSpin.Value;
+        _managerSettings.Enabled = _serverEnabledCheck.Checked;
+        _managerSettings.DryRun = _serverDryRunCheck.Checked;
+
+        var origins = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in _originsBox.Text.Split(new[] { ',', ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (seen.Add(part))
+            {
+                origins.Add(part);
+            }
+        }
+
+        _managerSettings.AllowedOrigins = origins;
+        _managerSettings.Normalize();
+        if (save)
+        {
+            SaveManagerSettingsQuietly();
+        }
+    }
+
+    private void SaveManagerSettingsQuietly()
+    {
+        try
+        {
+            _managerSettings.Save();
+        }
+        catch (Exception ex)
+        {
+            AppendManagerLog($"Cannot save manager settings: {ex.Message}");
+        }
+    }
+
+    private void ToggleManagerServer()
+    {
+        ApplyManagerSettingsFromControls(save: false);
+        if (_managerServer.IsRunning)
+        {
+            _managerServer.Stop();
+        }
+        else
+        {
+            try
+            {
+                _managerServer.Start();
+            }
+            catch (Exception ex)
+            {
+                AppendManagerLog($"Cannot start server on 127.0.0.1:{_managerSettings.Port}: {ex.Message}");
+                MessageBox.Show(
+                    this,
+                    $"Cannot start the manager server on 127.0.0.1:{_managerSettings.Port}.\n\n{ex.Message}\n\n" +
+                    "Pick another port or stop the process already using it.",
+                    "Manager server",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+        }
+
+        SaveManagerSettingsQuietly();
+        RefreshManagerStatus();
+    }
+
+    private void RefreshManagerStatus()
+    {
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        var running = _managerServer.IsRunning;
+        var status = _jobEngine.GetStatus();
+        var gameAlive = IsGameProcessRunning();
+        var jobText = status.State switch
+        {
+            "running" => $"running {status.Progress?.Completed ?? 0}/{status.Progress?.Total ?? 0} ({status.JobId})",
+            "completed" => $"last completed ({status.JobId})",
+            _ => "idle",
+        };
+        _serverStatusLabel.Text =
+            $"{(running ? $"Listening on http://127.0.0.1:{_managerServer.Port}" : "Stopped")} | " +
+            $"Manager: {(_managerSettings.Enabled ? "enabled" : "paused")} | " +
+            $"Dry run: {(_managerSettings.DryRun ? "on" : "off")} | " +
+            $"Game: {(gameAlive ? "running" : "not found")} | Job: {jobText}";
+        _serverStatusLabel.ForeColor = running ? Color.FromArgb(0, 110, 60) : Color.DimGray;
+        _serverToggleButton.Text = running ? "Stop server" : "Start server";
+        _serverPortSpin.Enabled = !running && !_populatingManager;
+        _testCancelButton.Enabled = _jobEngine.IsBusy;
+        _testSendButton.Enabled = running && !_jobEngine.IsBusy && !_testJobRunning;
+    }
+
+    private bool IsGameProcessRunning()
+    {
+        var name = _serverProcessName;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        try
+        {
+            var processes = Process.GetProcessesByName(name);
+            var alive = false;
+            foreach (var process in processes)
+            {
+                try
+                {
+                    if (!process.HasExited)
+                    {
+                        alive = true;
+                    }
+                }
+                catch
+                {
+                    // Process vanished between enumeration and probe.
+                }
+                finally
+                {
+                    process.Dispose();
+                }
+            }
+
+            return alive;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void LoadTestExample()
+    {
+        var endpoint = _testEndpointCombo.SelectedIndex;
+        _testRequestBox.Text = endpoint switch
+        {
+            1 => """
+                {
+                  "dismantle": [
+                    {
+                      "id": "demo-1",
+                      "setKey": "WoodpeckerElectro",
+                      "slotKey": "4",
+                      "rarity": "S",
+                      "level": 15,
+                      "mainStatKey": "crit_",
+                      "substats": [
+                        { "key": "crit_dmg_", "upgrades": 2 },
+                        { "key": "atk_", "upgrades": 2 },
+                        { "key": "def", "upgrades": 1 },
+                        { "key": "hp", "upgrades": 1 }
+                      ],
+                      "location": "",
+                      "lock": false
+                    }
+                  ]
+                }
+                """,
+            2 => """
+                {
+                  "equip": [
+                    {
+                      "disc": {
+                        "id": "demo-1",
+                        "setKey": "WoodpeckerElectro",
+                        "slotKey": "4",
+                        "rarity": "S",
+                        "level": 15,
+                        "mainStatKey": "crit_",
+                        "substats": [
+                          { "key": "crit_dmg_", "upgrades": 2 },
+                          { "key": "atk_", "upgrades": 2 },
+                          { "key": "def", "upgrades": 1 },
+                          { "key": "hp", "upgrades": 1 }
+                        ],
+                        "location": "",
+                        "lock": false
+                      },
+                      "location": "ZhuYuan"
+                    }
+                  ]
+                }
+                """,
+            _ => """
+                {
+                  "lock": [
+                    {
+                      "id": "demo-1",
+                      "setKey": "WoodpeckerElectro",
+                      "slotKey": "4",
+                      "rarity": "S",
+                      "level": 15,
+                      "mainStatKey": "crit_",
+                      "substats": [
+                        { "key": "crit_dmg_", "upgrades": 2 },
+                        { "key": "atk_", "upgrades": 2 },
+                        { "key": "def", "upgrades": 1 },
+                        { "key": "hp", "upgrades": 1 }
+                      ],
+                      "location": "",
+                      "lock": false
+                    }
+                  ],
+                  "unlock": []
+                }
+                """,
+        };
+    }
+
+    private async Task SendTestJobAsync()
+    {
+        if (_testJobRunning)
+        {
+            return;
+        }
+
+        if (!_managerServer.IsRunning)
+        {
+            MessageBox.Show(
+                this,
+                "Start the manager server first (Start server on the Manager tab).",
+                "Test client",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        ApplyManagerSettingsFromControls(save: false);
+        var endpoint = _testEndpointCombo.SelectedIndex switch
+        {
+            1 => "/dismantle",
+            2 => "/equip",
+            _ => "/lock",
+        };
+
+        _testJobPollCts?.Cancel();
+        _testJobPollCts?.Dispose();
+        var cancellation = new CancellationTokenSource();
+        _testJobPollCts = cancellation;
+        _testJobRunning = true;
+        _testResponseBox.Clear();
+        _testSendButton.Enabled = false;
+        _testCancelButton.Enabled = true;
+        _testHintLabel.Text = $"POST {endpoint} …";
+        var baseUri = $"http://127.0.0.1:{_managerServer.Port}";
+
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, baseUri + endpoint)
+            {
+                Content = new StringContent(_testRequestBox.Text, Encoding.UTF8, "application/json"),
+            };
+            using var response = await _serverHttp.SendAsync(request, cancellation.Token).ConfigureAwait(true);
+            var responseText = await response.Content.ReadAsStringAsync(cancellation.Token).ConfigureAwait(true);
+            AppendTestResponse($"POST {endpoint} -> {(int)response.StatusCode} {response.ReasonPhrase}\n{PrettyJson(responseText)}\n");
+            if ((int)response.StatusCode != 202)
+            {
+                return;
+            }
+
+            string? jobId = null;
+            try
+            {
+                using var accepted = JsonDocument.Parse(responseText);
+                if (accepted.RootElement.ValueKind == JsonValueKind.Object
+                    && accepted.RootElement.TryGetProperty("jobId", out var jobIdElement))
+                {
+                    jobId = jobIdElement.GetString();
+                }
+            }
+            catch (JsonException)
+            {
+            }
+
+            if (string.IsNullOrEmpty(jobId))
+            {
+                AppendTestResponse("Accepted response did not contain a jobId.\n");
+                return;
+            }
+
+            while (!cancellation.IsCancellationRequested)
+            {
+                var statusJson = await _serverHttp.GetStringAsync($"{baseUri}/status", cancellation.Token).ConfigureAwait(true);
+                string? state = null;
+                string? jobIdFromStatus = null;
+                string progressText = "";
+                try
+                {
+                    using var statusDoc = JsonDocument.Parse(statusJson);
+                    var root = statusDoc.RootElement;
+                    if (root.ValueKind == JsonValueKind.Object)
+                    {
+                        if (root.TryGetProperty("state", out var stateElement))
+                        {
+                            state = stateElement.GetString();
+                        }
+
+                        if (root.TryGetProperty("jobId", out var idElement))
+                        {
+                            jobIdFromStatus = idElement.GetString();
+                        }
+
+                        if (root.TryGetProperty("progress", out var progress)
+                            && progress.ValueKind == JsonValueKind.Object
+                            && progress.TryGetProperty("completed", out var completedElement)
+                            && progress.TryGetProperty("total", out var totalElement))
+                        {
+                            progressText = $" {completedElement.GetInt32()}/{totalElement.GetInt32()}";
+                        }
+                    }
+                }
+                catch (JsonException)
+                {
+                    // Shown verbatim below if it is not the expected shape.
+                }
+
+                if (string.Equals(state, "completed", StringComparison.Ordinal)
+                    && string.Equals(jobIdFromStatus, jobId, StringComparison.Ordinal))
+                {
+                    AppendTestResponse($"GET /status -> {statusJson}\n");
+                    var resultJson = await _serverHttp.GetStringAsync(
+                        $"{baseUri}/result?jobId={Uri.EscapeDataString(jobId)}",
+                        cancellation.Token).ConfigureAwait(true);
+                    AppendTestResponse($"GET /result?jobId={jobId} -> 200\n{PrettyJson(resultJson)}\n");
+                    return;
+                }
+
+                _testHintLabel.Text = $"Job {jobId}: {state ?? "unknown"}{progressText} …";
+                await Task.Delay(150, cancellation.Token).ConfigureAwait(true);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            AppendTestResponse("Test client stopped polling.\n");
+        }
+        catch (Exception ex)
+        {
+            AppendTestResponse($"Test request failed: {ex.Message}\n");
+        }
+        finally
+        {
+            if (ReferenceEquals(_testJobPollCts, cancellation))
+            {
+                _testJobPollCts = null;
+            }
+
+            cancellation.Dispose();
+            _testJobRunning = false;
+            _testHintLabel.Text = TestHintDefault;
+            RefreshManagerStatus();
+        }
+    }
+
+    private void CancelTestJob()
+    {
+        if (!_jobEngine.CancelCurrent())
+        {
+            AppendTestResponse("No job is currently running.\n");
+        }
+        else
+        {
+            AppendTestResponse("Cancellation requested (remaining instructions will be reported as aborted).\n");
+        }
+    }
+
+    private static string PrettyJson(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return JsonSerializer.Serialize(document.RootElement, JsonDefaults.Write);
+        }
+        catch (JsonException)
+        {
+            return json;
+        }
+    }
+
+    private void AppendTestResponse(string text)
+    {
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(() => AppendTestResponse(text));
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            return;
+        }
+
+        _testResponseBox.AppendText(text.EndsWith('\n') ? text : text + Environment.NewLine);
+        _testResponseBox.SelectionStart = _testResponseBox.TextLength;
+        _testResponseBox.ScrollToCaret();
+    }
+
+    private void AppendManagerLog(string message)
+    {
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(() => AppendManagerLog(message));
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            return;
+        }
+
+        _managerLogBox.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
+        _managerLogBox.SelectionStart = _managerLogBox.TextLength;
+        _managerLogBox.ScrollToCaret();
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Hotkey + lifetime
     // ---------------------------------------------------------------------------------------------
 
@@ -1540,25 +2328,47 @@ public sealed class MainForm : Form
         {
             AppendLog($"WARNING: could not register global hotkey {CaptureHotKeyText}; use the Capture button instead.");
         }
+
+        if (!NativeMethods.RegisterHotKey(Handle, CancelHotKeyId, NativeMethods.ModControl | NativeMethods.ModAlt, NativeMethods.VkQ))
+        {
+            AppendLog($"WARNING: could not register global hotkey {CancelHotKeyText}; use the Cancel job button instead.");
+        }
     }
 
     protected override void OnHandleDestroyed(EventArgs e)
     {
         NativeMethods.UnregisterHotKey(Handle, CaptureHotKeyId);
+        NativeMethods.UnregisterHotKey(Handle, CancelHotKeyId);
         base.OnHandleDestroyed(e);
     }
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == NativeMethods.WmHotKey && m.WParam.ToInt64() == CaptureHotKeyId)
+        if (m.Msg == NativeMethods.WmHotKey)
         {
-            if (!_busy)
+            var id = m.WParam.ToInt64();
+            if (id == CaptureHotKeyId)
             {
-                // Marshal out of the hotkey message so the capture can bring the game window forward.
-                BeginInvoke(() => _ = CaptureSelectedShotAsync());
+                if (!_busy)
+                {
+                    // Marshal out of the hotkey message so the capture can bring the game window forward.
+                    BeginInvoke(() => _ = CaptureSelectedShotAsync());
+                }
+
+                return;
             }
 
-            return;
+            if (id == CancelHotKeyId)
+            {
+                var cancelled = _jobEngine.CancelCurrent();
+                AppendManagerLog(cancelled
+                    ? $"Cancel job hotkey ({CancelHotKeyText}) requested cancellation."
+                    : $"Cancel job hotkey ({CancelHotKeyText}) pressed, but no job is running.");
+                AppendTestResponse(cancelled
+                    ? "Cancellation requested (remaining instructions will be reported as aborted).\n"
+                    : "No job is currently running.\n");
+                return;
+            }
         }
 
         base.WndProc(ref m);
@@ -1586,6 +2396,31 @@ public sealed class MainForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        _managerTimer.Stop();
+        try
+        {
+            ApplyManagerSettingsFromControls(save: true);
+        }
+        catch
+        {
+            // Best-effort settings save while closing.
+        }
+
+        try
+        {
+            _testJobPollCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        _testJobPollCts?.Dispose();
+        _testJobPollCts = null;
+        _managerServer.Dispose();
+        _jobEngine.Dispose();
+        _serverHttp.Dispose();
+        _managerTimer.Dispose();
+
         _recognizer?.Dispose();
         _recognizer = null;
         _preview.SetImage(null);

@@ -14,6 +14,7 @@ internal static class NativeMethods
     public const uint ModControl = 0x0002;
     public const uint ModShift = 0x0004;
     public const uint VkC = 0x43;
+    public const uint VkQ = 0x51;
     public const uint VkF9 = 0x78;
     private const int DwmwaExtendedFrameBounds = 9;
     private const uint ProcessQueryLimitedInformation = 0x1000;

@@ -57,10 +57,10 @@ internal static class Program
     {
         Console.WriteLine(
             """
-            ZZZ Manager — calibration / capture tool (M0)
+            ZZZ Manager — calibration / capture tool and local Manager server
 
             Usage:
-              ZZZManager.exe                                Open the calibration window.
+              ZZZManager.exe                                Open the calibration + Manager window.
               ZZZManager.exe --list-shots                   List calibration shot ids.
               ZZZManager.exe --preflight                    Report profiles, OCR model and game window status (JSON).
               ZZZManager.exe --capture <shot-id> [options]  Capture the game client area for a checklist shot.

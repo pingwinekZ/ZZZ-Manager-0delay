@@ -32,6 +32,10 @@ jobs:
         shell: pwsh
         run: dotnet build ZZZManager.csproj -c Release -p:NuGetAudit=false
 
+      - name: Run unit tests
+        shell: pwsh
+        run: dotnet run --project tests/ZZZManager.Tests/ZZZManager.Tests.csproj -c Release -p:NuGetAudit=false
+
       - name: Preflight (profiles + OCR model)
         shell: pwsh
         run: |

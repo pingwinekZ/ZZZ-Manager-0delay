@@ -13,4 +13,6 @@ matching. They replace the upstream Chinese dictionaries (`drive_discs.json`, `s
 wording (for example whether slot 5 shows `Physical DMG Bonus` or `Physical DMG Boost`) is
 confirmed from the 1920×1080 calibration screenshots before OCR matchers rely on it.
 
-The catalogs are copied into `Data/catalogs/` in the build output by `ZZZManager.csproj`.
+`Core/GameCatalogs.cs` loads these files at startup for validation (`/equip` agent keys) and
+matcher/display use. The catalogs are copied into `Data/catalogs/` in the build output by
+`ZZZManager.csproj`.

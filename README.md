@@ -9,10 +9,9 @@ ZZZ Manager is a fork of [ZZZ-Scanner.Next](https://github.com/ZztIsolation/ZZZ-
 foundation. The optimizer web integration, Helper/Launcher, Chinese data/strings, fast-OCR shadow
 tooling and the export/cleaning pipeline were removed. See [PLAN.md](PLAN.md) for the roadmap.
 
-## Current status: M0 — calibration / capture tool
+## Current status: M1 — local API, job engine and matcher
 
-This milestone ships the foundation and a **calibration tool** that captures the 1920×1080 English
-screenshots needed before any live-game automation is enabled:
+The M0 calibration foundation and the M1 server/matching layer are in place:
 
 - Game window detection (`ZenlessZoneZero` by default) with client size, DPI and capture backend
   reporting; refuses to run when the game needs elevation.
@@ -21,14 +20,29 @@ screenshots needed before any live-game automation is enabled:
 - PP-OCRv5 mobile recognizer runtime with a startup preflight (file presence, pinned SHA-256, ONNX
   session load).
 - Calibration window: guided shot checklist, one-click / global-hotkey capture of the game client
-  area (PNG + JSON sidecar), layout-profile overlay preview and an OCR test over the profile
+  area (PNG + JSON sidecar), layout-profile overlay preview/editor and an OCR test over the profile
   rectangles of a capture.
-- English data: `Data/scan_profiles.json` (single `warehouse-en-1920x1080` profile; geometry is the
-  upstream seed and must be verified against the calibration captures) and `Data/catalogs/`
-  (English disc set names, agent names, stat labels).
-
-> The layout profile coordinates and the expected English warehouse title (`Drive Discs`) are
-> placeholders until the M0 calibration screenshots are reviewed.
+- English data: `Data/scan_profiles.json` (calibrated `warehouse-en-1920x1080` and
+  `agent-en-1920x1080` profiles) and `Data/catalogs/` (English disc set names, agent names, stat
+  labels).
+- **Local manager HTTP API (v1)** on `127.0.0.1:8765` (configurable): `GET /health`,
+  `GET /status`, `GET /result?jobId=`, `POST /lock`, `POST /dismantle`, `POST /equip`, with
+  loopback + configurable CORS origins, `Access-Control-Allow-Private-Network` preflight, 5 MB body
+  limit, validation errors (`400`), busy (`409`), paused (`503`) and unknown job (`404`).
+- **Job engine**: one job at a time, sequential execution, progress, per-instruction results with
+  snake_case statuses, summary counters and in-app cancellation (remaining instructions become
+  `aborted`).
+- **Fingerprint matcher + roll tables**: unordered substat key/`upgrades` matching (or `value`
+  within ±0.15), duplicate tie-breaking by on-screen lock/location state, substat roll inference
+  from display values and main-stat expected-value checks.
+- **In-app Manager tab**: server start/stop, port, enabled/paused, dry-run, additional allowed
+  origins, status, job log, and a test client that posts real `/lock` / `/dismantle` / `/equip`
+  requests and shows the same `/status` and `/result` payloads the website receives.
+- **Dry-run plumbing**: the flag reaches every instruction context; the M1 executor is a
+  fail-closed placeholder that reports `ui_error` and never sends game input (scanning/execution
+  arrive in M2–M5).
+- Dependency-free unit tests under `tests/ZZZManager.Tests` covering validation, tables, matcher,
+  wire JSON, CORS/origin policy, the HTTP server and job state machine.
 
 ## Requirements
 
@@ -45,11 +59,28 @@ powershell -ExecutionPolicy Bypass -File scripts\fetch-ocr-model.ps1
 # 2. Build
 dotnet build ZZZManager.csproj -c Debug
 
-# 3. Run the calibration tool
+# 3. Run the calibration / manager window
 dotnet run --project ZZZManager.csproj -c Debug
 # or
 .\bin\Debug\net10.0-windows\ZZZManager.exe
+
+# 4. Run the unit tests (no external test packages required)
+dotnet run --project tests\ZZZManager.Tests\ZZZManager.Tests.csproj -c Debug
 ```
+
+### Using the Manager tab (M1)
+
+1. Open the **Manager server & test panel (M1)** tab.
+2. Check the port (`8765` by default), **Manager enabled**, **Dry run**, and optionally add the
+   public site origin under additional allowed origins (loopback origins are always allowed).
+3. Click **Start server**. `GET http://127.0.0.1:8765/health` should report `"status":"ok"`.
+4. Pick an endpoint, adjust the example JSON if needed and click **Send job**. The test client
+   posts to the real endpoint, polls `/status` and displays the `/result` payload. In M1 every
+   instruction completes with `ui_error` (`not implemented yet`) because the executor is still the
+   fail-closed placeholder — no game input is sent.
+5. **Cancel job** (or `Ctrl+Alt+Q`) cancels a running job in-app; remaining instructions are
+   reported as `aborted`.
+6. Settings are saved to `Data\manager_settings.json` in the build output folder.
 
 ### Capturing the calibration screenshots
 
@@ -105,12 +136,14 @@ ZZZManager.exe --ocr-smoke [--image <png>] [--profile name]
 | `Program.cs` | Entry point: WinForms calibration window and CLI commands. |
 | `Ui/MainForm.cs` | Calibration / capture window. |
 | `Calibration/` | Shot checklist, capture service, metadata, overlay renderer, OCR inspector. |
-| `Core/` | Paths, app info, colour math, JSON defaults. |
+| `Core/` | Paths, app info, JSON defaults, DTOs/validation (`DiscDto.cs`, `JobModels.cs`, `JobValidation.cs`), catalogs, roll tables (`DiscStatTables.cs`), matcher (`DiscMatcher.cs`) and manager settings. |
+| `Server/` | Loopback HTTP server (`ManagerServer.cs`) and job queue/state machine (`JobEngine.cs`). |
 | `Interop/NativeMethods.cs` | Win32 P/Invoke (window metrics, input, DPI, hotkeys, elevation check). |
 | `Ocr/` | PP-OCRv5 recognizer wrapper (`PaddleOcrRecognizer`), model preflight, diagnostics. |
 | `Scanning/` | Game window, GDI/DXGI capture sources, click/wheel/drag input, selection-anchor scrolling, scan profile, visual probe and warehouse preflight evaluators. |
-| `Data/scan_profiles.json` | English 1920×1080 layout profile (coordinates, colours, OCR rectangles, preflight policy). |
+| `Data/scan_profiles.json` | English 1920×1080 layout profiles (coordinates, colours, OCR rectangles, preflight policy). |
 | `Data/catalogs/` | English disc set names, agent names and stat labels (see its README). |
+| `tests/ZZZManager.Tests/` | Dependency-free console test runner for the Core + Server layers. |
 | `Resources/models/` | PP-OCRv5 ONNX model (downloaded, gitignored) and character dictionary. |
 | `scripts/fetch-ocr-model.ps1` | Pinned model download + SHA-256 verification. |
 | `calibration/` | Notes for the capture folder (captures themselves are gitignored). |
