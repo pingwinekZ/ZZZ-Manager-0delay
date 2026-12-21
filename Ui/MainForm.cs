@@ -936,7 +936,7 @@ public sealed class MainForm : Form
             }
         }
 
-        _preview.Invalidate();
+        _preview.InvalidateDisplayLayout();
         SetDirty(true);
     }
 
@@ -1441,11 +1441,18 @@ public sealed class MainForm : Form
         private readonly List<DragState> _dragOriginals = new();
         private bool _dragging;
         private int _dragHandle = -1;
+        private int[]? _dragDisplayOriginals;
+        private int _dragDisplayOffsetX;
+        private int _dragDisplayOffsetY;
         private int _dragGridHandle;
         private int[]? _dragGridOriginals;
         private Point _dragStartClient;
         private bool _dragMoved;
         private ProfileTarget? _collapseTargetOnClick;
+
+        private bool _displayLayoutValid;
+        private Dictionary<string, int[]>? _displayRects;
+        private string? _displayLayoutNote;
 
         public event Action<ProfileTarget?, int>? SelectionChanged;
         public event Action? GeometryChanged;
@@ -1466,6 +1473,7 @@ public sealed class MainForm : Form
         {
             _image?.Dispose();
             _image = image;
+            _displayLayoutValid = false;
             CancelDrag();
             Invalidate();
         }
@@ -1478,6 +1486,14 @@ public sealed class MainForm : Form
             }
 
             _profile = profile;
+            _displayLayoutValid = false;
+            Invalidate();
+        }
+
+        /// <summary>Call after editing profile values outside the preview (e.g. the spin boxes).</summary>
+        public void InvalidateDisplayLayout()
+        {
+            _displayLayoutValid = false;
             Invalidate();
         }
 
@@ -1565,6 +1581,49 @@ public sealed class MainForm : Form
 
         private Rectangle Fit => _image is null ? Rectangle.Empty : FitRectangle(ClientRectangle, _image.Size, 8);
 
+        /// <summary>
+        /// Returns the rectangles as they are resolved for the current capture (row anchor applied)
+        /// and a short legend note. Profiles without row anchoring use their stored rectangles
+        /// directly, so no pixel scan is needed.
+        /// </summary>
+        private (Dictionary<string, int[]>? Rects, string? Note) ResolveDisplayLayout()
+        {
+            if (_displayLayoutValid)
+            {
+                return (_displayRects, _displayLayoutNote);
+            }
+
+            _displayLayoutValid = true;
+            _displayRects = null;
+            _displayLayoutNote = null;
+            if (_image is null || _profile is null || _profile.RowAnchor is not { IsEnabled: true })
+            {
+                return (null, null);
+            }
+
+            var layout = ProfileRoiResolver.Resolve(_profile, _image, _profile.Rectangles.Keys.ToList());
+            var map = new Dictionary<string, int[]>(StringComparer.Ordinal);
+            foreach (var roi in layout.Rois)
+            {
+                map[roi.Key] = [roi.Rect.Left, roi.Rect.Top, roi.Rect.Right, roi.Rect.Bottom];
+            }
+
+            if (layout.Anchor is { } anchor)
+            {
+                _displayLayoutNote = anchor.Detected
+                    ? $"row anchor y={anchor.AnchorTop} (dy {anchor.OffsetY:+0;-0;0}), title {anchor.TitleLineCount} line(s)"
+                    : $"row anchor not detected (seed y={anchor.SeedAnchorTop}), title {anchor.TitleLineCount} line(s)";
+            }
+
+            _displayRects = map;
+            return (map, _displayLayoutNote);
+        }
+
+        private static int[] ResolveRect(string key, int[] stored, Dictionary<string, int[]>? displayRects)
+        {
+            return displayRects is not null && displayRects.TryGetValue(key, out var resolved) ? resolved : stored;
+        }
+
         // ----- Painting ------------------------------------------------------------------
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1589,7 +1648,8 @@ public sealed class MainForm : Form
             graphics.DrawImage(_image, fit);
             if (_overlay && _profile is not null)
             {
-                LayoutOverlayRenderer.Draw(graphics, fit, _profile, _selection, _primary);
+                var (displayRects, note) = ResolveDisplayLayout();
+                LayoutOverlayRenderer.Draw(graphics, fit, _profile, _selection, _primary, displayRects, note);
             }
 
             using var border = new Pen(Color.FromArgb(120, 120, 132), 1f);
@@ -1643,10 +1703,12 @@ public sealed class MainForm : Form
                 }
             }
 
+            var (displayRects, _) = ResolveDisplayLayout();
             string? bestRect = null;
             var bestArea = float.MaxValue;
-            foreach (var (key, rect) in _profile.Rectangles)
+            foreach (var (key, storedRect) in _profile.Rectangles)
             {
+                var rect = ResolveRect(key, storedRect, displayRects);
                 var x = fit.X + (rect[0] * scaleX);
                 var y = fit.Y + (rect[1] * scaleY);
                 var width = (rect[2] - rect[0]) * scaleX;
@@ -1703,11 +1765,13 @@ public sealed class MainForm : Form
                 return -1;
             }
 
-            if (!_profile.Rectangles.TryGetValue(target.Key, out var rect))
+            if (!_profile.Rectangles.TryGetValue(target.Key, out var storedRect))
             {
                 return -1;
             }
 
+            var (displayRects, _) = ResolveDisplayLayout();
+            var rect = ResolveRect(target.Key, storedRect, displayRects);
             var fit = Fit;
             var scaleX = fit.Width / (float)_profile.StandardScreen[0];
             var scaleY = fit.Height / (float)_profile.StandardScreen[1];
@@ -2015,6 +2079,9 @@ public sealed class MainForm : Form
             }
 
             _dragOriginals.Clear();
+            _dragDisplayOriginals = null;
+            _dragDisplayOffsetX = 0;
+            _dragDisplayOffsetY = 0;
             _dragGridHandle = 0;
             _dragGridOriginals = null;
             if (gridHandle != 0)
@@ -2037,7 +2104,13 @@ public sealed class MainForm : Form
                     return;
                 }
 
+                // Resize math works on the rectangle as currently displayed (row anchor applied),
+                // then converts the result back to the stored seed coordinates.
+                var displayed = ResolveRect(rectTarget.Key, rect, ResolveDisplayLayout().Rects);
                 _dragOriginals.Add(new DragState(rectTarget, [rect[0], rect[1], rect[2], rect[3]]));
+                _dragDisplayOriginals = [displayed[0], displayed[1], displayed[2], displayed[3]];
+                _dragDisplayOffsetX = displayed[0] - rect[0];
+                _dragDisplayOffsetY = displayed[1] - rect[1];
             }
             else
             {
@@ -2073,6 +2146,9 @@ public sealed class MainForm : Form
         {
             _dragging = false;
             _dragOriginals.Clear();
+            _dragDisplayOriginals = null;
+            _dragDisplayOffsetX = 0;
+            _dragDisplayOffsetY = 0;
             _dragHandle = -1;
             _dragGridHandle = 0;
             _dragGridOriginals = null;
@@ -2166,7 +2242,7 @@ public sealed class MainForm : Form
                 }
 
                 const int minimumSize = 8;
-                var original = _dragOriginals[0].Values;
+                var original = _dragDisplayOriginals ?? _dragOriginals[0].Values;
                 var x1 = original[0];
                 var y1 = original[1];
                 var x2 = original[2];
@@ -2195,10 +2271,10 @@ public sealed class MainForm : Form
                     y2 = Math.Clamp(y2 + deltaY, y1 + minimumSize, standardHeight);
                 }
 
-                rect[0] = x1;
-                rect[1] = y1;
-                rect[2] = x2;
-                rect[3] = y2;
+                rect[0] = x1 - _dragDisplayOffsetX;
+                rect[1] = y1 - _dragDisplayOffsetY;
+                rect[2] = x2 - _dragDisplayOffsetX;
+                rect[3] = y2 - _dragDisplayOffsetY;
                 NotifyGeometryChanged();
                 return;
             }
@@ -2399,6 +2475,7 @@ public sealed class MainForm : Form
 
         private void NotifyGeometryChanged()
         {
+            _displayLayoutValid = false;
             Invalidate();
             GeometryChanged?.Invoke();
         }

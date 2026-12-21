@@ -35,7 +35,10 @@ See [FINDINGS.md](FINDINGS.md) for the English UI facts confirmed from these cap
   `warehouseTitle` (title text only) and `inventoryCount` (the number only, e.g. `1961/3000`),
   because a single rectangle spanning `Drive Disc Storage [ 1961/3000 ]` fails OCR.
 - `agent-en-1920x1080` — Agent Equipment tab preview panel. Uses `rowAnchor` to locate the level
-  pill and shift the stat rows for one-line or two-line disc titles automatically.
+  pill and shift the stat rows for one-line or two-line disc titles automatically. The editor draws
+  the resolved (shifted) rectangles on whichever capture is loaded and shows the measured anchor
+  offset in the overlay legend, so you can calibrate on the two-line capture and verify on the
+  one-line capture (or edit either — changes are stored in the two-line seed coordinates).
 
 Editor tips:
 

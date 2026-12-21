@@ -31,7 +31,9 @@ public static class LayoutOverlayRenderer
         Rectangle destination,
         ScanProfile profile,
         IReadOnlyList<ProfileTarget>? selection = null,
-        ProfileTarget? primary = null)
+        ProfileTarget? primary = null,
+        IReadOnlyDictionary<string, int[]>? displayRectangles = null,
+        string? layoutNote = null)
     {
         var originX = destination.X;
         var originY = destination.Y;
@@ -127,9 +129,14 @@ public static class LayoutOverlayRenderer
             }
         }
 
-        // Profile rectangles (x1, y1, x2, y2 in 1920×1080 client pixels).
-        foreach (var (key, rect) in profile.Rectangles)
+        // Profile rectangles (x1, y1, x2, y2 in 1920×1080 client pixels). When the profile has a
+        // row anchor, the preview passes the resolved (image-specific) rectangles so the overlay
+        // matches what OCR actually reads on a one-line or two-line title capture.
+        foreach (var (key, storedRect) in profile.Rectangles)
         {
+            var rect = displayRectangles is not null && displayRectangles.TryGetValue(key, out var resolvedRect)
+                ? resolvedRect
+                : storedRect;
             var target = new ProfileTarget(key, false);
             var isSelected = selected.Contains(target);
             var isPrimary = primary == target;
@@ -222,6 +229,10 @@ public static class LayoutOverlayRenderer
 
         // Header legend.
         var legend = $"Overlay: profile '{profile.Name}' ({profile.StandardScreen[0]}x{profile.StandardScreen[1]})";
+        if (!string.IsNullOrEmpty(layoutNote))
+        {
+            legend += $" | {layoutNote}";
+        }
         if (primary is { } selectedTarget)
         {
             if (selectedTarget.IsPoint && profile.Points.TryGetValue(selectedTarget.Key, out var selectedPoint))

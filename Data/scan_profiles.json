@@ -7,7 +7,7 @@
       "traversalMode": "OverlapSignaturePage",
       "rowAdvanceMode": "WheelVerified",
       "selectionAnchorMode": "verify",
-      "standardScreen": [1920, 1080],
+      "standardScreen": [ 1920, 1080 ],
       "visibleRows": 4,
       "visibleColumns": 9,
       "waitForBackpackSeconds": 10,
@@ -35,9 +35,33 @@
       "resetToTopWheelDelayMs": 50,
       "colorTolerance": 26,
       "visualProbes": {
+        "selectionAnchor": {
+          "edgeBandInner": 54,
+          "edgeBandOuter": 70,
+          "spanTop": -20,
+          "spanBottom": 44,
+          "sampleStep": 4,
+          "hueMinDegrees": 45,
+          "hueMaxDegrees": 100,
+          "minimumSaturation": 0.55,
+          "minimumValue": 0.45,
+          "minimumScore": 85,
+          "maximumOtherScore": 30,
+          "maximumAsymmetry": 8,
+          "requiredStableFrames": 2,
+          "releaseMaxSamples": 12,
+          "captureInflatePixels": 8
+        },
         "requiredSignals": 2,
         "requiredStableFrames": 2,
         "pollMilliseconds": 250,
+        "backpackReady": {
+          "radius": 24,
+          "hueToleranceDegrees": 35,
+          "minimumSaturation": 0.45,
+          "minimumValue": 0.3,
+          "minimumCoverage": 0.12
+        },
         "warehousePreflight": {
           "warehouseTitle": "Drive Disc Storage",
           "requiredStableFrames": 2,
@@ -56,13 +80,6 @@
           "monitorMaximumAgeMilliseconds": 300,
           "monitorMinimumScore": 70
         },
-        "backpackReady": {
-          "radius": 24,
-          "hueToleranceDegrees": 35,
-          "minimumSaturation": 0.45,
-          "minimumValue": 0.30,
-          "minimumCoverage": 0.12
-        },
         "rarity": {
           "maximumScore": 42,
           "minimumCandidateMargin": 8
@@ -76,53 +93,52 @@
         }
       },
       "points": {
-        "driveDiscTab": [1530, 170],
-        "listWheelArea": [690, 520],
-        "scrollBarTop": [1366, 242],
-        "scrollBarBottom": [1366, 862],
-        "driveDiscOffset": [80, 145],
-        "selectionTileCenterOffset": [-49, -53],
-        "driveDiscStep": [135, 175],
-        "dismantleButton": [222, 930],
-        "statBackgroundOffset": [10, 20]
+        "driveDiscTab": [ 1547, 170 ],
+        "listWheelArea": [ 690, 520 ],
+        "scrollBarTop": [ 1366, 242 ],
+        "scrollBarBottom": [ 1366, 862 ],
+        "driveDiscOffset": [ 80, 145 ],
+        "selectionTileCenterOffset": [ -49, -53 ],
+        "driveDiscStep": [ 135, 175 ],
+        "dismantleButton": [ 236, 929 ],
+        "statBackgroundOffset": [ 10, 20 ]
       },
       "colors": {
-        "scrollBar": [255, 128, 128, 128],
-        "dismantleButton": [255, 0, 186, 255],
-        "rarityS": [255, 255, 181, 0],
-        "rarityA": [255, 233, 0, 255],
-        "rarityB": [255, 0, 169, 255],
-        "detailPanelBackground": [255, 0, 0, 0],
-        "statRowBackground": [255, 22, 22, 22]
+        "scrollBar": [ 255, 128, 128, 128 ],
+        "dismantleButton": [ 255, 0, 186, 255 ],
+        "rarityS": [ 255, 255, 181, 0 ],
+        "rarityA": [ 255, 233, 0, 255 ],
+        "rarityB": [ 255, 0, 169, 255 ],
+        "detailPanelBackground": [ 255, 0, 0, 0 ],
+        "statRowBackground": [ 255, 22, 22, 22 ]
       },
       "rectangles": {
-        "warehouseTitle": [66, 116, 322, 162],
-        "inventoryCount": [330, 120, 470, 162],
-        "listGridRect": [96, 208, 1312, 892],
-        "rowAlignProbeRect": [100, 300, 1298, 860],
-        "detailPanel": [1400, 258, 1850, 775],
-        "panelChangeProbeRect": [1410, 270, 1830, 760],
-        "name": [1410, 270, 1635, 335],
-        "level": [1465, 405, 1600, 435],
-        "mainStat": [1418, 489, 1720, 530],
-        "mainStatValue": [1730, 489, 1830, 530],
-        "subStat1": [1418, 567, 1720, 608],
-        "subStatValue1": [1730, 567, 1830, 608],
-        "subStat2": [1418, 618, 1720, 659],
-        "subStatValue2": [1730, 618, 1830, 659],
-        "subStat3": [1418, 670, 1720, 711],
-        "subStatValue3": [1730, 670, 1830, 711],
-        "subStat4": [1418, 722, 1720, 763],
-        "subStatValue4": [1730, 722, 1830, 763]
+        "warehouseTitle": [ 66, 116, 322, 162 ],
+        "inventoryCount": [ 334, 117, 474, 159 ],
+        "listGridRect": [ 96, 208, 1312, 892 ],
+        "rowAlignProbeRect": [ 100, 300, 1298, 860 ],
+        "detailPanel": [ 1400, 258, 1850, 775 ],
+        "panelChangeProbeRect": [ 1410, 270, 1830, 760 ],
+        "name": [ 1410, 270, 1635, 335 ],
+        "level": [ 1465, 405, 1600, 435 ],
+        "mainStat": [ 1418, 489, 1720, 530 ],
+        "mainStatValue": [ 1730, 489, 1830, 530 ],
+        "subStat1": [ 1418, 567, 1720, 608 ],
+        "subStatValue1": [ 1730, 567, 1830, 608 ],
+        "subStat2": [ 1418, 618, 1720, 659 ],
+        "subStatValue2": [ 1730, 618, 1830, 659 ],
+        "subStat3": [ 1418, 670, 1720, 711 ],
+        "subStatValue3": [ 1730, 670, 1830, 711 ],
+        "subStat4": [ 1418, 722, 1720, 763 ],
+        "subStatValue4": [ 1730, 722, 1830, 763 ]
       }
     },
     {
       "name": "agent-en-1920x1080",
-      "description": "Agent Equipment tab preview panel (1920x1080). Seed geometry matches a two-line disc title; rowAnchor shifts the level/main/sub-stat rows down when the title wraps to two lines, so one-line and two-line titles share this profile.",
       "traversalMode": "OverlapSignaturePage",
       "rowAdvanceMode": "WheelVerified",
       "selectionAnchorMode": "verify",
-      "standardScreen": [1920, 1080],
+      "standardScreen": [ 1920, 1080 ],
       "visibleRows": 5,
       "visibleColumns": 4,
       "waitForBackpackSeconds": 10,
@@ -149,25 +165,84 @@
       "resetToTopWheelTicks": 120,
       "resetToTopWheelDelayMs": 50,
       "colorTolerance": 26,
-      "points": {
-        "driveDiscOffset": [58, 64],
-        "selectionTileCenterOffset": [-49, -53],
-        "driveDiscStep": [130, 171],
-        "statBackgroundOffset": [10, 20]
+      "visualProbes": {
+        "selectionAnchor": {
+          "edgeBandInner": 54,
+          "edgeBandOuter": 70,
+          "spanTop": -20,
+          "spanBottom": 44,
+          "sampleStep": 4,
+          "hueMinDegrees": 45,
+          "hueMaxDegrees": 100,
+          "minimumSaturation": 0.55,
+          "minimumValue": 0.45,
+          "minimumScore": 85,
+          "maximumOtherScore": 30,
+          "maximumAsymmetry": 8,
+          "requiredStableFrames": 2,
+          "releaseMaxSamples": 12,
+          "captureInflatePixels": 8
+        },
+        "requiredSignals": 2,
+        "requiredStableFrames": 2,
+        "pollMilliseconds": 250,
+        "backpackReady": {
+          "radius": 24,
+          "hueToleranceDegrees": 35,
+          "minimumSaturation": 0.45,
+          "minimumValue": 0.3,
+          "minimumCoverage": 0.12
+        },
+        "warehousePreflight": {
+          "warehouseTitle": "Drive Disc Storage",
+          "requiredStableFrames": 2,
+          "pollMilliseconds": 250,
+          "exactTitleMinimumConfidence": 0.55,
+          "fuzzyTitleMinimumConfidence": 0.75,
+          "maximumTitleEditDistance": 1,
+          "gridMinimumScore": 70,
+          "layoutMinimumScore": 70,
+          "countConsensusFrames": 2,
+          "countMaximumAttempts": 3,
+          "minimumInventoryCapacity": 100,
+          "maximumInventoryCapacity": 9999,
+          "monitorPollMilliseconds": 150,
+          "monitorFailureFrames": 2,
+          "monitorMaximumAgeMilliseconds": 300,
+          "monitorMinimumScore": 70
+        },
+        "rarity": {
+          "maximumScore": 42,
+          "minimumCandidateMargin": 8
+        },
+        "rowPresence": {
+          "patchRadius": 3,
+          "minimumLuminanceTolerance": 18,
+          "relativeLuminanceTolerance": 0.35,
+          "edgeThreshold": 18,
+          "minimumEdgeDensity": 0.003
+        }
       },
+      "points": {
+        "driveDiscOffset": [ 58, 64 ],
+        "selectionTileCenterOffset": [ -49, -53 ],
+        "driveDiscStep": [ 130, 171 ],
+        "statBackgroundOffset": [ 10, 20 ]
+      },
+      "colors": {},
       "rectangles": {
-        "name": [612, 127, 930, 193],
-        "level": [696, 211, 860, 253],
-        "mainStat": [630, 300, 850, 350],
-        "mainStatValue": [850, 300, 972, 350],
-        "subStat1": [630, 398, 850, 446],
-        "subStatValue1": [850, 398, 972, 446],
-        "subStat2": [630, 450, 850, 498],
-        "subStatValue2": [850, 450, 972, 498],
-        "subStat3": [630, 502, 850, 550],
-        "subStatValue3": [850, 502, 972, 550],
-        "subStat4": [630, 554, 850, 602],
-        "subStatValue4": [850, 554, 972, 602]
+        "name": [ 612, 127, 930, 193 ],
+        "level": [ 696, 211, 860, 253 ],
+        "mainStat": [ 628, 300, 848, 350 ],
+        "mainStatValue": [ 850, 300, 972, 350 ],
+        "subStat1": [ 630, 398, 850, 446 ],
+        "subStatValue1": [ 850, 398, 972, 446 ],
+        "subStat2": [ 630, 450, 850, 498 ],
+        "subStatValue2": [ 850, 450, 972, 498 ],
+        "subStat3": [ 630, 502, 850, 550 ],
+        "subStatValue3": [ 850, 502, 972, 550 ],
+        "subStat4": [ 630, 554, 850, 602 ],
+        "subStatValue4": [ 850, 554, 972, 602 ]
       },
       "rowAnchor": {
         "mode": "levelPill",
@@ -185,7 +260,8 @@
         "titleLinePitch": 33,
         "seedTitleLines": 2,
         "maximumTitleLines": 3,
-        "splitWrappedLines": true
+        "splitWrappedLines": true,
+        "isEnabled": true
       }
     }
   ]
