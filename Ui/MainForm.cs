@@ -61,6 +61,9 @@ public sealed class MainForm : Form
     private readonly Label _y2Label = new();
     private readonly Button _saveProfileButton = new();
     private readonly Button _reloadProfileButton = new();
+    private readonly Button _addPointButton = new();
+    private readonly Button _addRectButton = new();
+    private readonly Button _removeTargetButton = new();
     private readonly Label _dirtyLabel = new();
     private readonly Label _selectionInfoLabel = new();
 
@@ -478,6 +481,24 @@ public sealed class MainForm : Form
         _reloadProfileButton.Click += (_, _) => ReloadProfile();
         row.Controls.Add(_reloadProfileButton);
 
+        _addPointButton.Text = "Add point…";
+        _addPointButton.AutoSize = true;
+        _addPointButton.Margin = new Padding(8, 1, 3, 1);
+        _addPointButton.Click += (_, _) => AddProfileTarget(isPoint: true);
+        row.Controls.Add(_addPointButton);
+
+        _addRectButton.Text = "Add rect…";
+        _addRectButton.AutoSize = true;
+        _addRectButton.Margin = new Padding(3, 1, 3, 1);
+        _addRectButton.Click += (_, _) => AddProfileTarget(isPoint: false);
+        row.Controls.Add(_addRectButton);
+
+        _removeTargetButton.Text = "Remove";
+        _removeTargetButton.AutoSize = true;
+        _removeTargetButton.Margin = new Padding(3, 1, 3, 1);
+        _removeTargetButton.Click += (_, _) => RemoveProfileTarget();
+        row.Controls.Add(_removeTargetButton);
+
         _dirtyLabel.AutoSize = true;
         _dirtyLabel.Text = "Saved";
         _dirtyLabel.Margin = new Padding(8, 6, 3, 3);
@@ -500,7 +521,8 @@ public sealed class MainForm : Form
                 "only). Yellow dots are the disc grid cells: drag any dot to move the whole grid; drag the " +
                 "yellow squares between the first two dots of the first row/column to change column/row " +
                 "spacing (arrow keys fine-tune when driveDiscStep is selected). X1/Y1/X2/Y2 edit the primary " +
-                "target. Esc clears the selection. Run OCR on preview to test."
+                "target. Esc clears the selection. Use Add point…/Add rect…/Remove to extend the profile. " +
+                "Run OCR on preview to test."
         };
         layout.Controls.Add(hint, 0, 1);
 
@@ -938,6 +960,156 @@ public sealed class MainForm : Form
 
         _preview.InvalidateDisplayLayout();
         SetDirty(true);
+    }
+
+    private void AddProfileTarget(bool isPoint)
+    {
+        var baseName = isPoint ? "newPoint" : "newRect";
+        var suggestion = baseName + "1";
+        for (var index = 1; _profile.Points.ContainsKey(suggestion) || _profile.Rectangles.ContainsKey(suggestion); index++)
+        {
+            suggestion = baseName + (index + 1);
+        }
+
+        var key = PromptTargetKey(
+            isPoint ? "Add point" : "Add rectangle",
+            isPoint
+                ? "Point key (for example driveDiscTab, scrollBarTop, discSlot1):"
+                : "Rectangle key (for example warehouseTitle, detailPanel):",
+            suggestion);
+        if (key is null)
+        {
+            return;
+        }
+
+        key = key.Trim();
+        if (key.Length == 0)
+        {
+            MessageBox.Show(this, "A target key is required.", "Add target", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        if (_profile.Points.ContainsKey(key) || _profile.Rectangles.ContainsKey(key))
+        {
+            MessageBox.Show(
+                this,
+                $"Target '{key}' already exists in profile '{_profile.Name}'.",
+                "Add target",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        var centerX = _profile.StandardScreen[0] / 2;
+        var centerY = _profile.StandardScreen[1] / 2;
+        if (isPoint)
+        {
+            _profile.Points[key] = [centerX, centerY];
+        }
+        else
+        {
+            _profile.Rectangles[key] = [centerX - 100, centerY - 20, centerX + 100, centerY + 20];
+        }
+
+        SelectTarget(new ProfileTarget(key, isPoint));
+        _preview.InvalidateDisplayLayout();
+        SetDirty(true);
+        AppendLog($"Added {(isPoint ? "point" : "rectangle")} '{key}' at screen centre — drag it into place, then Save profile.");
+    }
+
+    private void RemoveProfileTarget()
+    {
+        if (CurrentTarget is not { } target)
+        {
+            return;
+        }
+
+        var kind = target.IsPoint ? "point" : "rectangle";
+        var answer = MessageBox.Show(
+            this,
+            $"Remove {kind} '{target.Key}' from profile '{_profile.Name}'?",
+            "Remove target",
+            MessageBoxButtons.OKCancel,
+            MessageBoxIcon.Question);
+        if (answer != DialogResult.OK)
+        {
+            return;
+        }
+
+        var removed = target.IsPoint
+            ? _profile.Points.Remove(target.Key)
+            : _profile.Rectangles.Remove(target.Key);
+        if (!removed)
+        {
+            return;
+        }
+
+        _preview.ClearSelection();
+        UpdateSelectionInfo(0);
+        PopulateTargets();
+        _preview.InvalidateDisplayLayout();
+        SetDirty(true);
+        AppendLog($"Removed {kind} '{target.Key}' from profile '{_profile.Name}'.");
+    }
+
+    private void SelectTarget(ProfileTarget target)
+    {
+        PopulateTargets();
+        for (var i = 0; i < _targetCombo.Items.Count; i++)
+        {
+            if (_targetCombo.Items[i] is ProfileTarget item && item == target)
+            {
+                _targetCombo.SelectedIndex = i;
+                break;
+            }
+        }
+    }
+
+    private string? PromptTargetKey(string title, string prompt, string suggested)
+    {
+        using var dialog = new Form
+        {
+            Text = title,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MinimizeBox = false,
+            MaximizeBox = false,
+            ShowInTaskbar = false,
+            ClientSize = new Size(360, 108)
+        };
+        var label = new Label
+        {
+            Text = prompt,
+            AutoSize = true,
+            Location = new Point(12, 12)
+        };
+        var box = new TextBox
+        {
+            Text = suggested,
+            Location = new Point(12, 36),
+            Width = 336
+        };
+        var ok = new Button
+        {
+            Text = "OK",
+            DialogResult = DialogResult.OK,
+            Location = new Point(188, 72),
+            AutoSize = true
+        };
+        var cancel = new Button
+        {
+            Text = "Cancel",
+            DialogResult = DialogResult.Cancel,
+            Location = new Point(272, 72),
+            AutoSize = true
+        };
+        dialog.Controls.Add(label);
+        dialog.Controls.Add(box);
+        dialog.Controls.Add(ok);
+        dialog.Controls.Add(cancel);
+        dialog.AcceptButton = ok;
+        dialog.CancelButton = cancel;
+        return dialog.ShowDialog(this) == DialogResult.OK ? box.Text.Trim() : null;
     }
 
     private void SetDirty(bool dirty)

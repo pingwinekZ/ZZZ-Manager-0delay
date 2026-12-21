@@ -1,0 +1,243 @@
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace ZZZManager.Scanning;
+
+/// <summary>Disc name and drive-disc slot parsed from the detail-panel title.</summary>
+public readonly record struct ParsedDiscTitle(string SetName, int? Slot, string Raw)
+{
+    /// <summary>Whitespace- and punctuation-insensitive key used to match OCR text to catalogs.</summary>
+    public string NameKey => DiscPanelText.NameKey(SetName);
+}
+
+/// <summary>One substat row: label (without the optional "+n" upgrade counter) and displayed value.</summary>
+public readonly record struct ParsedSubStat(string Label, string Value, double NumericValue, bool IsPercent);
+
+/// <summary>Structured view of an OCR'd disc detail panel.</summary>
+public sealed record ParsedDiscPanel(
+    ParsedDiscTitle Title,
+    string Level,
+    string MainStat,
+    string MainStatValue,
+    IReadOnlyList<ParsedSubStat> SubStats,
+    bool ReachedSetEffectHeading);
+
+/// <summary>
+/// Normalizes English disc detail-panel OCR text. Handles the two recurring PP-OCRv5 issues:
+/// <list type="bullet">
+/// <item>The bracket slot suffix after the set name can lose or misread its closing bracket
+/// (<c>Feathered Fate [51</c>, <c>Woodpecker Electro[6l</c>), so the trailing <c>]</c> is repaired
+/// and the slot number extracted.</item>
+/// <item>Level-0 discs can have only three substats. The fourth row then shows the
+/// <c>Set Effect</c> heading and an empty value, which must be treated as "no fourth substat"
+/// instead of a stat named "Set Effect".</item>
+/// </list>
+/// </summary>
+public static class DiscPanelText
+{
+    private static readonly Regex UpgradeSuffix = new(
+        @"^(?<name>.*?)\s*\+\s*(?<upgrades>\d{1,2})\s*$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex NumberValue = new(
+        @"^(?<number>\d+(?:[.,]\d+)?)\s*(?<percent>%)?$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex Whitespace = new(
+        @"\s+",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    public static string Clean(string? text)
+    {
+        return string.IsNullOrWhiteSpace(text) ? string.Empty : Whitespace.Replace(text, " ").Trim();
+    }
+
+    /// <summary>Lowercase letters/digits only; OCR word-spacing differences ("Bunnyin" vs "Bunny in") disappear.</summary>
+    public static string NameKey(string? text)
+    {
+        var cleaned = Clean(text);
+        if (cleaned.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var builder = new StringBuilder(cleaned.Length);
+        foreach (var character in cleaned)
+        {
+            if (char.IsLetterOrDigit(character))
+            {
+                builder.Append(char.ToLowerInvariant(character));
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// Parses the detail-panel title into the set name and its bracketed slot number.
+    /// OCR may read the closing bracket as <c>1</c>, <c>l</c> or <c>|</c>, or drop it.
+    /// </summary>
+    public static ParsedDiscTitle ParseTitle(string? raw)
+    {
+        var text = Clean(raw);
+        if (text.Length == 0)
+        {
+            return new ParsedDiscTitle(string.Empty, null, text);
+        }
+
+        var open = text.LastIndexOfAny(['[', '(']);
+        if (open < 0)
+        {
+            return new ParsedDiscTitle(text, null, text);
+        }
+
+        var name = text[..open].TrimEnd();
+        var tail = text[(open + 1)..].Trim();
+        if (tail.Length == 0)
+        {
+            return new ParsedDiscTitle(name.Length > 0 ? name : text, null, text);
+        }
+
+        // Strip a real closing bracket, or a closing bracket misread as a trailing 1/l/I/| after
+        // at least one digit. A lone trailing '1' (e.g. "[1" with no closing bracket) is kept as
+        // the slot digit.
+        var body = tail;
+        var last = body[^1];
+        if (last is ']' or ')' or '}' or '】')
+        {
+            body = body[..^1].TrimEnd();
+        }
+        else if (body.Length >= 2 && last is ('1' or 'l' or 'I' or '|' or 'i') && IsSlotDigit(body[^2]))
+        {
+            body = body[..^1].TrimEnd();
+        }
+
+        int? slot = null;
+        var digits = new StringBuilder(body.Length);
+        foreach (var character in body)
+        {
+            if (char.IsWhiteSpace(character))
+            {
+                continue;
+            }
+
+            if (character is >= '0' and <= '9')
+            {
+                digits.Append(character);
+            }
+            else if (character is 'O' or 'o' or 'Q')
+            {
+                digits.Append('0');
+            }
+            else if (character is 'l' or 'I' or '|' or 'i')
+            {
+                digits.Append('1');
+            }
+            else
+            {
+                // Not a numeric bracket suffix: keep the whole title as the set name.
+                return new ParsedDiscTitle(text, null, text);
+            }
+        }
+
+        if (digits.Length is >= 1 and <= 2
+            && int.TryParse(digits.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsed)
+            && parsed is >= 1 and <= 6)
+        {
+            slot = parsed;
+        }
+
+        return new ParsedDiscTitle(name.Length > 0 ? name : text, slot, text);
+    }
+
+    /// <summary>Removes the orange upgrade counter suffix (e.g. "HP +2" → "HP") from a substat label.</summary>
+    public static string StripUpgradeCounter(string? label)
+    {
+        var cleaned = Clean(label);
+        if (cleaned.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var match = UpgradeSuffix.Match(cleaned);
+        return match.Success ? match.Groups["name"].Value.TrimEnd() : cleaned;
+    }
+
+    /// <summary>True when the OCR text is the "Set Effect" heading (including truncated "et Effect").</summary>
+    public static bool IsSetEffectHeading(string? label)
+    {
+        var key = NameKey(label);
+        return key.Length > 0 && key.Contains("effect", StringComparison.Ordinal);
+    }
+
+    public static bool TryParseStatValue(string? text, out double value, out bool percent)
+    {
+        value = 0;
+        percent = false;
+        var cleaned = Clean(text);
+        if (cleaned.Length == 0)
+        {
+            return false;
+        }
+
+        var match = NumberValue.Match(cleaned);
+        if (!match.Success)
+        {
+            return false;
+        }
+
+        percent = match.Groups["percent"].Success;
+        var number = match.Groups["number"].Value.Replace(',', '.');
+        return double.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+    }
+
+    /// <summary>
+    /// Parses the four substat rows in display order. Rows after the first invalid/absent row are
+    /// ignored, so a level-0 disc with three substats (fourth row = "Set Effect" heading and an
+    /// empty value) yields exactly three substats.
+    /// </summary>
+    public static IReadOnlyList<ParsedSubStat> ParseSubStats(IEnumerable<(string Label, string Value)> rows)
+    {
+        var result = new List<ParsedSubStat>(4);
+        foreach (var (label, value) in rows)
+        {
+            if (IsSetEffectHeading(label) || !TryParseStatValue(value, out var number, out var percent))
+            {
+                break;
+            }
+
+            var baseLabel = StripUpgradeCounter(label);
+            if (baseLabel.Length == 0)
+            {
+                break;
+            }
+
+            result.Add(new ParsedSubStat(baseLabel, Clean(value), number, percent));
+        }
+
+        return result;
+    }
+
+    /// <summary>Parses the whole detail panel from a key → OCR text lookup (keys as in scan_profiles.json).</summary>
+    public static ParsedDiscPanel ParsePanel(Func<string, string?> textForKey)
+    {
+        string Get(string key) => Clean(textForKey(key));
+        var rows = new List<(string Label, string Value)>(4);
+        for (var index = 1; index <= 4; index++)
+        {
+            rows.Add((Get($"subStat{index}"), Get($"subStatValue{index}")));
+        }
+
+        var reachedSetEffect = IsSetEffectHeading(Get("subStat4"));
+        return new ParsedDiscPanel(
+            ParseTitle(textForKey("name")),
+            Get("level"),
+            Get("mainStat"),
+            Get("mainStatValue"),
+            ParseSubStats(rows),
+            reachedSetEffect);
+    }
+
+    private static bool IsSlotDigit(char character) => character is >= '0' and <= '9' or 'O' or 'o' or 'l' or 'I' or '|';
+}

@@ -210,6 +210,30 @@ public static class CaptureInspector
             builder.AppendLine($"  inventory count: {(probe.InventoryCountDetected ? $"{probe.InventoryCount} / {probe.InventoryCapacity}" : "not parsed")}");
         }
 
+        var texts = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var reading in inspection.Rois)
+        {
+            texts.TryAdd(reading.Key, reading.Text);
+        }
+
+        if (texts.ContainsKey("name") || texts.ContainsKey("subStat1"))
+        {
+            var parsed = DiscPanelText.ParsePanel(key => texts.GetValueOrDefault(key));
+            var slot = parsed.Title.Slot?.ToString() ?? "?";
+            builder.AppendLine();
+            builder.AppendLine($"Disc panel: set \"{parsed.Title.SetName}\" slot {slot}; level \"{parsed.Level}\"; " +
+                $"main \"{parsed.MainStat}\" \"{parsed.MainStatValue}\"; substats {parsed.SubStats.Count}" +
+                (parsed.SubStats.Count == 0
+                    ? ""
+                    : ": " + string.Join(", ", parsed.SubStats.Select(stat => $"{stat.Label} {stat.Value}"))));
+            if (parsed.SubStats.Count < 4)
+            {
+                builder.AppendLine($"  note: only {parsed.SubStats.Count} substat(s) read; the remaining row(s) are ignored" +
+                    (parsed.ReachedSetEffectHeading ? " (Set Effect heading reached)" : "") +
+                    $"; raw title \"{parsed.Title.Raw}\"");
+            }
+        }
+
         return builder.ToString();
     }
 }

@@ -50,5 +50,11 @@ Editor tips:
   (`driveDiscOffset`). Drag the yellow squares halfway between the first two dots of the first
   row/column to change column/row spacing (`driveDiscStep`); the first cell stays anchored.
   With `driveDiscStep` selected, arrow keys fine-tune the spacing by 1 px.
+- **Add point…** / **Add rect…** add a new named target at the screen centre (for example
+  `discSlot7`, `scrollBarTop`, `listWheelArea`); drag it into place. **Remove** deletes the selected
+  target. `agent-en-1920x1080` already ships with the six loadout slot points (`discSlot1`–`discSlot6`)
+  and the left-list scroll points (`scrollBarTop`/`scrollBarBottom` at the scrollbar track,
+  `listWheelArea` in the grid) as editable starting points.
 - Use **Save profile** to write `Data\scan_profiles.json` (source and build output), then run
-  `ZZZManager.exe --ocr-smoke --image <capture.png> --profile <name>` to check OCR values.
+  `ZZZManager.exe --ocr-smoke --image <capture.png> --profile <name>` to check OCR values. The
+  output also prints the parsed disc panel (`Disc panel: set "…" slot N; level …; substats N: …`).

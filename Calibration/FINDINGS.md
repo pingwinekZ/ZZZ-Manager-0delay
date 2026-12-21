@@ -17,6 +17,14 @@ game text in English). These drive the layout profile and the later scan/executo
   upgrade counter follows the label, e.g. `PEN +3`, `ATK +2`; an upgraded stat row can OCR as the
   label alone if the counter is cut off).
 - Values use thousands separators (`2,200`) and `%` for percentages (`4.8%`).
+- OCR quirks handled by `Scanning/DiscPanelText.cs`:
+  - A Level-0 disc can have only **3 substats**. The 4th row then shows the `Set Effect` heading
+    (sometimes truncated, e.g. `et Effect`) and an empty value; that row is ignored and the disc
+    keeps 3 substats. `+n` upgrade counters and the `Set Effect` heading are also stripped/ignored.
+  - The closing slot bracket is sometimes read as `1` (`Feathered Fate [51` means slot `[5]`,
+    `[61` means `[6]`) or dropped; the parser strips a misread trailing bracket when it follows a
+    slot digit and extracts slots 1–6. Set-name keys ignore spaces/punctuation (`Bunnyin` =
+    `Bunny in`).
 
 ## Disc states and key hints
 
@@ -58,3 +66,10 @@ game text in English). These drive the layout profile and the later scan/executo
   shifted by the measured offset.
 - Wrapped labels (e.g. `Anomaly Proficiency` with `+1` on the next line) still fit in the same
   row height and are OCR'd line by line, then joined with spaces.
+- The left disc grid has a vertical scrollbar at its left edge (track around x≈58, top/bottom
+  arrows y≈140/925). The six loadout slots on the right sit at the hexagon positions
+  (1239,319) (1558,319) (1134,540) (1663,540) (1239,761) (1558,761); these are stored as
+  `discSlot1`–`discSlot6`, `scrollBarTop`/`scrollBarBottom` and `listWheelArea` points in the
+  profile (editable/movable in the calibration editor).
+- Disc detail panel notes apply here too: a Level-0 disc may have only 3 substats (`Set Effect`
+  row ignored), and the title's `]` may OCR as `1` (e.g. `Feathered Fate [51` = slot 5).
