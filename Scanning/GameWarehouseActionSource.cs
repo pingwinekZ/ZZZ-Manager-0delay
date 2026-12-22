@@ -3,7 +3,7 @@ using ZZZManager.Ocr;
 
 namespace ZZZManager.Scanning;
 
-public sealed class GameWarehouseActionSource : IWarehouseActionSource, IDisposable
+public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehouseFilterSource, IDisposable
 {
     private readonly ScanOptions _options;
     private readonly GameCatalogs _catalogs;
@@ -12,6 +12,7 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IDisposa
     private GameWindow? _window;
     private PaddleOcrRecognizer? _recognizer;
     private WarehouseScanner? _scanner;
+    private DriveDiscFilterController? _filterController;
     private bool _disposed;
 
     public GameWarehouseActionSource(ScanOptions options, GameCatalogs catalogs, Action<string>? log = null)
@@ -21,13 +22,16 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IDisposa
         _log = log;
     }
 
-    public async Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken, Func<ScannedDisc, bool>? shouldStop = null)
+    public async Task<WarehouseScanReport> ScanAsync(
+        CancellationToken cancellationToken,
+        Func<ScannedDisc, bool>? shouldStop = null,
+        bool filtered = false)
     {
         var scanner = GetScanner();
         try
         {
             await Task.Delay(200, cancellationToken).ConfigureAwait(false);
-            return await scanner.ScanAsync(cancellationToken, shouldStop).ConfigureAwait(false);
+            return await scanner.ScanAsync(cancellationToken, shouldStop, filtered).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -37,6 +41,57 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IDisposa
         {
             Log($"Warehouse action scan failed: {ex.Message}");
             return WarehouseScanReport.Failed(WarehouseScanFailure.UiError, $"Warehouse scan failed: {ex.Message}");
+        }
+    }
+
+    public async Task<FilterApplyResult> ApplyFilterAsync(
+        IReadOnlyList<string> sets,
+        IReadOnlyList<int> partitions,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var controller = GetScannerAndFilter(out _);
+            return await controller.ApplyAsync(FilterContext.Warehouse, sets, partitions, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log($"Warehouse filter apply failed: {ex.Message}");
+            return FilterApplyResult.Failed($"Warehouse filter apply failed: {ex.Message}", false);
+        }
+    }
+
+    public async Task<bool> ClearFilterAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            DriveDiscFilterController? controller;
+            lock (_gate)
+            {
+                controller = _filterController;
+            }
+
+            if (controller is null)
+            {
+                // No filter was ever used in this session, so the game is still unfiltered.
+                return true;
+            }
+
+            return await controller.ResetAsync(FilterContext.Warehouse, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log($"Warehouse filter clear failed: {ex.Message}");
+            return false;
         }
     }
 
@@ -76,6 +131,12 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IDisposa
 
     private WarehouseScanner GetScanner()
     {
+        GetScannerAndFilter(out var scanner);
+        return scanner;
+    }
+
+    private DriveDiscFilterController GetScannerAndFilter(out WarehouseScanner scanner)
+    {
         lock (_gate)
         {
             if (_disposed)
@@ -83,9 +144,10 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IDisposa
                 throw new ObjectDisposedException(nameof(GameWarehouseActionSource));
             }
 
-            if (_scanner is not null)
+            if (_scanner is not null && _filterController is not null)
             {
-                return _scanner;
+                scanner = _scanner;
+                return _filterController;
             }
 
             var preflight = OcrModelPreflight.Check(loadSession: false);
@@ -102,14 +164,25 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IDisposa
             }
 
             _recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
+            var profiles = ScanProfileFile.Load();
+            var warehouseProfile = profiles.ResolveRequired(_options.ProfileName);
+            var agentProfile = profiles.Find("agent-en-1920x1080") ?? warehouseProfile;
             _scanner = new WarehouseScanner(
                 window,
-                ScanProfileFile.Load().ResolveRequired(_options.ProfileName),
+                warehouseProfile,
                 _catalogs,
                 _recognizer,
                 _log);
+            var device = new GameFilterDevice(window, warehouseProfile, _recognizer);
+            _filterController = new DriveDiscFilterController(
+                device,
+                warehouseProfile,
+                agentProfile,
+                _catalogs,
+                _log);
             _window = window;
-            return _scanner;
+            scanner = _scanner;
+            return _filterController;
         }
     }
 
@@ -135,6 +208,7 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IDisposa
 
             _disposed = true;
             _scanner = null;
+            _filterController = null;
             _recognizer?.Dispose();
             _recognizer = null;
             _window?.Dispose();

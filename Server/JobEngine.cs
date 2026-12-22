@@ -1,4 +1,5 @@
 using ZZZManager.Core;
+using ZZZManager.Scanning;
 
 namespace ZZZManager.Server;
 
@@ -309,7 +310,8 @@ public sealed class JobEngine : IDisposable
                             job.JobId,
                             index,
                             job.Instructions.Count,
-                            _settings.DryRun);
+                            _settings.DryRun,
+                            job.Instructions);
                         executionResult = await _executor.ExecuteAsync(instruction, context, cancellationToken)
                             .ConfigureAwait(false);
                     }
@@ -376,6 +378,18 @@ public sealed class JobEngine : IDisposable
                 _lastCompleted = job;
                 _activeCancellation?.Dispose();
                 _activeCancellation = null;
+            }
+
+            if (_executor is IJobCleanupExecutor cleanup)
+            {
+                try
+                {
+                    await cleanup.CleanupJobAsync(job.JobId).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    SafeLog($"Job {job.JobId} cleanup failed: {ex.Message}");
+                }
             }
 
             SafeLog($"Job {job.JobId} completed: {result.Summary.Success} success, " +

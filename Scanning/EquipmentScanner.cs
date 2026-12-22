@@ -40,26 +40,39 @@ public sealed class EquipmentScanner
     private readonly GameCatalogs _catalogs;
     private readonly PaddleOcrRecognizer _recognizer;
     private readonly Action<string>? _log;
+    private readonly DriveDiscFilterController? _filter;
 
     public EquipmentScanner(
         GameWindow window,
         ScanProfile profile,
         GameCatalogs catalogs,
         PaddleOcrRecognizer recognizer,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        DriveDiscFilterController? filter = null)
     {
         _window = window;
         _profile = profile;
         _catalogs = catalogs;
         _recognizer = recognizer;
         _log = log;
+        _filter = filter;
     }
 
+    /// <summary>Opt-in in-game set filter for the agent slot list (disabled by default until calibrated live).</summary>
+    public bool UseInGameFilters { get; set; }
+
+    /// <summary>
+    /// Recognizes the target disc on the agent Equipment screen. When the in-game filter is enabled
+    /// the target set filter is applied after the slot list opens and is cleared in a finally block
+    /// unless <paramref name="keepFilterActive"/> is true (M5 equip execution keeps it active
+    /// through Equip/Replace and clears it afterwards by calling the filter controller's ResetAsync).
+    /// </summary>
     public async Task<EquipRecognitionReport> ScanForDiscAsync(
         string agentKey,
         DiscDto target,
         int slotNumber,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool keepFilterActive = false)
     {
         _log?.Invoke($"equip-recognize: agent={agentKey} slot={slotNumber} target={target.SetKey}[{target.SlotKey}] {target.Rarity} Lv.{target.Level} {target.MainStatKey}");
 
@@ -128,8 +141,57 @@ public sealed class EquipmentScanner
         }
         _log?.Invoke($"equip-recognize: slot {slotNumber} disc list opened");
 
-        // 4. Page through the disc list, matching each tile against the target.
-        return await ScanDiscPagesAsync(target, slotNumber, cancellationToken);
+        // 4. Optional in-game set filter (only sets; the clicked slot already limits the list).
+        var filterActive = false;
+        try
+        {
+            if (UseInGameFilters && _filter is not null)
+            {
+                var request = DriveDiscFilterPlanner.ForAgentSet(target.SetKey);
+                var applied = await _filter.ApplyAsync(FilterContext.Agent, request.Sets, request.Partitions, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!applied.Applied)
+                {
+                    if (!applied.EmptyFilterVerified)
+                    {
+                        return new EquipRecognitionReport(EquipRecognitionResult.UiError,
+                            $"set filter could not be applied and the empty filter state could not be verified: {applied.Message}", null);
+                    }
+
+                    _log?.Invoke($"equip-recognize: set filter apply failed ({applied.Message}); continuing with the unfiltered list after verified reset");
+                }
+                else
+                {
+                    filterActive = true;
+                }
+            }
+
+            if (filterActive)
+            {
+                // Scroll the filtered list to the top and page the smaller list.
+                var wheelArea = _profile.Points.GetValueOrDefault("listWheelArea", [330, 540]);
+                var wheelScreen = ToScreenPoint(wheelArea);
+                _window.MoveCursor(wheelScreen);
+                var notches = Math.Clamp(_profile.ResetToTopWheelTicks, 8, 60);
+                for (var i = 0; i < notches; i++)
+                {
+                    _window.MouseWheel(-_profile.ScrollWheelDelta);
+                    await Task.Delay(Math.Max(6, _profile.ResetToTopWheelDelayMs), cancellationToken).ConfigureAwait(false);
+                }
+
+                await Task.Delay(Math.Max(150, _profile.WheelDelayMs), cancellationToken).ConfigureAwait(false);
+            }
+
+            // 5. Page through the disc list, matching each tile against the target.
+            return await ScanDiscPagesAsync(target, slotNumber, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (filterActive && !keepFilterActive && _filter is not null)
+            {
+                await _filter.ResetAsync(FilterContext.Agent, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
     }
 
     private async Task<EquipRecognitionReport> ScanDiscPagesAsync(
@@ -156,7 +218,7 @@ public sealed class EquipmentScanner
             // OCR every visible disc tile in the grid: click each tile center, read its detail
             // panel, and match against the target fingerprint.
             var gridRect = ScaleRectangle(_profile.Rectangle("discGridRect"), bitmap.Size);
-            var found = await ScanTilesOnPageAsync(gridRect, bitmap.Size, target, slotNumber, cancellationToken).ConfigureAwait(false);
+            var found = await ScanTilesOnPageAsync(gridRect, bitmap, target, slotNumber, cancellationToken).ConfigureAwait(false);
             if (found is { } disc)
             {
                 return new EquipRecognitionReport(EquipRecognitionResult.Found,
@@ -185,11 +247,12 @@ public sealed class EquipmentScanner
 
     private async Task<ObservedDisc?> ScanTilesOnPageAsync(
         Rectangle gridRect,
-        Size captureSize,
+        Bitmap pageFrame,
         DiscDto target,
         int slotNumber,
         CancellationToken cancellationToken)
     {
+        var captureSize = pageFrame.Size;
         var columns = Math.Max(1, _profile.VisibleColumns);
         var rows = Math.Max(1, _profile.VisibleRows);
         var cellW = gridRect.Width / columns;
@@ -200,6 +263,15 @@ public sealed class EquipmentScanner
             for (var col = 0; col < columns; col++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                // A short filtered list leaves empty grid cells. Clicking a blank tile would read
+                // the stale previous preview, so empty cells are skipped before any click.
+                if (_profile.Points.ContainsKey("driveDiscOffset")
+                    && _profile.Points.ContainsKey("driveDiscStep")
+                    && !FilterProbe.IsCellOccupied(pageFrame, _profile, row, col))
+                {
+                    continue;
+                }
+
                 var tileCenter = new Point(
                     gridRect.Left + col * cellW + cellW / 2,
                     gridRect.Top + row * cellH + cellH / 2);

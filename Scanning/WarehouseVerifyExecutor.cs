@@ -11,12 +11,23 @@ public interface IWarehouseScanSource
     Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken, Func<ScannedDisc, bool>? shouldStop = null);
 }
 
+/// <summary>Optional scan variant that walks a filtered list (used by --scan-verify --filter-*).</summary>
+public interface IFilteredWarehouseScanSource : IWarehouseScanSource
+{
+    Task<WarehouseScanReport> ScanAsync(
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<string> sets,
+        IReadOnlyCollection<int> partitions,
+        bool dryRun,
+        Action<string>? log = null);
+}
+
 /// <summary>
 /// Runs <see cref="WarehouseScanner"/> against the live game: finds the window, configures the
 /// capture backend, brings the game to the front, loads PP-OCRv5 and scans. Presses no action
 /// keys; only tile clicks and list scrolling are sent to navigate the storage grid.
 /// </summary>
-public sealed class GameWarehouseScanSource : IWarehouseScanSource
+public sealed class GameWarehouseScanSource : IFilteredWarehouseScanSource
 {
     private readonly ScanOptions _options;
     private readonly GameCatalogs _catalogs;
@@ -29,9 +40,37 @@ public sealed class GameWarehouseScanSource : IWarehouseScanSource
         _log = log;
     }
 
-    public async Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken, Func<ScannedDisc, bool>? shouldStop = null)
+    public Task<WarehouseScanReport> ScanAsync(CancellationToken cancellationToken, Func<ScannedDisc, bool>? shouldStop = null)
     {
-        var profile = ScanProfileFile.Load().ResolveRequired(_options.ProfileName);
+        return ScanCoreAsync(cancellationToken, shouldStop, Array.Empty<string>(), Array.Empty<int>(), false);
+    }
+
+    public Task<WarehouseScanReport> ScanAsync(
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<string> sets,
+        IReadOnlyCollection<int> partitions,
+        bool dryRun,
+        Action<string>? log = null)
+    {
+        var filteredSets = sets?.ToArray() ?? Array.Empty<string>();
+        var filteredPartitions = partitions?.ToArray() ?? Array.Empty<int>();
+        if (dryRun || (filteredSets.Length == 0 && filteredPartitions.Length == 0))
+        {
+            return ScanCoreAsync(cancellationToken, null, Array.Empty<string>(), Array.Empty<int>(), false);
+        }
+
+        return ScanFilteredCoreAsync(cancellationToken, filteredSets, filteredPartitions);
+    }
+
+    private async Task<WarehouseScanReport> ScanCoreAsync(
+        CancellationToken cancellationToken,
+        Func<ScannedDisc, bool>? shouldStop,
+        string[] filterSets,
+        int[] filterPartitions,
+        bool useFilter)
+    {
+        var profiles = ScanProfileFile.Load();
+        var profile = profiles.ResolveRequired(_options.ProfileName);
         var preflight = OcrModelPreflight.Check(loadSession: false);
         if (!preflight.Ok)
         {
@@ -52,10 +91,79 @@ public sealed class GameWarehouseScanSource : IWarehouseScanSource
 
             recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
             var scanner = new WarehouseScanner(window, profile, _catalogs, recognizer, _log);
-            return await scanner.ScanAsync(cancellationToken, shouldStop).ConfigureAwait(false);
+            return await scanner.ScanAsync(cancellationToken, shouldStop, useFilter).ConfigureAwait(false);
         }
         finally
         {
+            recognizer?.Dispose();
+            window?.Dispose();
+        }
+    }
+
+    private async Task<WarehouseScanReport> ScanFilteredCoreAsync(
+        CancellationToken cancellationToken,
+        string[] sets,
+        int[] partitions)
+    {
+        var profiles = ScanProfileFile.Load();
+        var profile = profiles.ResolveRequired(_options.ProfileName);
+        var agentProfile = profiles.Find("agent-en-1920x1080") ?? profile;
+        var preflight = OcrModelPreflight.Check(loadSession: false);
+        if (!preflight.Ok)
+        {
+            return WarehouseScanReport.Failed(WarehouseScanFailure.UiError, $"OCR model not ready: {preflight.Summary} {preflight.Detail}".Trim());
+        }
+
+        GameWindow? window = null;
+        PaddleOcrRecognizer? recognizer = null;
+        var filterApplied = false;
+        try
+        {
+            window = GameWindow.Find(_options.ProcessName);
+            window.ConfigureCaptureMode(_options.CaptureMode, _log);
+            if (_options.BringToFront)
+            {
+                window.BringToFront();
+                await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+            }
+
+            recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
+            var scanner = new WarehouseScanner(window, profile, _catalogs, recognizer, _log);
+            var device = new GameFilterDevice(window, profile, recognizer);
+            var controller = new DriveDiscFilterController(device, profile, agentProfile, _catalogs, _log);
+            var applied = await controller.ApplyAsync(FilterContext.Warehouse, sets, partitions, cancellationToken)
+                .ConfigureAwait(false);
+            if (!applied.Applied && !applied.EmptyFilterVerified)
+            {
+                return WarehouseScanReport.Failed(
+                    WarehouseScanFailure.UiError,
+                    $"Filter could not be applied and the empty filter state could not be verified: {applied.Message}");
+            }
+
+            filterApplied = applied.Applied;
+            if (!applied.Applied)
+            {
+                _log?.Invoke($"Filter apply failed ({applied.Message}); scanning unfiltered after verified reset.");
+            }
+
+            return await scanner.ScanAsync(cancellationToken, null, applied.Applied).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (filterApplied && window is not null && recognizer is not null)
+            {
+                try
+                {
+                    var device = new GameFilterDevice(window, profile, recognizer);
+                    var controller = new DriveDiscFilterController(device, profile, agentProfile, _catalogs, _log);
+                    await controller.ResetAsync(FilterContext.Warehouse, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _log?.Invoke($"Filter cleanup after scan failed: {ex.Message}");
+                }
+            }
+
             recognizer?.Dispose();
             window?.Dispose();
         }

@@ -67,7 +67,8 @@ public sealed record InstructionExecutionContext(
     string JobId,
     int Index,
     int Total,
-    bool DryRun);
+    bool DryRun,
+    IReadOnlyList<JobInstruction>? Instructions = null);
 
 /// <summary>
 /// Placeholder executor used until the scanner/executor milestones (M2-M5) land. Every

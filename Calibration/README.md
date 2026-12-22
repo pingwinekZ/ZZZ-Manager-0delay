@@ -21,6 +21,36 @@ Optional: `warehouse_top_count`, `discard_locked_confirm` (popup shown when pres
 disc: "This Drive Disc is locked. Switch it to discarded status?") and the agent-slot captures
 `agent_slot_list`, `equip_replace_button`, `owner_switch_prompt`.
 
+In-game filter captures (required unless marked optional):
+
+- Warehouse: `warehouse_filter_closed`, `warehouse_filter_open_empty`,
+  `warehouse_filter_partition_set`, `warehouse_filter_applied`; optional
+  `warehouse_filter_applied_scroll`.
+- Agent slot list: `agent_filter_closed`, `agent_filter_open_empty`,
+  `agent_filter_set_selected`, `agent_filter_applied`.
+- Shared Filter Sets dialog: `filter_sets_empty`, `filter_sets_one_selected`,
+  `filter_sets_multiple_selected`; optional `filter_sets_scrolled`.
+
+Select partitions before choosing a set. Reset the filters after capturing so no filter is left
+active in the game.
+
+Filter validation commands (in-game filters stay opt-in in the Manager until live checks pass).
+The Manager tab has the same test in **In-game Drive Disc filter test**: choose warehouse or
+agent, enter set keys and partitions, tick **Dry run** to print the plan, or press **Test filter**
+to apply, verify, reset and verify the empty state:
+
+
+- `ZZZManager.exe --filter-test --dry-run --context warehouse --sets WoodpeckerElectro --partitions 1`
+  prints the planned request without touching the game.
+- `ZZZManager.exe --filter-test --context warehouse --sets WoodpeckerElectro,MonumentOfTheStar --partitions 1,2`
+  applies the filter, verifies it, then resets and verifies the empty filter state.
+- `ZZZManager.exe --filter-test --context agent --sets WoodpeckerElectro` tests the agent drawer
+  (set portion only).
+- `ZZZManager.exe --scan-verify --filter-set WoodpeckerElectro --filter-slot 4` scans the filtered
+  warehouse list, then resets the filter. `--scan-verify --dry-run --filter-set ...` skips filtering.
+- `ZZZManager.exe --equip-recognize ... --filter` applies the target set filter in the agent slot
+  list and clears it afterwards.
+
 Sidecar fields: `shotId`, `shotTitle`, `requiredShot`, `note`, `capturedAt`, `appVersion`,
 `processName`, `profileName`, `clientX/Y/Width/Height`, `dpi`, `captureModeRequested`,
 `captureModeActive`, `captureFrameBackend`, `imageWidth/Height`, `imageFile`, `imageSha256`,

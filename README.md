@@ -62,6 +62,20 @@ scan are in place:
   `aborted`. The executor re-selects the tile by inventory index (scrollbar-verified scrolling to
   the row, never an edge-row click) so actions work after the list has moved. `/equip` still
   reports `ui_error` until M4–M5.
+- **In-game Drive Disc filters (opt-in)**: `Scanning/DriveDiscFilterController.cs` is the only code
+  that clicks filter controls. Warehouse jobs group instructions into contiguous batches (up to 4
+  sets, union of partitions/sets), reset and verify the drawer, select partitions, then select
+  sets in the shared Filter Sets dialog by OCR name, scan the filtered list once per batch, and
+  clear the filter after the batch (also on failure/cancellation). Filtered walking detects
+  occupied tiles, handles empty/one-page/partial-row lists and assigns filtered-list indices.
+  Agent equipment applies only the set portion after the slot list opens and skips empty cells.
+  If apply fails the filter is reset and the scan falls back to the unfiltered list only when the
+  empty state is verified (otherwise `ui_error`). Dry runs never change filters. Disabled by
+  default via **Use in-game filters (experimental)** in the Manager settings/`UseInGameFilters`;
+  enable it after live validation with `--filter-test` and `--scan-verify --filter-set`. The Manager
+  tab has an **In-game Drive Disc filter test** group with the same test (context, sets,
+  partitions, dry run, live). Live filter apply/reset is verified for warehouse and agent;
+  filtered scans and filtered agent recognition are not live-verified yet.
 - **ZOD live feed client (M2)**: connects to `ws://127.0.0.1:23313/ws`, reconnects every 5 s and
   keeps the latest snapshot as in-app context (Manager status line; never used instead of
   on-screen verification).
@@ -158,7 +172,15 @@ ZZZManager.exe --ocr-smoke [--image <png>] [--profile name]
                                                         Load the OCR runtime and optionally OCR a capture
                                                         (prints panel state and fingerprint too).
 ZZZManager.exe --scan-verify [--process name] [--backend gdi|dxgi] [--profile name] [--json]
+               [--filter-set key,key] [--filter-slot 1-6,1-6] [--dry-run]
                                                         Walk the open Drive Disc storage (verify only).
+                                                        --filter-set/--filter-slot filter first (cleared
+                                                        afterwards); --dry-run skips filtering.
+ZZZManager.exe --filter-test [--context warehouse|agent] [--sets key,key] [--partitions 0-5,0-5]
+               [--profile name] [--process name] [--backend gdi|dxgi] [--no-front] [--dry-run]
+                                                        Apply a filter, verify it, then reset and verify
+                                                        the empty filter state (--dry-run only prints).
+ZZZManager.exe --equip-recognize ... [--filter]           Agent recognition; --filter uses the set filter.
 ```
 
 ## Project layout

@@ -85,6 +85,12 @@ public sealed class ScanProfile
     /// </summary>
     public RowAnchorLayout? RowAnchor { get; set; }
 
+    /// <summary>
+    /// In-game Drive Disc filter controls for this screen (warehouse storage or agent slot list)
+    /// plus the shared Filter Sets dialog.
+    /// </summary>
+    public DriveDiscFilterLayout? Filter { get; set; }
+
     public PointF Point(string key)
     {
         var point = Points[key];
@@ -194,6 +200,87 @@ public sealed class RowAnchorLayout
 
     [JsonIgnore]
     public bool IsEnabled => string.Equals(Mode, "levelPill", StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>
+/// Layout of the in-game Drive Disc filter UI in 1920x1080 client coordinates. Every context has
+/// one drawer (warehouse or agent slot list); both open the same Filter Sets dialog. The warehouse
+/// drawer is reset before partitions are selected, so <see cref="DriveDiscFilterDrawerLayout.PartitionPoints"/>
+/// are measured in the reset (no selected-set rows) layout. Selected-set rows push the lower
+/// sections down, which is why partitions must be enabled before sets.
+/// </summary>
+public sealed class DriveDiscFilterLayout
+{
+    public FilterSetDialogLayout SetDialog { get; set; } = new();
+    public DriveDiscFilterDrawerLayout Drawer { get; set; } = new();
+
+    /// <summary>Maximum sets selected in one Filter Sets dialog session; larger batches are split.</summary>
+    public int MaxSelectedSets { get; set; } = 4;
+}
+
+public sealed class DriveDiscFilterDrawerLayout
+{
+    /// <summary>Click target that opens/closes the drawer (warehouse funnel button or agent Filter pill).</summary>
+    public int[] OpenPoint { get; set; } = [];
+
+    /// <summary>Rectangle around the filter icon; it turns saturated blue when any filter is active.</summary>
+    public int[] ActiveProbeRect { get; set; } = [];
+
+    /// <summary>Right-hand drawer area, used to detect that the drawer is open.</summary>
+    public int[] DrawerRect { get; set; } = [];
+
+    /// <summary>"Drive Disc Filter" title rectangle used as the drawer-open OCR/probe region.</summary>
+    public int[] HeaderRect { get; set; } = [];
+
+    public int[] ClosePoint { get; set; } = [];
+    public int[] ResetPoint { get; set; } = [];
+    public int[] SetSelectPoint { get; set; } = [];
+
+    /// <summary>Bounds of the first blue selected-set row under the Set button (y1..y2).</summary>
+    public int[] SetSelectedRowsRect { get; set; } = [];
+
+    /// <summary>Partition 1..6 button centers in the reset drawer layout. Empty for the agent drawer.</summary>
+    public List<int[]> PartitionPoints { get; set; } = new();
+
+    /// <summary>Blue of the filter button circle when any filter is active (A,R,G,B).</summary>
+    public int[] ActiveColor { get; set; } = [255, 0, 139, 255];
+
+    /// <summary>Blue of a selected partition / set row button (A,R,G,B).</summary>
+    public int[] SelectedColor { get; set; } = [255, 0, 139, 255];
+
+    /// <summary>Vertical pitch of stacked selected-set rows under Set / Select.</summary>
+    public int SelectedRowPitch { get; set; } = 47;
+}
+
+public sealed class FilterSetDialogLayout
+{
+    public int[] Rect { get; set; } = [];
+    public int[] ClosePoint { get; set; } = [];
+    public int[] ResetPoint { get; set; } = [];
+    public int[] ConfirmPoint { get; set; } = [];
+
+    /// <summary>Visible 4x3 tile grid (no scrollbar; mouse wheel scrolls the 8x4 set list).</summary>
+    public int[] GridRect { get; set; } = [];
+
+    /// <summary>Center of the first visible tile in the top-left grid position.</summary>
+    public int[] FirstCellCenter { get; set; } = [];
+
+    public int Columns { get; set; }
+    public int VisibleRows { get; set; }
+    public int TotalRows { get; set; }
+    public int CellWidth { get; set; }
+    public int CellHeight { get; set; }
+    public int ColumnPitch { get; set; }
+    public int RowPitch { get; set; }
+
+    /// <summary>Set-name OCR rectangle relative to the tile's top-left corner.</summary>
+    public int[] NameRectOffset { get; set; } = [];
+
+    /// <summary>Yellow selection-check rectangle relative to the tile's top-left corner (may extend past the right edge).</summary>
+    public int[] SelectedMarkRectOffset { get; set; } = [];
+
+    /// <summary>Yellow of the selected-set check mark on a tile (A,R,G,B).</summary>
+    public int[] SelectedMarkColor { get; set; } = [255, 254, 222, 0];
 }
 
 public sealed class VisualProbeOptions

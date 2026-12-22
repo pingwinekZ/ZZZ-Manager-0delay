@@ -89,9 +89,16 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _serverPortSpin = new();
     private readonly CheckBox _serverEnabledCheck = new();
     private readonly CheckBox _serverDryRunCheck = new();
+    private readonly CheckBox _serverFiltersCheck = new();
     private readonly Button _serverToggleButton = new();
     private readonly Button _scanVerifyButton = new();
     private readonly Label _serverStatusLabel = new();
+    private readonly ComboBox _filterContextCombo = new();
+    private readonly TextBox _filterSetsBox = new();
+    private readonly TextBox _filterPartitionsBox = new();
+    private readonly CheckBox _filterTestDryRunCheck = new();
+    private readonly Button _filterTestButton = new();
+    private readonly Label _filterTestStatusLabel = new();
     private readonly TextBox _originsBox = new();
     private readonly ComboBox _testEndpointCombo = new();
     private readonly Button _testLoadExampleButton = new();
@@ -118,6 +125,7 @@ public sealed class MainForm : Form
     private bool _populatingManager;
     private bool _testJobRunning;
     private bool _verifyScanRunning;
+    private bool _filterTestRunning;
     private readonly ZodFeedClient _zodFeed = new();
 
     private CancellationTokenSource? _testCts;
@@ -141,7 +149,12 @@ public sealed class MainForm : Form
         _catalogs = GameCatalogs.LoadDefault();
         var scanOptions = new ScanOptions();
         _actionSource = new GameWarehouseActionSource(scanOptions, _catalogs, AppendManagerLog);
-        _actionExecutor = new WarehouseActionExecutor(_actionSource);
+        _actionExecutor = new WarehouseActionExecutor(_actionSource)
+        {
+            MaxSelectedSets = _profile.Filter?.MaxSelectedSets ?? DriveDiscFilterPlanner.DefaultMaxSelectedSets,
+            TotalCatalogSets = _catalogs.DiscSetNames.Count,
+            UseInGameFilters = _managerSettings.UseInGameFilters,
+        };
         _jobEngine = new JobEngine(_actionExecutor, _catalogs, _managerSettings);
         _managerServer = new ManagerServer(_jobEngine, _managerSettings, IsGameProcessRunning);
         _jobEngine.Log += AppendManagerLog;
@@ -2126,19 +2139,21 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 4,
+            RowCount = 5,
             Padding = new Padding(8),
             BackColor = SystemColors.Control
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 58));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 42));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
         root.Controls.Add(BuildServerGroup(), 0, 0);
-        root.Controls.Add(BuildOriginsGroup(), 0, 1);
-        root.Controls.Add(BuildTestPanelGroup(), 0, 2);
-        root.Controls.Add(BuildManagerLogGroup(), 0, 3);
+        root.Controls.Add(BuildFilterTestGroup(), 0, 1);
+        root.Controls.Add(BuildOriginsGroup(), 0, 2);
+        root.Controls.Add(BuildTestPanelGroup(), 0, 3);
+        root.Controls.Add(BuildManagerLogGroup(), 0, 4);
         return root;
     }
 
@@ -2193,6 +2208,12 @@ public sealed class MainForm : Form
         _serverDryRunCheck.CheckedChanged += (_, _) => OnManagerSettingsChanged();
         row.Controls.Add(_serverDryRunCheck);
 
+        _serverFiltersCheck.Text = "Use in-game filters (experimental)";
+        _serverFiltersCheck.AutoSize = true;
+        _serverFiltersCheck.Margin = new Padding(3, 6, 12, 3);
+        _serverFiltersCheck.CheckedChanged += (_, _) => OnManagerSettingsChanged();
+        row.Controls.Add(_serverFiltersCheck);
+
         _serverToggleButton.Text = "Start server";
         _serverToggleButton.AutoSize = true;
         _serverToggleButton.Padding = new Padding(6, 2, 6, 2);
@@ -2228,6 +2249,108 @@ public sealed class MainForm : Form
 
         group.Controls.Add(layout);
         return group;
+    }
+
+    private Control BuildFilterTestGroup()
+    {
+        var group = new GroupBox
+        {
+            Text = "In-game Drive Disc filter test (warehouse drawer / agent list)",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(8)
+        };
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = 2
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var row = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            WrapContents = true,
+            Margin = new Padding(0)
+        };
+
+        row.Controls.Add(MakeLabel("Context:"));
+        _filterContextCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+        _filterContextCombo.Items.AddRange(["warehouse", "agent"]);
+        _filterContextCombo.SelectedIndex = 0;
+        _filterContextCombo.Width = 100;
+        _filterContextCombo.Margin = new Padding(1, 3, 8, 3);
+        _filterContextCombo.SelectedIndexChanged += (_, _) => UpdateFilterTestInputs();
+        row.Controls.Add(_filterContextCombo);
+
+        row.Controls.Add(MakeLabel("Sets:"));
+        _filterSetsBox.PlaceholderText = "e.g. WoodpeckerElectro,MonumentOfTheStar";
+        _filterSetsBox.Width = 280;
+        _filterSetsBox.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_filterSetsBox);
+
+        row.Controls.Add(MakeLabel("Partitions:"));
+        _filterPartitionsBox.PlaceholderText = "e.g. 1,2 (0-5, warehouse only)";
+        _filterPartitionsBox.Width = 160;
+        _filterPartitionsBox.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_filterPartitionsBox);
+
+        _filterTestDryRunCheck.Text = "Dry run (print plan only, no game input)";
+        _filterTestDryRunCheck.AutoSize = true;
+        _filterTestDryRunCheck.Margin = new Padding(3, 6, 8, 3);
+        row.Controls.Add(_filterTestDryRunCheck);
+
+        _filterTestButton.Text = "Test filter";
+        _filterTestButton.AutoSize = true;
+        _filterTestButton.Padding = new Padding(6, 2, 6, 2);
+        _filterTestButton.Margin = new Padding(3, 1, 8, 1);
+        _filterTestButton.Click += (_, _) => _ = RunFilterTestAsync();
+        row.Controls.Add(_filterTestButton);
+
+        _filterTestStatusLabel.AutoSize = true;
+        _filterTestStatusLabel.ForeColor = Color.DimGray;
+        _filterTestStatusLabel.Margin = new Padding(3, 6, 3, 3);
+        _filterTestStatusLabel.Text = "Enter set keys and run the test.";
+        row.Controls.Add(_filterTestStatusLabel);
+        layout.Controls.Add(row, 0, 0);
+
+        var hint = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.DimGray,
+            Margin = new Padding(3, 4, 3, 0),
+            Text = "Live test applies the given sets and partitions, verifies the filter, then resets and verifies the empty " +
+                "filter state. Leave Sets and Partitions empty to only reset and verify the empty filter. The agent context " +
+                "ignores partitions. The game must show the Drive Disc storage (warehouse) or the agent equipment list " +
+                "(agent) at 1920x1080 English. The test always tries to leave the game unfiltered."
+        };
+        layout.Controls.Add(hint, 0, 1);
+
+        group.Controls.Add(layout);
+        UpdateFilterTestInputs();
+        return group;
+    }
+
+    private void UpdateFilterTestInputs()
+    {
+        if (_filterPartitionsBox.IsDisposed || _filterContextCombo.SelectedIndex < 0)
+        {
+            return;
+        }
+
+        var isWarehouse = _filterContextCombo.SelectedIndex == 0;
+        _filterPartitionsBox.Enabled = isWarehouse;
+        if (!isWarehouse)
+        {
+            _filterPartitionsBox.Text = string.Empty;
+        }
     }
 
     private Control BuildOriginsGroup()
@@ -2390,6 +2513,7 @@ public sealed class MainForm : Form
             _serverPortSpin.Value = Math.Clamp(_managerSettings.Port, 1, 65535);
             _serverEnabledCheck.Checked = _managerSettings.Enabled;
             _serverDryRunCheck.Checked = _managerSettings.DryRun;
+            _serverFiltersCheck.Checked = _managerSettings.UseInGameFilters;
             _originsBox.Text = string.Join(Environment.NewLine, _managerSettings.AllowedOrigins);
             _testEndpointCombo.Items.Clear();
             _testEndpointCombo.Items.AddRange(["POST /lock", "POST /dismantle", "POST /equip"]);
@@ -2418,6 +2542,8 @@ public sealed class MainForm : Form
         _managerSettings.Port = (int)_serverPortSpin.Value;
         _managerSettings.Enabled = _serverEnabledCheck.Checked;
         _managerSettings.DryRun = _serverDryRunCheck.Checked;
+        _managerSettings.UseInGameFilters = _serverFiltersCheck.Checked;
+        _actionExecutor.UseInGameFilters = _managerSettings.UseInGameFilters;
 
         var origins = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2506,18 +2632,147 @@ public sealed class MainForm : Form
             $"{(running ? $"Listening on http://127.0.0.1:{_managerServer.Port}" : "Stopped")} | " +
             $"Manager: {(_managerSettings.Enabled ? "enabled" : "paused")} | " +
             $"Dry run: {(_managerSettings.DryRun ? "on" : "off")} | " +
+            $"In-game filters: {(_managerSettings.UseInGameFilters ? "on" : "off")} | " +
             $"Game: {(gameAlive ? "running" : "not found")} | Job: {jobText} | ZOD feed: {feedText}";
         _serverStatusLabel.ForeColor = running ? Color.FromArgb(0, 110, 60) : Color.DimGray;
         _serverToggleButton.Text = running ? "Stop server" : "Start server";
         _serverPortSpin.Enabled = !running && !_populatingManager;
         _testCancelButton.Enabled = _jobEngine.IsBusy;
         _testSendButton.Enabled = running && !_jobEngine.IsBusy && !_testJobRunning;
-        _scanVerifyButton.Enabled = !_verifyScanRunning && !_jobEngine.IsBusy;
+        _scanVerifyButton.Enabled = !_verifyScanRunning && !_filterTestRunning && !_jobEngine.IsBusy;
+        _filterTestButton.Enabled = !_filterTestRunning && !_verifyScanRunning && !_jobEngine.IsBusy;
+        _filterContextCombo.Enabled = !_filterTestRunning;
+        _filterTestDryRunCheck.Enabled = !_filterTestRunning;
+    }
+
+    private async Task RunFilterTestAsync()
+    {
+        if (_filterTestRunning || _verifyScanRunning || _jobEngine.IsBusy)
+        {
+            return;
+        }
+
+        var isAgent = _filterContextCombo.SelectedIndex == 1;
+        var contextText = isAgent ? "agent" : "warehouse";
+        var context = isAgent ? FilterContext.Agent : FilterContext.Warehouse;
+        var sets = SplitFilterList(_filterSetsBox.Text);
+        var partitions = new List<int>();
+        if (!isAgent)
+        {
+            foreach (var value in SplitFilterList(_filterPartitionsBox.Text))
+            {
+                if (!int.TryParse(value, out var partition) || partition < 0 || partition > 5)
+                {
+                    _filterTestStatusLabel.ForeColor = Color.Firebrick;
+                    _filterTestStatusLabel.Text = "Partitions must be comma-separated numbers 0-5.";
+                    AppendManagerLog("Filter test: partitions must be comma-separated numbers 0-5.");
+                    return;
+                }
+
+                partitions.Add(partition);
+            }
+        }
+
+        if (_filterTestDryRunCheck.Checked)
+        {
+            var maxSelectedSets = _profile.Filter?.MaxSelectedSets ?? DriveDiscFilterPlanner.DefaultMaxSelectedSets;
+            var setsPlan = DriveDiscFilterPlanner.NormalizeSets(sets, maxSelectedSets);
+            var planText =
+                $"context={contextText}\n" +
+                $"sets={string.Join(",", setsPlan)}\n" +
+                $"partitions={string.Join(",", partitions)}\n" +
+                "result=dry-run\n";
+            _filterTestStatusLabel.ForeColor = Color.DimGray;
+            _filterTestStatusLabel.Text = "Dry run: plan printed (no game input).";
+            AppendManagerLog($"Filter test dry run: context={contextText} sets={string.Join(",", setsPlan)} partitions={string.Join(",", partitions)}");
+            AppendTestResponse(planText);
+            return;
+        }
+
+        var preflight = OcrModelPreflight.Check(loadSession: false);
+        if (!preflight.Ok)
+        {
+            _filterTestStatusLabel.ForeColor = Color.Firebrick;
+            _filterTestStatusLabel.Text = "OCR model is not ready.";
+            AppendManagerLog($"Filter test: OCR model not ready: {preflight.Summary} {preflight.Detail}".Trim());
+            AppendTestResponse($"{preflight.Summary}: {preflight.Detail}\n");
+            return;
+        }
+
+        _filterTestRunning = true;
+        _filterTestStatusLabel.ForeColor = Color.DimGray;
+        _filterTestStatusLabel.Text = "Filter test running…";
+        RefreshManagerStatus();
+        AppendTestResponse($"Filter test started: context={contextText} sets={string.Join(",", sets)} partitions={string.Join(",", partitions)}\n");
+        try
+        {
+            var warehouseProfile = _profiles.ResolveRequired(ScanOptions.DefaultProfileName);
+            var agentProfile = _profiles.Find("agent-en-1920x1080") ?? warehouseProfile;
+            var activeProfile = isAgent ? agentProfile : warehouseProfile;
+            var processName = string.IsNullOrWhiteSpace(_processBox.Text) ? DefaultProcessName : _processBox.Text.Trim();
+            var result = await Task.Run(async () =>
+            {
+                using var recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
+                using var window = GameWindow.Find(processName);
+                window.ConfigureCaptureMode(CaptureMode.Gdi, AppendManagerLog);
+                window.BringToFront();
+
+                var device = new GameFilterDevice(window, activeProfile, recognizer);
+                var controller = new DriveDiscFilterController(device, warehouseProfile, agentProfile, _catalogs, AppendManagerLog);
+                if (sets.Count == 0 && partitions.Count == 0)
+                {
+                    var cleared = await controller.ResetAsync(context, CancellationToken.None).ConfigureAwait(false);
+                    return cleared
+                        ? FilterApplyResult.Success("reset verified")
+                        : FilterApplyResult.Failed("reset could not be verified", false);
+                }
+
+                var applied = await controller.ApplyAsync(context, sets, partitions, CancellationToken.None).ConfigureAwait(false);
+                // Always try to leave the game unfiltered after the test.
+                await controller.ResetAsync(context, CancellationToken.None).ConfigureAwait(false);
+                return applied;
+            }).ConfigureAwait(true);
+
+            var appliedText = result.Applied.ToString().ToLowerInvariant();
+            var emptyText = result.EmptyFilterVerified.ToString().ToLowerInvariant();
+            _filterTestStatusLabel.ForeColor = result.Applied ? Color.FromArgb(0, 110, 60) : Color.Firebrick;
+            _filterTestStatusLabel.Text = result.Applied ? "Passed." : "Failed: " + result.Message;
+            AppendManagerLog($"Filter test finished: context={contextText} applied={appliedText} emptyFilterVerified={emptyText} message={result.Message}");
+            AppendTestResponse(
+                $"context={contextText}\n" +
+                $"applied={appliedText}\n" +
+                $"emptyFilterVerified={emptyText}\n" +
+                $"sets={string.Join(",", sets)}\n" +
+                $"partitions={string.Join(",", partitions)}\n" +
+                $"message={result.Message}\n" +
+                $"ok={appliedText}\n");
+        }
+        catch (Exception ex)
+        {
+            _filterTestStatusLabel.ForeColor = Color.Firebrick;
+            _filterTestStatusLabel.Text = "Failed: " + ex.Message;
+            AppendManagerLog($"Filter test failed: {ex.GetType().Name}: {ex.Message}");
+            AppendTestResponse($"Filter test failed: {ex.Message}\n");
+        }
+        finally
+        {
+            _filterTestRunning = false;
+            RefreshManagerStatus();
+        }
+    }
+
+    private static List<string> SplitFilterList(string? value)
+    {
+        return string.IsNullOrWhiteSpace(value)
+            ? new List<string>()
+            : value.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Where(item => item.Length > 0)
+                .ToList();
     }
 
     private async Task RunVerifyScanAsync()
     {
-        if (_verifyScanRunning || _jobEngine.IsBusy)
+        if (_verifyScanRunning || _filterTestRunning || _jobEngine.IsBusy)
         {
             return;
         }

@@ -46,6 +46,7 @@ internal static class Program
                 "--agent-name-smoke" => RunAgentNameSmoke(args),
                 "--agent-cycle-test" => RunAgentCycleTest(args),
                 "--equip-recognize" => RunEquipRecognize(args),
+                "--filter-test" => RunFilterTest(args),
                 "--scan-verify" => RunScanVerify(args),
                 _ => UnknownCommand(args[0])
             };
@@ -81,11 +82,17 @@ internal static class Program
               ZZZManager.exe --agent-cycle-test [--profile <name>] [--process <name>] [--max <n>] [--settle <ms>]
                                      Scan the agent name, click the right arrow, and loop until the same agent is seen again.
               ZZZManager.exe --equip-recognize --agent <key> --set <key> --slot <1-6> --rarity <S|A|B> --level <n> --mainstat <key>
-                                     [--profile <name>] [--process <name>]
+                                     [--profile <name>] [--process <name>] [--filter]
                                      Recognition-only /equip scan: open Equipment tab, select slot, page disc list, match target fingerprint.
+                                     --filter applies the target set filter in the slot list (cleared afterwards).
+              ZZZManager.exe --filter-test [--context warehouse|agent] [--sets <key,key>] [--partitions <n,n>]
+                              [--profile <name>] [--process <name>] [--backend gdi|dxgi] [--no-front] [--dry-run]
+                                    Exercise the in-game Drive Disc filter: apply the given sets/partitions, verify,
+                                    then reset and verify the empty filter state. --dry-run prints the request only.
               ZZZManager.exe --scan-verify [--process <name>] [--backend gdi|dxgi]
-                              [--profile <name>] [--json]
+                              [--profile <name>] [--json] [--filter-set <key,key>] [--filter-slot <1-6,1-6>]
                                     Walk the open Drive Disc storage (verify only; no action keys).
+                                    With --filter-set/--filter-slot the list is filtered first and cleared afterwards.
             """);
         return 0;
     }
@@ -465,7 +472,19 @@ internal static class Program
         window.ConfigureCaptureMode(CaptureMode.Gdi, null);
         window.BringToFront();
 
-        var scanner = new EquipmentScanner(window, profile, catalogs, recognizer, message => Console.WriteLine($"log={message}"));
+        var useFilter = HasFlag(args, "--filter");
+        DriveDiscFilterController? filter = null;
+        if (useFilter)
+        {
+            var warehouseProfile = profiles.Find("warehouse-en-1920x1080") ?? profile;
+            var device = new GameFilterDevice(window, profile, recognizer);
+            filter = new DriveDiscFilterController(device, warehouseProfile, profile, catalogs, message => Console.WriteLine($"log={message}"));
+        }
+
+        var scanner = new EquipmentScanner(window, profile, catalogs, recognizer, message => Console.WriteLine($"log={message}"), filter)
+        {
+            UseInGameFilters = useFilter,
+        };
         var target = new DiscDto
         {
             SetKey = setKey,
@@ -496,6 +515,108 @@ internal static class Program
         return report.Found ? 0 : 1;
     }
 
+    private static int RunFilterTest(string[] args)
+    {
+        var log = new Action<string>(message => Console.WriteLine($"log={message}"));
+        var contextText = (ReadOption(args, "--context") ?? "warehouse").Trim().ToLowerInvariant();
+        if (contextText is not ("warehouse" or "agent"))
+        {
+            Console.Error.WriteLine("error=--context must be warehouse or agent");
+            return 2;
+        }
+
+        var context = contextText == "agent" ? FilterContext.Agent : FilterContext.Warehouse;
+        var sets = SplitList(ReadOption(args, "--sets"));
+        var partitions = new List<int>();
+        foreach (var value in SplitList(ReadOption(args, "--partitions")))
+        {
+            if (!int.TryParse(value, out var partition) || partition < 0 || partition > 5)
+            {
+                Console.Error.WriteLine("error=--partitions takes comma-separated numbers 0-5");
+                return 2;
+            }
+
+            partitions.Add(partition);
+        }
+
+        var profiles = ScanProfileFile.Load();
+        var warehouseProfile = profiles.ResolveRequired(ReadOption(args, "--profile") ?? ScanOptions.DefaultProfileName);
+        var agentProfile = profiles.Find("agent-en-1920x1080") ?? warehouseProfile;
+        var catalogs = GameCatalogs.LoadDefault();
+        var activeProfile = context == FilterContext.Agent ? agentProfile : warehouseProfile;
+        if (context == FilterContext.Agent)
+        {
+            partitions.Clear();
+        }
+
+        if (HasFlag(args, "--dry-run"))
+        {
+            var setsPlan = DriveDiscFilterPlanner.NormalizeSets(sets, 32);
+            Console.WriteLine($"context={context}");
+            Console.WriteLine($"plan=filter-test");
+            Console.WriteLine($"sets={string.Join(",", setsPlan)}");
+            Console.WriteLine($"partitions={string.Join(",", partitions)}");
+            Console.WriteLine("result=dry-run");
+            Console.WriteLine("ok=true");
+            return 0;
+        }
+
+        var preflight = OcrModelPreflight.Check(loadSession: false);
+        if (!preflight.Ok)
+        {
+            Console.Error.WriteLine($"error=OCR model not ready: {preflight.Summary} {preflight.Detail}".Trim());
+            return 1;
+        }
+
+        using var recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
+        using var window = GameWindow.Find(ReadOption(args, "--process") ?? "ZenlessZoneZero");
+        window.ConfigureCaptureMode(ResolveBackend(args), log);
+        if (!HasFlag(args, "--no-front"))
+        {
+            window.BringToFront();
+        }
+
+        var device = new GameFilterDevice(window, activeProfile, recognizer);
+        var controller = new DriveDiscFilterController(device, warehouseProfile, agentProfile, catalogs, log);
+        var apply = Task.Run(async () =>
+        {
+            FilterApplyResult result;
+            if (sets.Count == 0 && partitions.Count == 0)
+            {
+                var cleared = await controller.ResetAsync(context, CancellationToken.None).ConfigureAwait(false);
+                result = cleared
+                    ? new FilterApplyResult(true, false, "reset verified")
+                    : FilterApplyResult.Failed("reset could not be verified", false);
+            }
+            else
+            {
+                result = await controller.ApplyAsync(context, sets, partitions, CancellationToken.None).ConfigureAwait(false);
+                // Always try to leave the game unfiltered after the test.
+                await controller.ResetAsync(context, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            return result;
+        }).GetAwaiter().GetResult();
+
+        Console.WriteLine($"context={context}");
+        Console.WriteLine($"applied={apply.Applied.ToString().ToLowerInvariant()}");
+        Console.WriteLine($"emptyFilterVerified={apply.EmptyFilterVerified.ToString().ToLowerInvariant()}");
+        Console.WriteLine($"sets={string.Join(",", sets)}");
+        Console.WriteLine($"partitions={string.Join(",", partitions)}");
+        Console.WriteLine($"message={apply.Message}");
+        Console.WriteLine($"ok={apply.Applied.ToString().ToLowerInvariant()}");
+        return apply.Applied ? 0 : 1;
+    }
+
+    private static List<string> SplitList(string? value)
+    {
+        return string.IsNullOrWhiteSpace(value)
+            ? new List<string>()
+            : value.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Where(item => item.Length > 0)
+                .ToList();
+    }
+
     private static int RunScanVerify(string[] args)
     {
         var options = new ScanOptions
@@ -507,7 +628,30 @@ internal static class Program
         };
         var catalogs = GameCatalogs.LoadDefault();
         var source = new GameWarehouseScanSource(options, catalogs, message => Console.WriteLine($"log={message}"));
-        var report = Task.Run(() => source.ScanAsync(CancellationToken.None)).GetAwaiter().GetResult();
+        var filterSets = SplitList(ReadOption(args, "--filter-set"));
+        var filterSlots = SplitList(ReadOption(args, "--filter-slot"))
+            .Select(value => int.TryParse(value, out var slot) && slot >= 1 && slot <= 6 ? slot - 1 : -1)
+            .ToList();
+        if (filterSlots.Any(slot => slot < 0))
+        {
+            Console.Error.WriteLine("error=--filter-slot takes comma-separated slot numbers 1-6");
+            return 2;
+        }
+
+        WarehouseScanReport report;
+        if (filterSets.Count > 0 || filterSlots.Count > 0)
+        {
+            report = Task.Run(() => source.ScanAsync(
+                    CancellationToken.None,
+                    filterSets,
+                    filterSlots,
+                    HasFlag(args, "--dry-run")))
+                .GetAwaiter().GetResult();
+        }
+        else
+        {
+            report = Task.Run(() => source.ScanAsync(CancellationToken.None)).GetAwaiter().GetResult();
+        }
         if (HasFlag(args, "--json"))
         {
             Console.WriteLine(JsonSerializer.Serialize(report, JsonDefaults.Write));

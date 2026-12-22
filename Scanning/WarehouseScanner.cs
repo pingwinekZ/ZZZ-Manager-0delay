@@ -96,6 +96,14 @@ public sealed class WarehouseScanner
     private int? _lastTotalRows;
     private int _lastColumns = 9;
     private int _lastVisibleRows = 4;
+    private bool _filteredMode;
+
+    private enum FilteredTopResult
+    {
+        Ok,
+        OnePage,
+        Failed,
+    }
 
     private readonly record struct CellTiming(long PanelWaitMs, int PanelPolls, bool PanelTimedOut, long OcrMs);
 
@@ -115,8 +123,15 @@ public sealed class WarehouseScanner
 
     public async Task<WarehouseScanReport> ScanAsync(
         CancellationToken cancellationToken,
-        Func<ScannedDisc, bool>? shouldStop = null)
+        Func<ScannedDisc, bool>? shouldStop = null,
+        bool filtered = false)
     {
+        _filteredMode = filtered;
+        if (filtered)
+        {
+            return await ScanFilteredAsync(cancellationToken, shouldStop).ConfigureAwait(false);
+        }
+
         var discs = new List<ScannedDisc>();
         var scanWatch = Stopwatch.StartNew();
         long totalPanelWaitMs = 0;
@@ -365,6 +380,320 @@ public sealed class WarehouseScanner
                 Log($"Warehouse scan timings: {scannedCells} cell(s), panel wait avg {totalPanelWaitMs / scannedCells}ms max {maxPanelWaitMs}ms (timeouts {panelTimeouts}), OCR avg {totalOcrMs / scannedCells}ms, total {scanWatch.ElapsedMilliseconds}ms.");
             }
         }
+    }
+
+    /// <summary>
+    /// Filtered warehouse walk: the header count is the filtered count but completion never
+    /// depends on it. Occupied tiles are detected in the visible grid and scanned in row-major
+    /// order with the filtered position as index. A list without a scrollbar thumb is a one-page
+    /// list; otherwise the scrollbar thumb drives scrolling until the filtered list ends, where
+    /// partial rows are handled by the occupancy map. Empty filtered lists complete with 0 discs.
+    /// </summary>
+    private async Task<WarehouseScanReport> ScanFilteredAsync(
+        CancellationToken cancellationToken,
+        Func<ScannedDisc, bool>? shouldStop)
+    {
+        var discs = new List<ScannedDisc>();
+        var scanWatch = Stopwatch.StartNew();
+        long totalPanelWaitMs = 0;
+        long maxPanelWaitMs = 0;
+        long totalOcrMs = 0;
+        var panelTimeouts = 0;
+        int? capacity = null;
+        try
+        {
+            var (headerFrame, headerCount, cap, headerError) = ReadHeader();
+            headerFrame?.Dispose();
+            if (headerError is not null)
+            {
+                return WarehouseScanReport.Failed(WarehouseScanFailure.UiError, headerError);
+            }
+
+            capacity = cap;
+            Log($"Filtered warehouse scan start: header OK, filtered list {headerCount?.ToString() ?? "unknown"}/{capacity?.ToString() ?? "?"}.");
+
+            var columns = Math.Max(1, _profile.VisibleColumns);
+            var visibleRows = Math.Max(1, _profile.VisibleRows);
+            _lastColumns = columns;
+            _lastVisibleRows = visibleRows;
+            _lastTotalRows = null;
+            _lastInventoryCount = null;
+
+            var top = await PrepareFilteredTopAsync(cancellationToken).ConfigureAwait(false);
+            if (top == FilteredTopResult.Failed)
+            {
+                return WarehouseScanReport.Failed(
+                    WarehouseScanFailure.UiError,
+                    "Could not confirm the top of the filtered Drive Disc Storage list; scan stopped without clicking a tile.");
+            }
+
+            if (top == FilteredTopResult.OnePage)
+            {
+                using var pageFrame = Capture();
+                var occupancy = ReadOccupancy(pageFrame, visibleRows, columns);
+                var plan = FilteredWalkPlan.CellsToScan(occupancy, visibleRows, 0, 0, atTop: true, atBottom: true, 0);
+                var frameForCells = Capture();
+                foreach (var cell in plan.Cells)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var scanned = await ScanCellAsync(frameForCells, cell.Row, cell.Column, cell.FilteredIndex, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (scanned.NewFrame is not null)
+                    {
+                        frameForCells.Dispose();
+                        frameForCells = scanned.NewFrame;
+                    }
+
+                    discs.Add(scanned.Disc);
+                    totalPanelWaitMs += scanned.Timing.PanelWaitMs;
+                    maxPanelWaitMs = Math.Max(maxPanelWaitMs, scanned.Timing.PanelWaitMs);
+                    totalOcrMs += scanned.Timing.OcrMs;
+                    if (scanned.Timing.PanelTimedOut)
+                    {
+                        panelTimeouts++;
+                    }
+
+                    if (shouldStop is not null && shouldStop(scanned.Disc))
+                    {
+                        frameForCells.Dispose();
+                        FinishFilteredState(discs.Count, columns, visibleRows);
+                        Log($"Filtered warehouse scan stopped early at filtered tile #{cell.FilteredIndex + 1}.");
+                        return new WarehouseScanReport(WarehouseScanFailure.None, null, discs.Count, capacity, discs);
+                    }
+                }
+
+                frameForCells.Dispose();
+                FinishFilteredState(discs.Count, columns, visibleRows);
+                if (!FilteredWalkPlan.CoversFilteredList(discs.Select(disc => disc.Index).ToList()))
+                {
+                    return WarehouseScanReport.Failed(
+                        WarehouseScanFailure.UiError,
+                        "Filtered scan read duplicate or out-of-range tile indices; scan stopped without reporting a complete result.",
+                        discs.Count,
+                        capacity,
+                        discs);
+                }
+
+                Log($"Filtered warehouse scan complete: one-page list, {discs.Count} disc(s) read.");
+                return new WarehouseScanReport(WarehouseScanFailure.None, null, discs.Count, capacity, discs);
+            }
+
+            var frame = Capture();
+            var firstRowIndex = 0;
+            var nextRowIndex = 0;
+            var bottomReached = false;
+            var nextFilteredIndex = 0;
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var lastFrame = frame;
+                frame = null;
+                var occupancy = ReadOccupancy(lastFrame, visibleRows, columns);
+                var atTop = firstRowIndex == 0;
+                var atBottom = bottomReached;
+                var rowsToScan = WarehouseWalkPlan.VisibleRowsToScan(
+                    visibleRows, firstRowIndex, nextRowIndex, atTop, atBottom, totalRows: null);
+                var plan = FilteredWalkPlan.CellsToScan(
+                    occupancy, visibleRows, firstRowIndex, nextRowIndex, atTop, atBottom, nextFilteredIndex);
+                foreach (var cell in plan.Cells)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var scanned = await ScanCellAsync(lastFrame, cell.Row, cell.Column, cell.FilteredIndex, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (scanned.NewFrame is not null)
+                    {
+                        lastFrame.Dispose();
+                        lastFrame = scanned.NewFrame;
+                    }
+
+                    discs.Add(scanned.Disc);
+                    totalPanelWaitMs += scanned.Timing.PanelWaitMs;
+                    maxPanelWaitMs = Math.Max(maxPanelWaitMs, scanned.Timing.PanelWaitMs);
+                    totalOcrMs += scanned.Timing.OcrMs;
+                    if (scanned.Timing.PanelTimedOut)
+                    {
+                        panelTimeouts++;
+                    }
+
+                    if (shouldStop is not null && shouldStop(scanned.Disc))
+                    {
+                        lastFrame.Dispose();
+                        FinishFilteredState(discs.Count, columns, visibleRows);
+                        Log($"Filtered warehouse scan stopped early at filtered tile #{cell.FilteredIndex + 1}.");
+                        return new WarehouseScanReport(WarehouseScanFailure.None, null, discs.Count, capacity, discs);
+                    }
+                }
+
+                nextFilteredIndex = plan.NextFilteredIndex;
+                foreach (var visibleRow in rowsToScan)
+                {
+                    nextRowIndex = Math.Max(nextRowIndex, firstRowIndex + visibleRow + 1);
+                }
+
+                if (bottomReached)
+                {
+                    lastFrame.Dispose();
+                    if (!FilteredWalkPlan.CoversFilteredList(discs.Select(disc => disc.Index).ToList()))
+                    {
+                        return WarehouseScanReport.Failed(
+                            WarehouseScanFailure.UiError,
+                            "Filtered scan read duplicate or out-of-range tile indices; scan stopped without reporting a complete result.",
+                            discs.Count,
+                            capacity,
+                            discs);
+                    }
+
+                    FinishFilteredState(discs.Count, columns, visibleRows);
+                    Log($"Filtered warehouse scan reached the end of the list after {discs.Count} tile(s).");
+                    return new WarehouseScanReport(WarehouseScanFailure.None, null, discs.Count, capacity, discs);
+                }
+
+                var scroll = await ScrollDownAsync(visibleRows, cancellationToken).ConfigureAwait(false);
+                lastFrame.Dispose();
+                if (scroll.Outcome.Ambiguous)
+                {
+                    scroll.Frame?.Dispose();
+                    return WarehouseScanReport.Failed(
+                        WarehouseScanFailure.UiError,
+                        $"Filtered list scroll was ambiguous after {discs.Count} tile(s) ({scroll.Outcome.Reason}); scan stopped without guessing.",
+                        discs.Count,
+                        capacity,
+                        discs);
+                }
+
+                if (scroll.Frame is null)
+                {
+                    return WarehouseScanReport.Failed(
+                        WarehouseScanFailure.UiError,
+                        $"Filtered list scroll did not return a frame after {discs.Count} tile(s); scan stopped without guessing.",
+                        discs.Count,
+                        capacity,
+                        discs);
+                }
+
+                frame = scroll.Frame;
+                if (scroll.Outcome.Moved)
+                {
+                    firstRowIndex += scroll.Outcome.ShiftRows;
+                    bottomReached = scroll.Outcome.BottomReached;
+                    Log($"Filtered warehouse page: scrolled {scroll.Outcome.ShiftRows} row(s), next row index {firstRowIndex}, {discs.Count} tile(s) read.");
+                    continue;
+                }
+
+                bottomReached = true;
+                Log($"Filtered warehouse scan reached the end of the list after {discs.Count} tile(s); reading the last rows.");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return WarehouseScanReport.Failed(WarehouseScanFailure.Cancelled, "Scan cancelled.", null, capacity, discs);
+        }
+        finally
+        {
+            _ = scanWatch;
+            _ = totalPanelWaitMs;
+            _ = maxPanelWaitMs;
+            _ = totalOcrMs;
+            _ = panelTimeouts;
+        }
+    }
+
+    private async Task<FilteredTopResult> PrepareFilteredTopAsync(CancellationToken cancellationToken)
+    {
+        if (!_profile.Points.TryGetValue("scrollBarTop", out var topPoint) || topPoint.Length < 2)
+        {
+            Log("Filtered warehouse scan: profile is missing scrollBarTop; stopping before clicking a tile.");
+            return FilteredTopResult.Failed;
+        }
+
+        var initial = await ReadSettledThumbAsync(cancellationToken, keepFrame: false).ConfigureAwait(false);
+        if (initial.Thumb is null)
+        {
+            if (initial.Error is not null && initial.Error.Contains("not detected", StringComparison.OrdinalIgnoreCase))
+            {
+                Log("Filtered warehouse list has no scrollbar thumb; treating it as a one-page list.");
+                return FilteredTopResult.OnePage;
+            }
+
+            Log($"Filtered warehouse scan: scrollbar is not readable ({initial.Error}); stopping before clicking a tile.");
+            return FilteredTopResult.Failed;
+        }
+
+        var scaleY = _window.ClientScreenRect.Height / (double)_profile.StandardScreen[1];
+        var trackTopY = topPoint[1] * scaleY;
+        var previous = initial.Thumb.Value;
+        var requiredNotches = Math.Max(_profile.ResetToTopWheelTicks, 16);
+        var maximumBatches = Math.Max(TopStableBatches, (int)Math.Ceiling(requiredNotches / (double)TopBatchWheelTicks));
+        var stableBatches = 0;
+        for (var batch = 0; batch < maximumBatches; batch++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await ScrollListPointAsync(120, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(Math.Max(1, _profile.ResetToTopWheelDelayMs), cancellationToken).ConfigureAwait(false);
+            for (var tick = 1; tick < TopBatchWheelTicks; tick++)
+            {
+                _window.MouseWheel(120);
+                await Task.Delay(Math.Max(1, _profile.ResetToTopWheelDelayMs), cancellationToken).ConfigureAwait(false);
+            }
+
+            var reading = await ReadSettledThumbAsync(cancellationToken, keepFrame: false).ConfigureAwait(false);
+            if (reading.Thumb is null)
+            {
+                if (reading.Error is not null && reading.Error.Contains("not detected", StringComparison.OrdinalIgnoreCase))
+                {
+                    Log("Filtered warehouse list lost its scrollbar thumb while scrolling up; treating it as a one-page list.");
+                    return FilteredTopResult.OnePage;
+                }
+
+                Log($"Filtered warehouse scan: scrollbar is not readable while scrolling to top ({reading.Error}); stopping before clicking a tile.");
+                return FilteredTopResult.Failed;
+            }
+
+            var current = reading.Thumb.Value;
+            var atTop = WarehouseScrollMotion.IsAtTop(current, trackTopY, TopTrackTolerancePixels * scaleY);
+            var movedUp = previous.Center - current.Center;
+            if (atTop && Math.Abs(movedUp) <= TopStablePixels * scaleY)
+            {
+                stableBatches++;
+                if (stableBatches >= TopStableBatches)
+                {
+                    Log($"Filtered warehouse scan: list top confirmed (scrollbar thumb {current.Top:F1}-{current.Bottom:F1}).");
+                    return FilteredTopResult.Ok;
+                }
+            }
+            else
+            {
+                stableBatches = 0;
+            }
+
+            previous = current;
+        }
+
+        Log($"Filtered warehouse scan: list top not confirmed (scrollbar thumb {previous.Top:F1}-{previous.Bottom:F1}); stopping before clicking a tile.");
+        return FilteredTopResult.Failed;
+    }
+
+    private bool[][] ReadOccupancy(Bitmap frame, int visibleRows, int columns)
+    {
+        var occupancy = new bool[visibleRows][];
+        for (var row = 0; row < visibleRows; row++)
+        {
+            occupancy[row] = new bool[columns];
+            for (var column = 0; column < columns; column++)
+            {
+                occupancy[row][column] = FilterProbe.IsCellOccupied(frame, _profile, row, column);
+            }
+        }
+
+        return occupancy;
+    }
+
+    private void FinishFilteredState(int count, int columns, int visibleRows)
+    {
+        _lastColumns = columns;
+        _lastVisibleRows = visibleRows;
+        _lastInventoryCount = count;
+        _lastTotalRows = WarehouseWalkPlan.TotalRows(count, columns);
     }
 
     private static string? CoverageProblem(IReadOnlyList<ScannedDisc> discs, int? inventoryCount)
@@ -741,6 +1070,14 @@ public sealed class WarehouseScanner
             var reading = await ReadSettledThumbAsync(cancellationToken, keepFrame: false).ConfigureAwait(false);
             if (reading.Thumb is null)
             {
+                if (desiredFirstRow == 0
+                    && reading.Error is not null
+                    && reading.Error.Contains("not detected", StringComparison.OrdinalIgnoreCase))
+                {
+                    // No scrollbar thumb: the (filtered) list fits its viewport, so row 0 is visible.
+                    return true;
+                }
+
                 Log($"Warehouse action: scrollbar not readable while positioning ({reading.Error}); aborting.");
                 return false;
             }

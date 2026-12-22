@@ -73,6 +73,40 @@ game text in English). These drive the layout profile and the later scan/executo
   unlocked → `locked=false, discarded=false, rarity=S`; locked → `locked=true, discarded=false`;
   discarded → `locked=false, discarded=true`.
 
+## In-game Drive Disc filter findings (2026-12-22)
+
+- The warehouse header count shows the **filtered** count (`17/3000` with two partitions selected
+  vs `1961/3000` unfiltered), so filtered scans never compare against the full inventory count.
+- A filter applies immediately while the drawer is open (header count and list update at once).
+  **Reset** clears partitions and sets together; the drawer can stay open after Reset.
+- At least 4 sets can be selected in one Filter Sets dialog session; the grid holds 32 sets in
+  8 rows × 4 columns and scrolls with the mouse wheel (3 visible rows). Tile selection is shown by
+  a yellow check mark `(254,222,0)`, not by tile position.
+- Selected controls (partition buttons, set rows, active Filter button) are blue
+  `(0,139,255)`; the active Filter button is dimmed while the drawer is open but keeps the blue
+  dominance (`B>=100`, `B-R>=50`, `B-G>=25`).
+- The drawer open/close button (red X) is detected by red fraction (~0.70–0.76 open vs 0 closed);
+  the Filter Sets dialog has its own red close button and Reset / Confirm Filter buttons.
+- The warehouse drawer shows `Set - MainStat ×count` rows for each selected set, pushing the
+  Partition section down by 47 px per row. This is why partitions are always selected before
+  sets (the profile partition points are measured in the reset drawer layout).
+- The agent slot-list filter drawer has the same Filter Sets dialog but no partition section:
+  only the set portion is applied (the clicked loadout slot already limits the list). Its funnel
+  button sits at the top-left (`[207,46]`, active probe `[187,25,229,68]`).
+- Set tiles use two-line grey set names; `FilterProbe.FindTextLineBands` splits them into single
+  OCR lines before matching names to the catalog (all 12 tile names in the capture resolve, and
+  the drawer row `Monument of the Star - DEF× 17` resolves to `MonumentOfTheStar`).
+- Occupied grid cells have a bright tile icon (luminance > 90 fraction > 0.2 around the cell
+  center ±30 px); empty cells score 0. Filtered lists that fit one page have no scrollbar thumb.
+- The Filter Sets dialog opens already scrolled to the top (no scroll-to-top step). One wheel
+  notch moves the tile grid only a small distance, so paging sends `visibleRows` (3) notches,
+  waits for the grid pixels to settle, and treats an unchanged settled grid as the list bottom
+  (wheel at the bottom can bounce back to the same content). Page names are logged.
+- The filter UI reacts slowly: clicks need a settle delay (600 ms for drawer/button clicks,
+  700 ms before and after each set-tile click, 120 ms between wheel notches).
+- Live `--filter-test` and the GUI **Test filter** button passed for warehouse and agent
+  (apply, verify, reset, empty verified) on 2026-12-22.
+
 ## Disc states and key hints
 
 - Key hints are at the bottom-right of the storage screen: `R Discard` / `T Lock` for a normal

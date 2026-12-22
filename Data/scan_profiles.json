@@ -135,6 +135,48 @@
         "subStatValue3": [ 1730, 670, 1830, 711 ],
         "subStat4": [ 1418, 722, 1720, 763 ],
         "subStatValue4": [ 1730, 722, 1830, 763 ]
+      },
+      "filter": {
+        "setDialog": {
+          "rect": [ 366, 148, 1560, 916 ],
+          "closePoint": [ 1481, 213 ],
+          "resetPoint": [ 771, 858 ],
+          "confirmPoint": [ 1147, 858 ],
+          "gridRect": [ 824, 380, 1465, 822 ],
+          "firstCellCenter": [ 900, 451 ],
+          "columns": 4,
+          "visibleRows": 3,
+          "totalRows": 8,
+          "cellWidth": 150,
+          "cellHeight": 141,
+          "columnPitch": 163,
+          "rowPitch": 150,
+          "nameRectOffset": [ 5, 104, 145, 141 ],
+          "selectedMarkRectOffset": [ 114, -4, 160, 36 ],
+          "selectedMarkColor": [ 255, 254, 222, 0 ]
+        },
+        "maxSelectedSets": 4,
+        "drawer": {
+          "openPoint": [ 148, 924 ],
+          "activeProbeRect": [ 112, 888, 184, 960 ],
+          "drawerRect": [ 1235, 0, 1920, 1080 ],
+          "headerRect": [ 1275, 25, 1580, 75 ],
+          "closePoint": [ 1815, 49 ],
+          "resetPoint": [ 1411, 1029 ],
+          "setSelectPoint": [ 1564, 322 ],
+          "setSelectedRowsRect": [ 1295, 357, 1832, 397 ],
+          "selectedRowPitch": 47,
+          "activeColor": [ 255, 0, 139, 255 ],
+          "selectedColor": [ 255, 0, 139, 255 ],
+          "partitionPoints": [
+            [ 1424, 768 ],
+            [ 1705, 768 ],
+            [ 1424, 825 ],
+            [ 1705, 825 ],
+            [ 1424, 884 ],
+            [ 1705, 884 ]
+          ]
+        }
       }
     },
     {
@@ -287,6 +329,41 @@
         "seedTitleLines": 2,
         "maximumTitleLines": 3,
         "splitWrappedLines": true
+      },
+      "filter": {
+        "setDialog": {
+          "rect": [ 366, 148, 1560, 916 ],
+          "closePoint": [ 1481, 213 ],
+          "resetPoint": [ 771, 858 ],
+          "confirmPoint": [ 1147, 858 ],
+          "gridRect": [ 824, 380, 1465, 822 ],
+          "firstCellCenter": [ 900, 451 ],
+          "columns": 4,
+          "visibleRows": 3,
+          "totalRows": 8,
+          "cellWidth": 150,
+          "cellHeight": 141,
+          "columnPitch": 163,
+          "rowPitch": 150,
+          "nameRectOffset": [ 5, 104, 145, 141 ],
+          "selectedMarkRectOffset": [ 114, -4, 160, 36 ],
+          "selectedMarkColor": [ 255, 254, 222, 0 ]
+        },
+        "maxSelectedSets": 4,
+        "drawer": {
+          "openPoint": [ 207, 46 ],
+          "activeProbeRect": [ 187, 25, 229, 68 ],
+          "drawerRect": [ 1235, 0, 1920, 1080 ],
+          "headerRect": [ 1275, 25, 1580, 75 ],
+          "closePoint": [ 1815, 49 ],
+          "resetPoint": [ 1411, 1029 ],
+          "setSelectPoint": [ 1564, 322 ],
+          "setSelectedRowsRect": [ 1295, 357, 1832, 397 ],
+          "selectedRowPitch": 47,
+          "activeColor": [ 255, 0, 139, 255 ],
+          "selectedColor": [ 255, 0, 139, 255 ],
+          "partitionPoints": []
+        }
       }
     },
     {
