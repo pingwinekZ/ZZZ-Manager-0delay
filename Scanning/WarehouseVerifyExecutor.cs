@@ -24,8 +24,9 @@ public interface IFilteredWarehouseScanSource : IWarehouseScanSource
 
 /// <summary>
 /// Runs <see cref="WarehouseScanner"/> against the live game: finds the window, configures the
-/// capture backend, brings the game to the front, loads PP-OCRv5 and scans. Presses no action
-/// keys; only tile clicks and list scrolling are sent to navigate the storage grid.
+/// capture backend, brings the game to the front, loads PP-OCRv5 and scans. Opens Drive Disc
+/// storage with B from the in-game screen (or leaves open menus with ESC first) when needed.
+/// Presses no action keys; only navigation input, tile clicks and list scrolling are sent.
 /// </summary>
 public sealed class GameWarehouseScanSource : IFilteredWarehouseScanSource
 {
@@ -90,6 +91,14 @@ public sealed class GameWarehouseScanSource : IFilteredWarehouseScanSource
             }
 
             recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
+            var agentProfile = profiles.Find("agent-en-1920x1080") ?? profile;
+            var navigator = new GameScreenNavigator(window, agentProfile, profile, _catalogs, recognizer, _log);
+            var navError = await navigator.EnsureStorageOpenAsync(cancellationToken).ConfigureAwait(false);
+            if (navError is not null)
+            {
+                return WarehouseScanReport.Failed(WarehouseScanFailure.UiError, navError);
+            }
+
             var scanner = new WarehouseScanner(window, profile, _catalogs, recognizer, _log);
             return await scanner.ScanAsync(cancellationToken, shouldStop, useFilter).ConfigureAwait(false);
         }
@@ -128,6 +137,13 @@ public sealed class GameWarehouseScanSource : IFilteredWarehouseScanSource
             }
 
             recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
+            var navigator = new GameScreenNavigator(window, agentProfile, profile, _catalogs, recognizer, _log);
+            var navError = await navigator.EnsureStorageOpenAsync(cancellationToken).ConfigureAwait(false);
+            if (navError is not null)
+            {
+                return WarehouseScanReport.Failed(WarehouseScanFailure.UiError, navError);
+            }
+
             var scanner = new WarehouseScanner(window, profile, _catalogs, recognizer, _log);
             var device = new GameFilterDevice(window, profile, recognizer);
             var controller = new DriveDiscFilterController(device, profile, agentProfile, _catalogs, _log);

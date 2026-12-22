@@ -162,6 +162,40 @@ game text in English). These drive the layout profile and the later scan/executo
 - Owner-switch confirm popup: `<Disc set> [ 1 ] is currently equipped by <Agent>. Switch?` with
   `Cancel` / `Confirm` (the current owner's name is highlighted in orange).
 
+## M5 equip execution points and probes (agent-en-1920x1080)
+
+- Details tabs: the selected tab is highlighted yellow-green. `equipmentTab` center is
+  `[1652, 996]`; `baseStatsTab` center is `[1152, 996]` (the `Base Stats` tab is visible on both
+  the Base Stats and Equipment overview screens, but hidden while a slot list is open).
+- Bottom middle action button rectangle `equipActionButton` `[1385, 1000, 1620, 1060]` reads
+  `Equip` (empty slot), `Replace` (different disc selected) or `Remove` (the selected disc is the
+  equipped one). Raw OCR verified on captures: `Replace` on `equip_replace_button`, `Remove` on
+  `agent_filter_applied`. Left button is `Unequip All`, right button is `Enhance`.
+- Bottom bar rectangle `bottomTabs` `[980, 960, 1840, 1060]` reads `Base Stats Skills Equipment`
+  on Base Stats / Equipment overview (tabs visible) and `Unequip ... Remove Enhance` on the slot
+  list. Screen classification in M5 checks the agent name header first, then the tabs text, then
+  the action button label.
+- Owner-switch prompt: text rectangle `ownerSwitchPrompt` `[420, 495, 1500, 560]` reads
+  `Yunkui Tales [1] is currently equipped by Yidhari. switch?`. Button centers are
+  `ownerSwitchConfirm` `[1112, 627]` and `ownerSwitchCancel` `[786, 627]`. The green Confirm icon
+  is centered at `ownerSwitchConfirmIcon` `[1003, 626]`; the green-pixel fraction in a ±30 box is
+  0.176 on the prompt capture and 0.0 on the other equipment captures (threshold 0.05).
+- M5 hardcoded keys: `C` opens the character screen, `ESC` returns from a slot list; `T`/`R`
+  remain lock/discard in the warehouse.
+- `C` and `B` work only in the in-game world screen (the overworld view with the top-right menu
+  icons and `L Camera` / `Tab Shortcut Wheel` hints at the bottom-left). Navigation first leaves
+  known menus with `ESC`, then presses `C` or `B`; unknown screens fail closed with no input.
+- In-game world screen probes: `worldCameraHint` `[65, 955, 240, 1005]` reads `Camera` and
+  `worldShortcutHint` `[65, 1012, 340, 1060]` reads `Tab Shortcut Wheel` (OCR of the 2026-12-22
+  in-game screenshot: `Camera Tab Shortcut Wheel`).
+- `C` opens the character menu (selected agent art, agent list on the right, vertical `Base` /
+  `Skills` / `Equipment` buttons, no top agent bar and no bottom tabs). Clicking `Base`
+  (`characterMenuBaseButton` `[1140, 812]`) opens the Base Stats screen with the agent name
+  header. Menu button OCR boxes: `characterMenuBase` `[1090, 788, 1220, 845]`,
+  `characterMenuSkills` `[1105, 868, 1245, 926]`, `characterMenuEquipment` `[1095, 948, 1305, 1014]`
+  (OCR on the 2026-12-22 character menu capture: `Base Skils Eqripment`; the parser tolerates OCR
+  slips in these tokens and rejects the text when it contains `Stats`).
+
 ## Agent Equipment preview panel (calibration profile `agent-en-1920x1080`)
 
 - The selected disc preview in the middle of the Equipment tab has a 4×5 visible disc grid on the

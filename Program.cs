@@ -46,6 +46,7 @@ internal static class Program
                 "--agent-name-smoke" => RunAgentNameSmoke(args),
                 "--agent-cycle-test" => RunAgentCycleTest(args),
                 "--equip-recognize" => RunEquipRecognize(args),
+                "--equip-execute" => RunEquipExecute(args),
                 "--filter-test" => RunFilterTest(args),
                 "--scan-verify" => RunScanVerify(args),
                 _ => UnknownCommand(args[0])
@@ -85,6 +86,12 @@ internal static class Program
                                      [--profile <name>] [--process <name>] [--filter]
                                      Recognition-only /equip scan: open Equipment tab, select slot, page disc list, match target fingerprint.
                                      --filter applies the target set filter in the slot list (cleared afterwards).
+              ZZZManager.exe --equip-execute (--target <agentKey> | --unequip --agent <ownerKey>) --set <key> --slot <1-6>
+                                     --rarity <S|A|B> --level <n> --mainstat <key> [--substats key:upgrades,key:upgrades]
+                                     [--agent <key>] [--process <name>] [--dry-run] [--filter]
+                                     Execute one /equip instruction: find the target disc in the agent's slot list, click
+                                     Equip/Replace/Remove, confirm the owner-switch prompt, verify the action button.
+                                     --dry-run verifies and prints the button but clicks nothing. --filter uses the in-game set filter.
               ZZZManager.exe --filter-test [--context warehouse|agent] [--sets <key,key> | --all-sets] [--partitions <n,n>]
                               [--profile <name>] [--process <name>] [--backend gdi|dxgi] [--no-front] [--dry-run]
                                     Exercise the in-game Drive Disc filter: apply the given sets/partitions, verify,
@@ -92,7 +99,7 @@ internal static class Program
                                     --all-sets tries every set in the catalog (reads all dialog pages).
               ZZZManager.exe --scan-verify [--process <name>] [--backend gdi|dxgi]
                               [--profile <name>] [--json] [--filter-set <key,key>] [--filter-slot <1-6,1-6>]
-                                    Walk the open Drive Disc storage (verify only; no action keys).
+                                    Walk Drive Disc storage (opens it with B from the in-game screen if needed; verify only, no action keys).
                                     With --filter-set/--filter-slot the list is filtered first and cleared afterwards.
             """);
         return 0;
@@ -514,6 +521,121 @@ internal static class Program
         }
 
         return report.Found ? 0 : 1;
+    }
+
+    private static int RunEquipExecute(string[] args)
+    {
+        var status = OcrModelPreflight.Check(loadSession: false);
+        if (!status.Ok)
+        {
+            Console.Error.WriteLine("ok=false");
+            Console.Error.WriteLine($"error={status.Summary}: {status.Detail}");
+            return 1;
+        }
+
+        var processName = ReadOption(args, "--process") ?? "ZenlessZoneZero";
+        var unequip = HasFlag(args, "--unequip");
+        var agentOpt = (ReadOption(args, "--agent") ?? string.Empty).Trim();
+        var targetOpt = (ReadOption(args, "--target") ?? string.Empty).Trim();
+        if (!unequip && targetOpt.Length == 0)
+        {
+            Console.Error.WriteLine("error=--target <agentKey> is required (or use --unequip)");
+            return 2;
+        }
+
+        if (unequip && agentOpt.Length == 0)
+        {
+            Console.Error.WriteLine("error=--agent <ownerKey> is required with --unequip");
+            return 2;
+        }
+
+        var setKey = ReadOption(args, "--set");
+        if (string.IsNullOrWhiteSpace(setKey))
+        {
+            Console.Error.WriteLine("error=--set <key> is required");
+            return 2;
+        }
+
+        var slotOpt = ReadOption(args, "--slot");
+        if (!int.TryParse(slotOpt, out var slotNumber) || slotNumber < 1 || slotNumber > 6)
+        {
+            Console.Error.WriteLine("error=--slot <1-6> is required");
+            return 2;
+        }
+
+        var rarity = ReadOption(args, "--rarity") ?? "S";
+        if (!int.TryParse(ReadOption(args, "--level"), out var level))
+        {
+            Console.Error.WriteLine("error=--level <n> is required");
+            return 2;
+        }
+
+        var mainStatKey = ReadOption(args, "--mainstat");
+        if (string.IsNullOrWhiteSpace(mainStatKey))
+        {
+            Console.Error.WriteLine("error=--mainstat <key> is required");
+            return 2;
+        }
+
+        var target = new DiscDto
+        {
+            Id = "cli-equip",
+            SetKey = setKey,
+            SlotKey = slotNumber.ToString(),
+            Rarity = rarity,
+            Level = level,
+            MainStatKey = mainStatKey,
+            Substats = ParseSubstats(ReadOption(args, "--substats")),
+            Location = unequip ? agentOpt : (agentOpt.Length > 0 ? agentOpt : null),
+        };
+        var dryRun = HasFlag(args, "--dry-run");
+        var useFilter = HasFlag(args, "--filter") && !dryRun;
+        var instruction = new JobInstruction("cli-equip", JobAction.Equip, target, unequip ? string.Empty : targetOpt);
+        using var source = new GameEquipmentActionSource(new ScanOptions { ProcessName = processName }, GameCatalogs.LoadDefault(), message => Console.WriteLine($"log={message}"));
+        using var executor = new EquipmentActionExecutor(source)
+        {
+            UseInGameFilters = useFilter,
+            Log = message => Console.WriteLine($"log={message}"),
+        };
+        var result = Task.Run(() => executor.ExecuteAsync(
+                instruction,
+                new InstructionExecutionContext("cli-equip", 0, 1, dryRun),
+                CancellationToken.None))
+            .GetAwaiter().GetResult();
+
+        var ok = result.Outcome is InstructionOutcome.Success or InstructionOutcome.AlreadyCorrect;
+        Console.WriteLine($"ok={(ok ? "true" : "false")}");
+        Console.WriteLine($"outcome={result.Outcome}");
+        if (result.Message is { } message)
+        {
+            Console.WriteLine($"message={message}");
+        }
+
+        return ok ? 0 : 1;
+    }
+
+    private static List<DiscSubstatDto> ParseSubstats(string? text)
+    {
+        var list = new List<DiscSubstatDto>();
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return list;
+        }
+
+        foreach (var part in text.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var pieces = part.Split(':', StringSplitOptions.TrimEntries);
+            var key = pieces[0];
+            if (key.Length == 0)
+            {
+                continue;
+            }
+
+            int? upgrades = pieces.Length > 1 && int.TryParse(pieces[1], out var parsed) ? parsed : null;
+            list.Add(new DiscSubstatDto { Key = key, Upgrades = upgrades });
+        }
+
+        return list;
     }
 
     private static int RunFilterTest(string[] args)

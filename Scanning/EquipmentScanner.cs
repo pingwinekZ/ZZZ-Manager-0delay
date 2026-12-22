@@ -24,6 +24,9 @@ public sealed record EquipRecognitionReport(
     public bool Found => Result == EquipRecognitionResult.Found;
 }
 
+/// <summary>Result of scanning an open agent slot list, plus whether a filter was left active.</summary>
+public sealed record EquipListScanResult(EquipRecognitionReport Report, bool FilterActive);
+
 /// <summary>
 /// Verify-only Equipment tab scanner (M4 recognition). Navigates Details → Equipment, selects a
 /// slot, pages the slot's disc list, reads each disc's detail panel via <see
@@ -141,11 +144,35 @@ public sealed class EquipmentScanner
         }
         _log?.Invoke($"equip-recognize: slot {slotNumber} disc list opened");
 
-        // 4. Optional in-game set filter (only sets; the clicked slot already limits the list).
+        // 4-5. Optional filter and list scan (shared with M5 equip execution).
+        var scan = await FindDiscInOpenSlotListAsync(
+            target,
+            slotNumber,
+            applyFilter: UseInGameFilters && _filter is not null,
+            keepFilterActive,
+            cancellationToken).ConfigureAwait(false);
+        return scan.Report;
+    }
+
+    /// <summary>
+    /// Scans the already-open agent slot list for the target disc. Used by both M4 recognition and
+    /// M5 equip execution. When a filter is applied and the target is found with
+    /// <paramref name="keepFilterActive"/> set, the filter stays active and the caller must reset it
+    /// (the returned result has <see cref="EquipListScanResult.FilterActive"/> true). In every
+    /// other case the filter is reset here.
+    /// </summary>
+    public async Task<EquipListScanResult> FindDiscInOpenSlotListAsync(
+        DiscDto target,
+        int slotNumber,
+        bool applyFilter,
+        bool keepFilterActive,
+        CancellationToken cancellationToken)
+    {
         var filterActive = false;
+        var leaveActive = false;
         try
         {
-            if (UseInGameFilters && _filter is not null)
+            if (applyFilter && _filter is not null)
             {
                 var request = DriveDiscFilterPlanner.ForAgentSet(target.SetKey);
                 var applied = await _filter.ApplyAsync(FilterContext.Agent, request.Sets, request.Partitions, cancellationToken)
@@ -154,8 +181,10 @@ public sealed class EquipmentScanner
                 {
                     if (!applied.EmptyFilterVerified)
                     {
-                        return new EquipRecognitionReport(EquipRecognitionResult.UiError,
-                            $"set filter could not be applied and the empty filter state could not be verified: {applied.Message}", null);
+                        return new EquipListScanResult(
+                            new EquipRecognitionReport(EquipRecognitionResult.UiError,
+                                $"set filter could not be applied and the empty filter state could not be verified: {applied.Message}", null),
+                            false);
                     }
 
                     _log?.Invoke($"equip-recognize: set filter apply failed ({applied.Message}); continuing with the unfiltered list after verified reset");
@@ -182,12 +211,18 @@ public sealed class EquipmentScanner
                 await Task.Delay(Math.Max(150, _profile.WheelDelayMs), cancellationToken).ConfigureAwait(false);
             }
 
-            // 5. Page through the disc list, matching each tile against the target.
-            return await ScanDiscPagesAsync(target, slotNumber, cancellationToken).ConfigureAwait(false);
+            var report = await ScanDiscPagesAsync(target, slotNumber, cancellationToken).ConfigureAwait(false);
+            if (report.Found && filterActive && keepFilterActive)
+            {
+                leaveActive = true;
+                return new EquipListScanResult(report, true);
+            }
+
+            return new EquipListScanResult(report, false);
         }
         finally
         {
-            if (filterActive && !keepFilterActive && _filter is not null)
+            if (filterActive && !leaveActive && _filter is not null)
             {
                 await _filter.ResetAsync(FilterContext.Agent, CancellationToken.None).ConfigureAwait(false);
             }

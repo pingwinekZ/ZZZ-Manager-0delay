@@ -54,15 +54,30 @@ scan are in place:
   `already_correct` / `not_found` / `ocr_error` / `ui_error` with a "would press T/R" note
   without sending action keys. The `--scan-verify` and "Scan warehouse (verify only)" paths use
   the same scanner directly and likewise press no keys.
-- **T/R action executor (M3)**: `/lock` and `/dismantle` jobs scan the open Drive Disc storage once
-  per job, then press T (lock / unlock) or R (mark discarded / clear the discard mark) on the
+- **T/R action executor (M3)**: `/lock` and `/dismantle` jobs open Drive Disc storage when needed
+  (`B` from the in-game screen; known menus are left with `ESC` first), scan the storage once per
+  job, then press T (lock / unlock) or R (mark discarded / clear the discard mark) on the
   matched tile, re-read the detail panel and verify the resulting lock/discard state. A failed
   verification retries once and then reports `ui_error`; a locked disc is never sent R; a tile that
   cannot be re-read before or after the press reports `ocr_error`; a cancelled scan reports
   `aborted`. The executor re-selects the tile by inventory index (scrollbar-verified scrolling to
-  the row, never an edge-row click) so actions work after the list has moved. `/equip` still
-  reports `ui_error` until M4–M5.
-- **In-game Drive Disc filters (opt-in)**: `Scanning/DriveDiscFilterController.cs` is the only code
+  the row, never an edge-row click) so actions work after the list has moved.
+- **Equip executor (M5)**: `/equip` instructions route to `EquipmentActionExecutor` through
+  `ManagerInstructionExecutor` (the warehouse executor still handles lock/dismantle). It can start
+  from the in-game screen (or from an open menu/storage): it opens the character screen with `C`,
+  clicks `Base` on the character menu to open the Base Stats screen, reads the agent name header
+  (also clicking the `Base Stats` tab from the Equipment overview or pressing ESC out of a slot
+  list), cycles the agent bar with
+  the right arrow (up to 80 steps) to the target agent, opens Equipment and the instruction's
+  slot, scans the slot list, reads the bottom `Equip`/`Replace`/`Remove` button, clicks it,
+  handles the owner-switch prompt (`Confirm`), and verifies the slot by the button label turning
+  `Remove` (equip/replace) or `Equip` (unequip). An empty target location unequips from the disc's
+  owner (missing owner -> `ui_error`); already equipped / not equipped slots return
+  `already_correct`. Dry runs verify the target and print the would-click button without
+  clicking or filtering. The in-game set filter stays active through the click and is reset
+  afterwards. CLI: `--equip-execute` (`--dry-run`, `--filter`). Live game validation of M5 is
+  still pending.
+- **In-game Drive Disc filters**: `Scanning/DriveDiscFilterController.cs` is the only code
   that clicks filter controls. Warehouse jobs group instructions into contiguous batches (up to 4
   sets, union of partitions/sets), reset and verify the drawer, select partitions, then select
   sets in the shared Filter Sets dialog by OCR name, scan the filtered list once per batch, and
@@ -70,9 +85,9 @@ scan are in place:
   occupied tiles, handles empty/one-page/partial-row lists and assigns filtered-list indices.
   Agent equipment applies only the set portion after the slot list opens and skips empty cells.
   If apply fails the filter is reset and the scan falls back to the unfiltered list only when the
-  empty state is verified (otherwise `ui_error`). Dry runs never change filters. Disabled by
-  default via **Use in-game filters (experimental)** in the Manager settings/`UseInGameFilters`;
-  enable it after live validation with `--filter-test` and `--scan-verify --filter-set`. The Manager
+  empty state is verified (otherwise `ui_error`). Dry runs never change filters. Enabled by
+  default; turn it off with **Use in-game filters** in the Manager settings/`UseInGameFilters`.
+  Test the filter with `--filter-test` (or `--all-sets`) and `--scan-verify --filter-set`. The Manager
   tab has an **In-game Drive Disc filter test** group with the same test (context, sets,
   partitions, dry run, live). Live filter apply/reset is verified for warehouse and agent;
   filtered scans and filtered agent recognition are not live-verified yet.
@@ -114,12 +129,14 @@ dotnet run --project tests\ZZZManager.Tests\ZZZManager.Tests.csproj -c Debug
 3. Click **Start server**. `GET http://127.0.0.1:8765/health` should report `"status":"ok"`.
 4. Pick an endpoint, adjust the example JSON if needed and click **Send job**. The test client
    posts to the real endpoint, polls `/status` and displays the `/result` payload. In M3 the job
-   scans the open Drive Disc storage, then acts on the matched disc: a disc that already has the
+   opens Drive Disc storage when needed (`B` from the in-game screen or leaves known menus with `ESC`),
+   scans the storage, then acts on the matched disc: a disc that already has the
    requested state returns `already_correct`; a disc that needs T/R is acted on and re-read to
    verify the new lock/discard state (success); no readable match returns `not_found` / `ocr_error`;
-   `/equip` returns `ui_error` until M4–M5.
-5. Click **Scan warehouse (verify only)** (with Drive Disc storage open in the game) to print the
-   scanned discs, their state and any unreadable panels. The status line also shows the ZOD live
+   `/equip` runs the M5 equip executor (equip, equip with replace, owner-switch confirm, unequip,
+   slot verification). Live game validation of `/equip` is still pending.
+5. Click **Scan warehouse (verify only)** (from the in-game screen or with Drive Disc storage open)
+   to print the scanned discs, their state and any unreadable panels. The status line also shows the ZOD live
    feed state and disc count when the packet-capture app is running.
 6. **Cancel job** (or `Ctrl+Alt+Q`) cancels a running job in-app; remaining instructions are
    reported as `aborted`.
@@ -182,6 +199,13 @@ ZZZManager.exe --filter-test [--context warehouse|agent] [--sets key,key | --all
                                                         the empty filter state (--dry-run only prints).
                                                         --all-sets tries every catalog set (all dialog pages).
 ZZZManager.exe --equip-recognize ... [--filter]           Agent recognition; --filter uses the set filter.
+ZZZManager.exe --equip-execute (--target <agentKey> | --unequip --agent <ownerKey>) --set <key>
+               --slot <1-6> --rarity <S|A|B> --level <n> --mainstat <key>
+               [--substats key:upgrades,key:upgrades] [--agent <key>] [--process name]
+               [--dry-run] [--filter]
+                                                        Run one /equip instruction end to end.
+                                                        --dry-run verifies and prints the button but
+                                                        clicks nothing; --filter uses the in-game set filter.
 ```
 
 ## Project layout

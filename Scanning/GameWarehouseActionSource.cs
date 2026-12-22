@@ -13,6 +13,7 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
     private PaddleOcrRecognizer? _recognizer;
     private WarehouseScanner? _scanner;
     private DriveDiscFilterController? _filterController;
+    private GameScreenNavigator? _navigator;
     private bool _disposed;
 
     public GameWarehouseActionSource(ScanOptions options, GameCatalogs catalogs, Action<string>? log = null)
@@ -30,7 +31,18 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
         var scanner = GetScanner();
         try
         {
+            if (_options.BringToFront && _window is not null && !_window.BringToFront())
+            {
+                Log("warehouse: warning: the game window did not come to the foreground; input may not reach the game");
+            }
+
             await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+            var navError = await GetNavigator().EnsureStorageOpenAsync(cancellationToken).ConfigureAwait(false);
+            if (navError is not null)
+            {
+                return WarehouseScanReport.Failed(WarehouseScanFailure.UiError, navError);
+            }
+
             return await scanner.ScanAsync(cancellationToken, shouldStop, filtered).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -135,6 +147,12 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
         return scanner;
     }
 
+    private GameScreenNavigator GetNavigator()
+    {
+        GetScannerAndFilter(out _);
+        return _navigator!;
+    }
+
     private DriveDiscFilterController GetScannerAndFilter(out WarehouseScanner scanner)
     {
         lock (_gate)
@@ -180,6 +198,7 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
                 agentProfile,
                 _catalogs,
                 _log);
+            _navigator = new GameScreenNavigator(window, agentProfile, warehouseProfile, _catalogs, _recognizer, _log);
             _window = window;
             scanner = _scanner;
             return _filterController;
@@ -209,6 +228,7 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
             _disposed = true;
             _scanner = null;
             _filterController = null;
+            _navigator = null;
             _recognizer?.Dispose();
             _recognizer = null;
             _window?.Dispose();

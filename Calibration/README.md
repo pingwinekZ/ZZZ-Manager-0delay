@@ -34,7 +34,7 @@ In-game filter captures (required unless marked optional):
 Select partitions before choosing a set. Reset the filters after capturing so no filter is left
 active in the game.
 
-Filter validation commands (in-game filters stay opt-in in the Manager until live checks pass).
+Filter validation commands (in-game filters are on by default; turn them off in the Manager settings).
 The Manager tab has the same test in **In-game Drive Disc filter test**: choose warehouse or
 agent, enter set keys and partitions, tick **Dry run** to print the plan, or press **Test filter**
 to apply, verify, reset and verify the empty state:
@@ -87,7 +87,10 @@ Editor tips:
   `discSlot7`, `scrollBarTop`, `listWheelArea`); drag it into place. **Remove** deletes the selected
   target. `agent-en-1920x1080` already ships with the six loadout slot points (`discSlot1`–`discSlot6`)
   and the left-list scroll points (`scrollBarTop`/`scrollBarBottom` at the scrollbar track,
-  `listWheelArea` in the grid) as editable starting points.
+  `listWheelArea` in the grid) as editable starting points. It also carries the in-game screen
+  hints (`worldCameraHint`, `worldShortcutHint`) and the character menu (`characterMenuBaseButton`,
+  `characterMenuBase`/`Skills`/`Equipment` OCR boxes) used to open storage (`B`) and the character
+  screen (`C`) and to click `Base`.
 - Use **Save profile** to write `Data\scan_profiles.json` (source and build output), then run
   `ZZZManager.exe --ocr-smoke --image <capture.png> --profile <name>` to check OCR values. The
   output also prints the parsed disc panel (`Disc panel: set "…" slot N; level …; substats N: …`).

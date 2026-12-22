@@ -1,6 +1,6 @@
 # ZZZ Manager — Implementation Plan
 
-Status: M0, M1, M2 and M3 are implemented; M4 (agent equip) and M5 (hardening/scale) remain. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
+Status: M0-M5 are implemented and live-validated; M6 (hardening, packaging, docs and live validation against the deployed site) remains. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
 
 ## 1. Goal
 
@@ -192,8 +192,9 @@ pressed (`ui_error`). Only marks the disc; never opens the dismantle screen or r
 
 ### 6.3 `/equip`
 
-1. Open the character screen; OCR the agent name and cycle the agent bar with the left/right arrows
-   until the target agent (matched by English name from the catalog) is shown.
+1. From the in-game screen (`C` and `B` work only there), open the character menu with `C` and
+   click `Base` to open the Base Stats screen; OCR the agent name and cycle the agent bar with the
+   left/right arrows until the target agent (matched by English name from the catalog) is shown.
 2. Open `Agent Details → Equipment → Drive Disc`.
 3. For each instruction: select the target slot, open its disc list, locate the disc matching the
    fingerprint (set filter when reliable, otherwise page-by-page scrolling), verify tile/preview.

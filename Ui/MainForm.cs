@@ -115,6 +115,9 @@ public sealed class MainForm : Form
     private readonly JobEngine _jobEngine;
     private readonly WarehouseActionExecutor _actionExecutor;
     private readonly GameWarehouseActionSource _actionSource;
+    private readonly EquipmentActionExecutor _equipmentExecutor;
+    private readonly GameEquipmentActionSource _equipmentSource;
+    private readonly ManagerInstructionExecutor _instructionExecutor;
     private readonly ManagerServer _managerServer;
     private readonly HttpClient _serverHttp = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     {
@@ -156,7 +159,14 @@ public sealed class MainForm : Form
             TotalCatalogSets = _catalogs.DiscSetNames.Count,
             UseInGameFilters = _managerSettings.UseInGameFilters,
         };
-        _jobEngine = new JobEngine(_actionExecutor, _catalogs, _managerSettings);
+        _equipmentSource = new GameEquipmentActionSource(scanOptions, _catalogs, AppendManagerLog);
+        _equipmentExecutor = new EquipmentActionExecutor(_equipmentSource)
+        {
+            UseInGameFilters = _managerSettings.UseInGameFilters,
+            Log = AppendManagerLog,
+        };
+        _instructionExecutor = new ManagerInstructionExecutor(_actionExecutor, _equipmentExecutor);
+        _jobEngine = new JobEngine(_instructionExecutor, _catalogs, _managerSettings);
         _managerServer = new ManagerServer(_jobEngine, _managerSettings, IsGameProcessRunning);
         _jobEngine.Log += AppendManagerLog;
         _managerServer.Log += AppendManagerLog;
@@ -2209,7 +2219,7 @@ public sealed class MainForm : Form
         _serverDryRunCheck.CheckedChanged += (_, _) => OnManagerSettingsChanged();
         row.Controls.Add(_serverDryRunCheck);
 
-        _serverFiltersCheck.Text = "Use in-game filters (experimental)";
+        _serverFiltersCheck.Text = "Use in-game filters";
         _serverFiltersCheck.AutoSize = true;
         _serverFiltersCheck.Margin = new Padding(3, 6, 12, 3);
         _serverFiltersCheck.CheckedChanged += (_, _) => OnManagerSettingsChanged();
@@ -2554,6 +2564,7 @@ public sealed class MainForm : Form
         _managerSettings.DryRun = _serverDryRunCheck.Checked;
         _managerSettings.UseInGameFilters = _serverFiltersCheck.Checked;
         _actionExecutor.UseInGameFilters = _managerSettings.UseInGameFilters;
+        _equipmentExecutor.UseInGameFilters = _managerSettings.UseInGameFilters;
 
         var origins = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2797,7 +2808,7 @@ public sealed class MainForm : Form
 
         _verifyScanRunning = true;
         RefreshManagerStatus();
-        AppendTestResponse("Warehouse verify-only scan started (open Drive Disc storage first; no action keys are pressed)…\n");
+        AppendTestResponse("Warehouse verify-only scan started (opens Drive Disc storage with B from the in-game screen if needed; no action keys are pressed)…\n");
         try
         {
             var source = new GameWarehouseScanSource(new ScanOptions(), _catalogs, AppendManagerLog);
@@ -3256,6 +3267,8 @@ public sealed class MainForm : Form
         _zodFeed.Dispose();
         _actionExecutor.Dispose();
         _actionSource.Dispose();
+        _equipmentExecutor.Dispose();
+        _equipmentSource.Dispose();
         _serverHttp.Dispose();
         _managerTimer.Dispose();
 

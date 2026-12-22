@@ -68,13 +68,13 @@ public sealed class GameWindow : IDisposable
         }
     }
 
-    public void BringToFront()
+    public bool BringToFront()
     {
-        NativeMethods.ShowWindow(_handle, NativeMethods.SwRestore);
-        NativeMethods.SetForegroundWindow(_handle);
+        var ok = NativeMethods.ForceForegroundWindow(_handle);
         var metrics = GetClientMetrics(_handle);
         _clientScreenRect = metrics.ScreenRect;
         _coordinateScale = metrics.Scale;
+        return ok;
     }
 
     public void ConfigureCaptureMode(CaptureMode mode, Action<string>? log = null)
@@ -141,8 +141,18 @@ public sealed class GameWindow : IDisposable
         {
             'T' or 't' => (byte)0x54,
             'R' or 'r' => (byte)0x52,
+            'C' or 'c' => (byte)0x43,
+            'B' or 'b' => (byte)0x42,
             _ => throw new ArgumentException($"No hardcoded key binding for '{key}'.", nameof(key)),
         };
+        var scanCode = (byte)NativeMethods.MapVirtualKey(virtualKey, 0);
+        NativeMethods.SendKeyPress(virtualKey, scanCode);
+    }
+
+    public void PressEscape()
+    {
+        EnsureInputAllowed();
+        var virtualKey = (byte)0x1B;
         var scanCode = (byte)NativeMethods.MapVirtualKey(virtualKey, 0);
         NativeMethods.SendKeyPress(virtualKey, scanCode);
     }

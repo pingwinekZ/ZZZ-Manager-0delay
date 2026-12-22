@@ -15,8 +15,8 @@ public sealed class ManagerSettings
     public bool Enabled { get; set; } = true;
     public bool DryRun { get; set; }
 
-    /// <summary>Opt-in in-game Drive Disc filter use; stays off until live validation passes.</summary>
-    public bool UseInGameFilters { get; set; }
+    /// <summary>Use the in-game Drive Disc filter for scans and agent recognition. Default on.</summary>
+    public bool UseInGameFilters { get; set; } = true;
 
     /// <summary>Additional origins beyond localhost/127.0.0.1/[::1] (for example the public site).</summary>
     public List<string> AllowedOrigins { get; set; } = new();

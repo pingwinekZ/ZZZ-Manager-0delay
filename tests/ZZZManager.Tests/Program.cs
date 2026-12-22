@@ -30,7 +30,7 @@ internal static class Program
         Run("filter: OCR set names in dialog capture", () => TestFilterSetNameOcr(catalogs));
         Run("filter: planner batches, step order and set matching", () => TestFilterPlanner(catalogs));
         Run("filter: +filtered walk plans (empty, one page, partial rows)", TestFilteredWalk);
-        Run("filter: settings opt-in default", TestFilterSettings);
+        Run("filter: settings filter default on", TestFilterSettings);
         Run("filter: occupancy probe on synthetic tiles", () => TestFilterOccupancy(catalogs));
         await RunAsync("filter: controller apply order, verify and cleanup", () => TestFilterController(catalogs));
         await RunAsync("filter: executor batching, fallback and cleanup", () => TestFilterExecutor(catalogs));
@@ -46,6 +46,8 @@ internal static class Program
         await RunAsync("action: executor caches the scan per job", () => TestActionExecutorScanCache());
         Run("json: wire shapes and snake_case statuses", TestWireJson);
         Run("settings: origin policy", TestOriginPolicy);
+        Run("equip: UI text parsing, prompt probe and capture OCR", () => TestEquipUi(catalogs));
+        await RunAsync("equip: executor equip, owner switch, unequip, dry run and failures", TestEquipExecutor);
 
         await RunAsync("server: health, CORS, preflight, idle status", TestServerBasics);
         await RunAsync("server: lock job lifecycle and result summary", TestLockJobLifecycle);
@@ -2127,13 +2129,13 @@ internal static class Program
     private static void TestFilterSettings()
     {
         var defaults = new ManagerSettings();
-        AssertTrue(!defaults.UseInGameFilters, "UseInGameFilters defaults to false");
+        AssertTrue(defaults.UseInGameFilters, "UseInGameFilters defaults to true");
         var loaded = JsonSerializer.Deserialize<ManagerSettings>(
-            JsonSerializer.Serialize(new ManagerSettings { UseInGameFilters = true }, JsonDefaults.Settings),
+            JsonSerializer.Serialize(new ManagerSettings { UseInGameFilters = false }, JsonDefaults.Settings),
             JsonDefaults.Settings)!;
-        AssertTrue(loaded.UseInGameFilters, "UseInGameFilters round-trips through settings JSON");
+        AssertTrue(!loaded.UseInGameFilters, "UseInGameFilters round-trips through settings JSON");
         var missing = JsonSerializer.Deserialize<ManagerSettings>("{}", JsonDefaults.Settings)!;
-        AssertTrue(!missing.UseInGameFilters, "missing JSON field keeps opt-in default off");
+        AssertTrue(missing.UseInGameFilters, "missing JSON field keeps the default on");
     }
 
     private static void TestFilterOccupancy(GameCatalogs catalogs)
@@ -3192,6 +3194,499 @@ internal static class Program
         var tooManyReply = await SendAsync(host.Http, HttpMethod.Post, "/lock", LockJson(tooMany.ToArray()));
         AssertEqual(400, tooManyReply.Status, "301 instructions 400");
         AssertContains(tooManyReply.Body, "at most 300", "batch limit message");
+    }
+
+    private static void TestEquipUi(GameCatalogs catalogs)
+    {
+        AssertEqual(EquipActionButton.Remove, EquipUiText.ParseActionButton("Remove"), "Remove label");
+        AssertEqual(EquipActionButton.Replace, EquipUiText.ParseActionButton("Replace"), "Replace label");
+        AssertEqual(EquipActionButton.Equip, EquipUiText.ParseActionButton("Equip"), "Equip label");
+        AssertEqual(EquipActionButton.Unknown, EquipUiText.ParseActionButton("Unequip All"), "Unequip All is not Equip");
+        AssertEqual(EquipActionButton.Unknown, EquipUiText.ParseActionButton("Equipment"), "Equipment tab is not Equip");
+        AssertEqual(EquipActionButton.Unknown, EquipUiText.ParseActionButton(""), "empty label");
+        AssertTrue(EquipUiText.LooksLikeBottomTabs("Base Stats skils Equipment"), "bottom tabs OCR");
+        AssertTrue(!EquipUiText.LooksLikeBottomTabs("Unequip anRemoveEnhance"), "slot list bar is not bottom tabs");
+        AssertTrue(EquipUiText.LooksLikeSlotListBar("Unequip anRemoveEnhance"), "slot list bar OCR");
+        AssertTrue(EquipUiText.IsOwnerSwitchPromptText("Yunkui Tales [1] is currently equipped by Yidhari. switch?"), "prompt text");
+        AssertTrue(!EquipUiText.IsOwnerSwitchPromptText("ATK+16%C"), "detail text is not prompt");
+        AssertTrue(EquipUiText.LooksLikeCharacterMenu("Base Skills Equipment"), "character menu OCR");
+        AssertTrue(!EquipUiText.LooksLikeCharacterMenu("Base Stats Skills Equipment"), "bottom tabs are not the character menu");
+        AssertTrue(EquipUiText.LooksLikeInGameScreen("Camera Tab Shortcut Wheel"), "in-game key hints OCR");
+        AssertTrue(!EquipUiText.LooksLikeInGameScreen("Dismantle"), "storage button is not in-game hints");
+
+        var captures = Path.Combine(AppPaths.FindProjectDirectory(), "calibration", "captures");
+        var profile = ScanProfileFile.Load().ResolveRequired("agent-en-1920x1080");
+
+        // Pixel probe on the prompt capture and negative controls (no OCR model needed).
+        var promptCapture = Path.Combine(captures, "20261220-202434-139-owner_switch_prompt.png");
+        if (File.Exists(promptCapture))
+        {
+            using (var bitmap = new Bitmap(promptCapture))
+            {
+                AssertTrue(EquipScreenProbe.IsOwnerSwitchPromptShown(bitmap, profile), "prompt capture shows Confirm icon");
+            }
+
+            foreach (var negative in new[]
+            {
+                "20261222-082835-584-equipment_slot_occupied.png",
+                "20261222-094203-475-agent_filter_applied.png",
+                "20261222-074353-928-agent_equipment_screen.png",
+            })
+            {
+                var path = Path.Combine(captures, negative);
+                if (File.Exists(path))
+                {
+                    using var bitmap = new Bitmap(path);
+                    AssertTrue(!EquipScreenProbe.IsOwnerSwitchPromptShown(bitmap, profile), $"{negative} has no prompt Confirm icon");
+                }
+            }
+        }
+
+        var model = AppPaths.ModelFile;
+        var dict = AppPaths.CharacterDictFile;
+        if (!File.Exists(model) || !File.Exists(dict) || !File.Exists(promptCapture))
+        {
+            Console.WriteLine("      (skipped capture OCR: OCR model or capture missing)");
+            return;
+        }
+
+        using var recognizer = new ZZZManager.Ocr.PaddleOcrRecognizer(model, dict, intraOpThreads: 1);
+        string Ocr(string captureName, string rectKey)
+        {
+            using var bitmap = new Bitmap(Path.Combine(captures, captureName));
+            return RecognizeRawRect(bitmap, profile, rectKey, recognizer);
+        }
+
+        string OcrMany(string captureName, params string[] rectKeys)
+        {
+            using var bitmap = new Bitmap(Path.Combine(captures, captureName));
+            return string.Join(" ", rectKeys.Select(rectKey => RecognizeRawRect(bitmap, profile, rectKey, recognizer)));
+        }
+
+        var promptText = Ocr("20261220-202434-139-owner_switch_prompt.png", "ownerSwitchPrompt");
+        Console.WriteLine($"      prompt text=\"{promptText}\"");
+        AssertTrue(EquipUiText.IsOwnerSwitchPromptText(promptText), $"prompt OCR '{promptText}' looks like the owner-switch prompt");
+
+        var replaceText = Ocr("20261220-202429-365-equip_replace_button.png", "equipActionButton");
+        Console.WriteLine($"      replace button text=\"{replaceText}\"");
+        AssertEqual(EquipActionButton.Replace, EquipUiText.ParseActionButton(replaceText), "Replace button OCR");
+
+        var removeText = Ocr("20261222-094203-475-agent_filter_applied.png", "equipActionButton");
+        Console.WriteLine($"      remove button text=\"{removeText}\"");
+        AssertEqual(EquipActionButton.Remove, EquipUiText.ParseActionButton(removeText), "Remove button OCR");
+
+        var slotBarText = Ocr("20261222-094203-475-agent_filter_applied.png", "bottomTabs");
+        Console.WriteLine($"      slot list bar text=\"{slotBarText}\"");
+        AssertTrue(EquipUiText.LooksLikeSlotListBar(slotBarText), $"slot list bar OCR '{slotBarText}' detected");
+        AssertTrue(!EquipUiText.LooksLikeBottomTabs(slotBarText), "slot list bar is not bottom tabs");
+
+        var tabsText = Ocr("20261222-074353-928-agent_equipment_screen.png", "bottomTabs");
+        Console.WriteLine($"      bottom tabs text=\"{tabsText}\"");
+        AssertTrue(EquipUiText.LooksLikeBottomTabs(tabsText), $"bottom tabs OCR '{tabsText}' detected");
+
+        var characterMenuCapture = "20261222-153000-000-character_menu.png";
+        if (File.Exists(Path.Combine(captures, characterMenuCapture)))
+        {
+            var menuText = OcrMany(characterMenuCapture, "characterMenuBase", "characterMenuSkills", "characterMenuEquipment");
+            Console.WriteLine($"      character menu buttons text=\"{menuText}\"");
+            AssertTrue(EquipUiText.LooksLikeCharacterMenu(menuText), $"character menu OCR '{menuText}' detected");
+            var menuTabs = Ocr(characterMenuCapture, "bottomTabs");
+            AssertTrue(!EquipUiText.LooksLikeBottomTabs(menuTabs), $"character menu tabs '{menuTabs}' are not bottom tabs");
+            AssertTrue(!EquipUiText.LooksLikeSlotListBar(menuTabs), $"character menu tabs '{menuTabs}' are not a slot list bar");
+            var menuButton = Ocr(characterMenuCapture, "equipActionButton");
+            AssertEqual(EquipActionButton.Unknown, EquipUiText.ParseActionButton(menuButton), $"character menu action button '{menuButton}'");
+            using var menuBitmap = new Bitmap(Path.Combine(captures, characterMenuCapture));
+            var headerCoords = profile.Rectangles["agentNameHeader"];
+            var headerRect = Rectangle.FromLTRB(headerCoords[0], headerCoords[1], headerCoords[2], headerCoords[3]);
+            var menuHeader = AgentNameRecognizer.Recognize(menuBitmap, headerRect, catalogs, recognizer);
+            AssertTrue(!menuHeader.Recognized, "character menu has no agent name header");
+        }
+        else
+        {
+            Console.WriteLine("      (skipped character menu capture OCR: capture missing)");
+        }
+
+        var inGameCapture = "20261222-153000-001-in_game_screen.png";
+        if (File.Exists(Path.Combine(captures, inGameCapture)))
+        {
+            var hints = OcrMany(inGameCapture, "worldCameraHint", "worldShortcutHint");
+            Console.WriteLine($"      in-game hints text=\"{hints}\"");
+            AssertTrue(EquipUiText.LooksLikeInGameScreen(hints), $"in-game hints OCR '{hints}' detected");
+            var notMenu = OcrMany(inGameCapture, "characterMenuBase", "characterMenuSkills", "characterMenuEquipment");
+            AssertTrue(!EquipUiText.LooksLikeCharacterMenu(notMenu), $"in-game screen buttons '{notMenu}' are not the character menu");
+            var notTabs = Ocr(inGameCapture, "bottomTabs");
+            AssertTrue(!EquipUiText.LooksLikeBottomTabs(notTabs) && !EquipUiText.LooksLikeSlotListBar(notTabs),
+                $"in-game screen tabs '{notTabs}' are not agent tabs");
+            using var gameBitmap = new Bitmap(Path.Combine(captures, inGameCapture));
+            var gameHeaderCoords = profile.Rectangles["agentNameHeader"];
+            var gameHeaderRect = Rectangle.FromLTRB(gameHeaderCoords[0], gameHeaderCoords[1], gameHeaderCoords[2], gameHeaderCoords[3]);
+            var gameHeader = AgentNameRecognizer.Recognize(gameBitmap, gameHeaderRect, catalogs, recognizer);
+            AssertTrue(!gameHeader.Recognized, $"in-game screen has no agent name header ('{gameHeader.RawText}')");
+        }
+        else
+        {
+            Console.WriteLine("      (skipped in-game capture OCR: capture missing)");
+        }
+    }
+
+    private static string RecognizeRawRect(Bitmap bitmap, ScanProfile profile, string rectKey, ZZZManager.Ocr.PaddleOcrRecognizer recognizer)
+    {
+        var coords = profile.Rectangles[rectKey];
+        var rect = Rectangle.FromLTRB(coords[0], coords[1], coords[2], coords[3]);
+        var pixel = FilterProbe.ScaleRect(profile, bitmap.Size, rect);
+        var results = recognizer.Recognize(bitmap, new[] { pixel });
+        return string.Join(" ", results.Select(r => r.Text?.Trim() ?? string.Empty).Where(t => t.Length > 0));
+    }
+
+    private sealed class FakeEquipmentSource : IEquipmentActionSource
+    {
+        public EquipTargetResult FindResult { get; set; } = EquipTargetResult.FoundResult();
+        public int FindCalls { get; private set; }
+        public string? LastFindAgent { get; private set; }
+        public int LastFindSlot { get; private set; }
+        public bool LastApplyFilter { get; private set; }
+        public bool ThrowCancelledOnFind { get; set; }
+        public EquipActionButton Button { get; set; } = EquipActionButton.Replace;
+        public bool Prompt { get; set; }
+        public bool PromptAfterClick { get; set; }
+        public EquipActionButton? ButtonAfterClick { get; set; }
+        public EquipActionButton? ButtonAfterUnequip { get; set; }
+        public bool ConfirmDismissesPrompt { get; set; } = true;
+        public int ButtonReads { get; private set; }
+        public int Clicks { get; private set; }
+        public EquipActionButton? LastClickedButton { get; private set; }
+        public int Confirms { get; private set; }
+        public int Clears { get; private set; }
+        public bool ClearResult { get; set; } = true;
+
+        public Task<EquipTargetResult> FindTargetAsync(string agentKey, int slotNumber, DiscDto target, bool applyFilter, CancellationToken cancellationToken)
+        {
+            FindCalls++;
+            LastFindAgent = agentKey;
+            LastFindSlot = slotNumber;
+            LastApplyFilter = applyFilter;
+            if (ThrowCancelledOnFind)
+            {
+                throw new OperationCanceledException();
+            }
+
+            return Task.FromResult(FindResult);
+        }
+
+        public Task<EquipActionButton> ReadActionButtonAsync(CancellationToken cancellationToken)
+        {
+            ButtonReads++;
+            return Task.FromResult(Button);
+        }
+
+        public Task ClickActionButtonAsync(CancellationToken cancellationToken)
+        {
+            Clicks++;
+            LastClickedButton = Button;
+            if (Button == EquipActionButton.Remove)
+            {
+                if (ButtonAfterUnequip is { } afterUnequip)
+                {
+                    Button = afterUnequip;
+                }
+            }
+            else if (PromptAfterClick)
+            {
+                Prompt = true;
+            }
+            else if (ButtonAfterClick is { } afterClick)
+            {
+                Button = afterClick;
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> IsOwnerSwitchPromptShownAsync(CancellationToken cancellationToken)
+        {
+            return Task.FromResult(Prompt);
+        }
+
+        public Task ConfirmOwnerSwitchAsync(CancellationToken cancellationToken)
+        {
+            Confirms++;
+            if (ConfirmDismissesPrompt)
+            {
+                Prompt = false;
+                if (ButtonAfterClick is { } afterClick)
+                {
+                    Button = afterClick;
+                }
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> ClearFilterAsync(CancellationToken cancellationToken)
+        {
+            Clears++;
+            return Task.FromResult(ClearResult);
+        }
+    }
+
+    private sealed class StubInstructionExecutor : IInstructionExecutor
+    {
+        public int Calls { get; private set; }
+
+        public Task<InstructionExecutionResult> ExecuteAsync(JobInstruction instruction, InstructionExecutionContext context, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult(InstructionExecutionResult.Success("stub"));
+        }
+    }
+
+    private static async Task TestEquipExecutor()
+    {
+        var disc = new DiscDto
+        {
+            Id = "eq1",
+            SetKey = "woodpecker_electro",
+            SlotKey = "4",
+            Rarity = "S",
+            Level = 15,
+            MainStatKey = "crit_rate_",
+            Substats = new List<DiscSubstatDto>(),
+        };
+
+        EquipmentActionExecutor MakeExecutor(FakeEquipmentSource source, bool useFilter = true)
+        {
+            return new EquipmentActionExecutor(source, (_, _) => Task.CompletedTask)
+            {
+                UseInGameFilters = useFilter,
+                ButtonTimeoutMs = 50,
+                InitialReadTimeoutMs = 40,
+                PromptTimeoutMs = 60,
+                PromptDismissTimeoutMs = 40,
+                PollIntervalMs = 1,
+            };
+        }
+
+        async Task<InstructionExecutionResult> Run(
+            EquipmentActionExecutor executor,
+            string targetLocation,
+            DiscDto dto,
+            bool dryRun = false)
+        {
+            return await executor.ExecuteAsync(
+                new JobInstruction("eq1", JobAction.Equip, dto, targetLocation),
+                new InstructionExecutionContext("job-eq", 0, 1, dryRun),
+                CancellationToken.None).ConfigureAwait(false);
+        }
+
+        // 1. Direct Equip/Replace without an owner-switch prompt.
+        var direct = new FakeEquipmentSource
+        {
+            Button = EquipActionButton.Replace,
+            PromptAfterClick = false,
+            ButtonAfterClick = EquipActionButton.Remove,
+        };
+        using (var executor = MakeExecutor(direct))
+        {
+            var result = await Run(executor, "alice", disc);
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "replace succeeds");
+            AssertContains(result.Message ?? "", "equipped", "replace message");
+            AssertEqual("alice", direct.LastFindAgent, "equip target agent");
+            AssertEqual(4, direct.LastFindSlot, "equip slot");
+            AssertTrue(direct.LastApplyFilter, "filter requested when enabled");
+            AssertEqual(1, direct.Clicks, "replace clicked once");
+            AssertEqual(EquipActionButton.Replace, direct.LastClickedButton, "clicked label recorded");
+            AssertEqual(0, direct.Confirms, "no confirm without prompt");
+            AssertEqual(1, direct.Clears, "filter cleared after success");
+        }
+
+        // 2. Equip with owner-switch prompt confirmed.
+        var prompt = new FakeEquipmentSource
+        {
+            Button = EquipActionButton.Equip,
+            PromptAfterClick = true,
+            ButtonAfterClick = EquipActionButton.Remove,
+        };
+        using (var executor = MakeExecutor(prompt))
+        {
+            var result = await Run(executor, "alice", disc);
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "owner switch confirmed succeeds");
+            AssertEqual(1, prompt.Confirms, "confirm clicked once");
+            AssertEqual(1, prompt.Clicks, "equip clicked once");
+            AssertContains(result.Message ?? "", "owner switch", "owner switch noted");
+        }
+
+        // 3. Already equipped -> Remove button -> already_correct, no click.
+        var already = new FakeEquipmentSource { Button = EquipActionButton.Remove };
+        using (var executor = MakeExecutor(already))
+        {
+            var result = await Run(executor, "alice", disc);
+            AssertEqual(InstructionOutcome.AlreadyCorrect, result.Outcome, "already equipped");
+            AssertEqual(0, already.Clicks, "already equipped clicks nothing");
+            AssertEqual(1, already.Clears, "filter still cleared");
+        }
+
+        // 4. Dry run verifies the button label but clicks nothing and does not filter.
+        var dry = new FakeEquipmentSource { Button = EquipActionButton.Replace, ButtonAfterClick = EquipActionButton.Remove };
+        using (var executor = MakeExecutor(dry))
+        {
+            var result = await Run(executor, "alice", disc, dryRun: true);
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "dry run is verify-only");
+            AssertContains(result.Message ?? "", "Dry run", "dry run prefix");
+            AssertContains(result.Message ?? "", "Replace", "dry run button hint");
+            AssertTrue(!dry.LastApplyFilter, "dry run does not apply filter");
+            AssertEqual(0, dry.Clicks, "dry run clicks nothing");
+            AssertEqual(0, dry.Clears, "dry run does not clear filter");
+        }
+
+        // 5. Unequip (empty target location) uses the disc's owner and Remove -> Equip.
+        var unequipDisc = new DiscDto
+        {
+            Id = "eq2",
+            SetKey = disc.SetKey,
+            SlotKey = "4",
+            Rarity = disc.Rarity,
+            Level = disc.Level,
+            MainStatKey = disc.MainStatKey,
+            Substats = new List<DiscSubstatDto>(),
+            Location = "alice",
+        };
+        var unequip = new FakeEquipmentSource
+        {
+            Button = EquipActionButton.Remove,
+            ButtonAfterUnequip = EquipActionButton.Equip,
+        };
+        using (var executor = MakeExecutor(unequip))
+        {
+            var result = await Run(executor, string.Empty, unequipDisc);
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "unequip succeeds");
+            AssertContains(result.Message ?? "", "unequipped", "unequip message");
+            AssertEqual("alice", unequip.LastFindAgent, "unequip uses disc owner");
+            AssertEqual(1, unequip.Clicks, "Remove clicked once");
+            AssertEqual(EquipActionButton.Remove, unequip.LastClickedButton, "unequip clicked Remove");
+        }
+
+        // 6. Unequip when the disc is not equipped -> already_correct.
+        var notEquipped = new FakeEquipmentSource { Button = EquipActionButton.Equip };
+        using (var executor = MakeExecutor(notEquipped))
+        {
+            var result = await Run(executor, string.Empty, unequipDisc);
+            AssertEqual(InstructionOutcome.AlreadyCorrect, result.Outcome, "unequip not equipped is already correct");
+            AssertEqual(0, notEquipped.Clicks, "not equipped clicks nothing");
+        }
+
+        // 7. Unequip without an owner location fails closed.
+        var noOwner = new DiscDto { Id = "eq3", SetKey = disc.SetKey, SlotKey = "4", Rarity = "S", Level = 15, MainStatKey = disc.MainStatKey, Substats = new List<DiscSubstatDto>(), Location = "" };
+        var noOwnerSource = new FakeEquipmentSource();
+        using (var executor = MakeExecutor(noOwnerSource))
+        {
+            var result = await Run(executor, string.Empty, noOwner);
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "unequip without owner is ui_error");
+            AssertEqual(0, noOwnerSource.FindCalls, "unequip without owner touches nothing");
+        }
+
+        // 8. Target not found.
+        var notFoundSource = new FakeEquipmentSource { FindResult = EquipTargetResult.NotFound("not in list") };
+        using (var executor = MakeExecutor(notFoundSource))
+        {
+            var result = await Run(executor, "alice", disc);
+            AssertEqual(InstructionOutcome.NotFound, result.Outcome, "not found");
+            AssertEqual(0, notFoundSource.Clicks, "not found clicks nothing");
+        }
+
+        // 9. Unreadable action button -> ocr_error.
+        var unreadable = new FakeEquipmentSource { Button = EquipActionButton.Unknown };
+        using (var executor = MakeExecutor(unreadable))
+        {
+            var result = await Run(executor, "alice", disc);
+            AssertEqual(InstructionOutcome.OcrError, result.Outcome, "unreadable button is ocr_error");
+            AssertEqual(0, unreadable.Clicks, "unreadable button clicks nothing");
+        }
+
+        // 10. Equip click does not turn into Remove and no prompt appears -> ui_error.
+        var noChange = new FakeEquipmentSource { Button = EquipActionButton.Equip, ButtonAfterClick = EquipActionButton.Equip };
+        using (var executor = MakeExecutor(noChange))
+        {
+            var result = await Run(executor, "alice", disc);
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "unverified equip is ui_error");
+            AssertContains(result.Message ?? "", "could not be verified", "unverified equip message");
+            AssertEqual(1, noChange.Clicks, "equip clicked once before failing");
+        }
+
+        // 11. Owner-switch prompt does not close after Confirm -> ui_error.
+        var stuckPrompt = new FakeEquipmentSource { Button = EquipActionButton.Equip, PromptAfterClick = true, ConfirmDismissesPrompt = false };
+        using (var executor = MakeExecutor(stuckPrompt))
+        {
+            var result = await Run(executor, "alice", disc);
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "stuck prompt is ui_error");
+            AssertContains(result.Message ?? "", "did not close", "stuck prompt message");
+            AssertEqual(1, stuckPrompt.Confirms, "confirm clicked once");
+        }
+
+        // 12. Owner-switch prompt closes but the button never becomes Remove -> ui_error.
+        var noRemove = new FakeEquipmentSource { Button = EquipActionButton.Equip, PromptAfterClick = true };
+        using (var executor = MakeExecutor(noRemove))
+        {
+            var result = await Run(executor, "alice", disc);
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "missing Remove after switch is ui_error");
+            AssertContains(result.Message ?? "", "after the owner switch", "post-switch message");
+            AssertEqual(1, noRemove.Confirms, "confirm clicked once");
+        }
+
+        // 13. Unequip click does not turn into Equip -> ui_error.
+        var removeStuck = new FakeEquipmentSource { Button = EquipActionButton.Remove };
+        using (var executor = MakeExecutor(removeStuck))
+        {
+            var result = await Run(executor, string.Empty, unequipDisc);
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "unverified unequip is ui_error");
+            AssertContains(result.Message ?? "", "instead of Equip", "unequip verification message");
+            AssertEqual(1, removeStuck.Clicks, "Remove clicked once before failing");
+        }
+
+        // 14. With filters disabled the executor does not request or clear the filter.
+        var noFilter = new FakeEquipmentSource { Button = EquipActionButton.Replace, ButtonAfterClick = EquipActionButton.Remove };
+        using (var executor = MakeExecutor(noFilter, useFilter: false))
+        {
+            var result = await Run(executor, "alice", disc);
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "no-filter equip succeeds");
+            AssertTrue(!noFilter.LastApplyFilter, "filter not requested when disabled");
+            AssertEqual(0, noFilter.Clears, "filter not cleared when disabled");
+        }
+
+        // 15. Cancellation propagates and still attempts filter cleanup.
+        var cancelled = new FakeEquipmentSource { ThrowCancelledOnFind = true };
+        using (var executor = MakeExecutor(cancelled))
+        {
+            var threw = false;
+            try
+            {
+                await Run(executor, "alice", disc);
+            }
+            catch (OperationCanceledException)
+            {
+                threw = true;
+            }
+
+            AssertTrue(threw, "cancellation propagates");
+            AssertEqual(1, cancelled.Clears, "filter cleanup attempted on cancellation");
+            AssertEqual(0, cancelled.Clicks, "cancellation clicks nothing");
+        }
+
+        // 16. Composite executor routes Equip to the equip executor and other actions to warehouse.
+        var warehouseStub = new StubInstructionExecutor();
+        var equipmentStub = new StubInstructionExecutor();
+        var composite = new ManagerInstructionExecutor(warehouseStub, equipmentStub);
+        await composite.ExecuteAsync(
+            new JobInstruction("c1", JobAction.Equip, disc, "alice"),
+            new InstructionExecutionContext("job-c", 0, 1, false),
+            CancellationToken.None).ConfigureAwait(false);
+        AssertEqual(1, equipmentStub.Calls, "Equip routed to the equipment executor");
+        AssertEqual(0, warehouseStub.Calls, "Equip not routed to the warehouse executor");
+        await composite.ExecuteAsync(
+            new JobInstruction("c2", JobAction.Lock, disc, string.Empty),
+            new InstructionExecutionContext("job-c", 0, 1, false),
+            CancellationToken.None).ConfigureAwait(false);
+        AssertEqual(1, warehouseStub.Calls, "Lock routed to the warehouse executor");
+        AssertEqual(1, equipmentStub.Calls, "Lock not routed to the equipment executor");
     }
 
     private static async Task TestEquipAndDismantle()

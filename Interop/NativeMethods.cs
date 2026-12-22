@@ -48,6 +48,88 @@ internal static class NativeMethods
     public static extern bool SetForegroundWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, [MarshalAs(UnmanagedType.Bool)] bool fAttach);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetFocus(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsIconic(IntPtr hWnd);
+
+    private const byte VkMenu = 0x12;
+
+    /// <summary>
+    /// Brings the window to the foreground even when another app (for example a browser)
+    /// currently owns the foreground. Windows blocks a bare SetForegroundWindow from a
+    /// background process, so this attaches to the foreground thread and taps Alt to release
+    /// the foreground lock before retrying.
+    /// </summary>
+    public static bool ForceForegroundWindow(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        if (IsIconic(hWnd))
+        {
+            ShowWindow(hWnd, SwRestore);
+        }
+
+        if (GetForegroundWindow() == hWnd)
+        {
+            return true;
+        }
+
+        var foreground = GetForegroundWindow();
+        var foregroundThread = foreground == IntPtr.Zero ? 0u : GetWindowThreadProcessId(foreground, out _);
+        var currentThread = GetCurrentThreadId();
+        var attached = foregroundThread != 0 && foregroundThread != currentThread
+            && AttachThreadInput(currentThread, foregroundThread, true);
+        try
+        {
+            BringWindowToTop(hWnd);
+            SetForegroundWindow(hWnd);
+            SetFocus(hWnd);
+        }
+        finally
+        {
+            if (attached)
+            {
+                AttachThreadInput(currentThread, foregroundThread, false);
+            }
+        }
+
+        if (GetForegroundWindow() == hWnd)
+        {
+            return true;
+        }
+
+        // Foreground lock: a synthetic Alt key press lets this process take the foreground.
+        keybd_event(VkMenu, 0, 0, UIntPtr.Zero);
+        keybd_event(VkMenu, 0, KeyEventFKeyUp, UIntPtr.Zero);
+        ShowWindow(hWnd, SwRestore);
+        BringWindowToTop(hWnd);
+        SetForegroundWindow(hWnd);
+        return GetForegroundWindow() == hWnd;
+    }
+
+    [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool GetClientRect(IntPtr hWnd, out NativeRect lpRect);
 
