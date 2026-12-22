@@ -93,6 +93,12 @@ game text in English). These drive the layout profile and the later scan/executo
 - The agent slot-list filter drawer has the same Filter Sets dialog but no partition section:
   only the set portion is applied (the clicked loadout slot already limits the list). Its funnel
   button sits at the top-left (`[207,46]`, active probe `[187,25,229,68]`).
+- After a game update the Filter Sets tiles show a count badge and the set names moved up by
+  about 13 px inside the tile (`nameRectOffset` changed from `[5,104,145,141]` to
+  `[5,91,145,126]`). The name area holds up to two lines; single-line names sit between them.
+  Old captures use the old offset. If the OCR text is only one line (for example `Melody` or
+  `Blade Song`), the matcher resolves a unique partial name; ambiguous pieces like `Electro`
+  fail closed. The dialog page log shows unmatched cells as `?<raw OCR text>`.
 - Set tiles use two-line grey set names; `FilterProbe.FindTextLineBands` splits them into single
   OCR lines before matching names to the catalog (all 12 tile names in the capture resolve, and
   the drawer row `Monument of the Star - DEF× 17` resolves to `MonumentOfTheStar`).
@@ -105,7 +111,8 @@ game text in English). These drive the layout profile and the later scan/executo
 - The filter UI reacts slowly: clicks need a settle delay (600 ms for drawer/button clicks,
   700 ms before and after each set-tile click, 120 ms between wheel notches).
 - Live `--filter-test` and the GUI **Test filter** button passed for warehouse and agent
-  (apply, verify, reset, empty verified) on 2026-12-22.
+  (apply, verify, reset, empty verified) on 2026-12-22. The live `--all-sets` test (all 32
+  catalog sets across every dialog page) passed after the `nameRectOffset` update.
 
 ## Disc states and key hints
 

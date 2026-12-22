@@ -1018,6 +1018,9 @@ internal static class Program
 
         var profile = ScanProfileFile.Load().ResolveRequired("warehouse-en-1920x1080");
         var dialog = profile.Filter!.SetDialog;
+        // This capture predates the tile layout change (count badges, names moved up), so this
+        // test keeps the old name offset while the profile uses the current one.
+        var nameOffset = new[] { 5, 104, 145, 141 };
         using var recognizer = new ZZZManager.Ocr.PaddleOcrRecognizer(model, dict, intraOpThreads: 1);
         using var bitmap = new Bitmap(capture);
         var found = new List<string>();
@@ -1028,10 +1031,10 @@ internal static class Program
                 var left = dialog.FirstCellCenter[0] - dialog.CellWidth / 2 + (column * dialog.ColumnPitch);
                 var top = dialog.FirstCellCenter[1] - dialog.CellHeight / 2 + (row * dialog.RowPitch);
                 var nameRect = new Rectangle(
-                    left + dialog.NameRectOffset[0],
-                    top + dialog.NameRectOffset[1],
-                    dialog.NameRectOffset[2] - dialog.NameRectOffset[0],
-                    dialog.NameRectOffset[3] - dialog.NameRectOffset[1]);
+                    left + nameOffset[0],
+                    top + nameOffset[1],
+                    nameOffset[2] - nameOffset[0],
+                    nameOffset[3] - nameOffset[1]);
                 var bands = FilterProbe.FindTextLineBands(bitmap, profile, nameRect);
                 var pixelRects = bands.Select(rect => FilterProbe.ScaleRect(profile, bitmap.Size, rect)).ToArray();
                 var results = pixelRects.Length == 0
@@ -2057,6 +2060,10 @@ internal static class Program
         AssertEqual("WoodpeckerElectro", DriveDiscFilterMatcher.MatchSetName(catalogs, "Woodpecker Electro"), "display name match");
         AssertEqual("MonumentOfTheStar", DriveDiscFilterMatcher.MatchSetName(catalogs, "Monument of the Star - DEF×17"), "drawer row match");
         AssertEqual<string?>(null, DriveDiscFilterMatcher.MatchSetName(catalogs, "No Such Set"), "unknown name");
+        AssertEqual("KingOfTheSummit", DriveDiscFilterMatcher.MatchSetName(catalogs, "Summit"), "partial single line name");
+        AssertEqual("PhaethonsMelody", DriveDiscFilterMatcher.MatchSetName(catalogs, "Melody"), "partial apostrophe name");
+        AssertEqual("BranchBladeSong", DriveDiscFilterMatcher.MatchSetName(catalogs, "Blade Song"), "partial ampersand name");
+        AssertEqual<string?>(null, DriveDiscFilterMatcher.MatchSetName(catalogs, "Electro"), "ambiguous partial name fails closed");
     }
 
     private static void TestFilteredWalk()
@@ -2233,7 +2240,9 @@ internal static class Program
                 }
             }
 
-            for (var index = 0; index < SelectedSets.Count; index++)
+            // The drawer sits behind the Filter Sets dialog, so its selected rows are hidden
+            // while the dialog is open and must not cover dialog tile marks.
+            for (var index = 0; index < SelectedSets.Count && !DialogOpen; index++)
             {
                 var rows = Drawer.SetSelectedRowsRect;
                 var top = rows[1] + (index * Drawer.SelectedRowPitch);
@@ -2556,6 +2565,23 @@ internal static class Program
         AssertTrue(await controller.ResetAsync(FilterContext.Warehouse, CancellationToken.None), "reset verifies empty");
         AssertTrue(!device.Applied && device.SelectedSets.Count == 0 && device.SelectedPartitions.Count == 0, "reset clears partitions and sets");
         AssertTrue(!device.DrawerOpen && !device.DialogOpen, "drawer closed after reset");
+
+        // All catalog sets (all-sets test): select every set across all dialog pages.
+        var allDevice = new FakeFilterDevice(FilterContext.Agent, warehouse, agent, catalogs);
+        var allController = new DriveDiscFilterController(allDevice, warehouse, agent, catalogs, delay: NoDelay)
+        {
+            SkipSelectedRowVerification = true,
+        };
+        var allKeys = catalogs.DiscSetNames.Keys.OrderBy(key => key, StringComparer.Ordinal).ToList();
+        var allApplied = await allController.ApplyAsync(FilterContext.Agent, allKeys, Array.Empty<int>(), CancellationToken.None);
+        AssertTrue(allApplied.Applied, $"all-sets filter applies: {allApplied.Message}");
+        AssertEqual(allKeys.Count, allDevice.SelectedSets.Count, "all catalog sets selected");
+        AssertEqual(
+            string.Join(",", allKeys),
+            string.Join(",", allDevice.SelectedSets.OrderBy(key => key, StringComparer.Ordinal)),
+            "selected sets equal the catalog");
+        AssertTrue(await allController.ResetAsync(FilterContext.Agent, CancellationToken.None), "all-sets reset verifies empty");
+        AssertEqual(0, allDevice.SelectedSets.Count, "all-sets reset clears every set");
 
         // Agent: set portion only, no partition clicks.
         var agentDevice = new FakeFilterDevice(FilterContext.Agent, warehouse, agent, catalogs);

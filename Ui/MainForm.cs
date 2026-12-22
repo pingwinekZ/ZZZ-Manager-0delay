@@ -96,6 +96,7 @@ public sealed class MainForm : Form
     private readonly ComboBox _filterContextCombo = new();
     private readonly TextBox _filterSetsBox = new();
     private readonly TextBox _filterPartitionsBox = new();
+    private readonly CheckBox _filterAllSetsCheck = new();
     private readonly CheckBox _filterTestDryRunCheck = new();
     private readonly Button _filterTestButton = new();
     private readonly Label _filterTestStatusLabel = new();
@@ -2296,6 +2297,12 @@ public sealed class MainForm : Form
         _filterSetsBox.Margin = new Padding(1, 3, 8, 3);
         row.Controls.Add(_filterSetsBox);
 
+        _filterAllSetsCheck.Text = "All sets (try every catalog set)";
+        _filterAllSetsCheck.AutoSize = true;
+        _filterAllSetsCheck.Margin = new Padding(3, 6, 8, 3);
+        _filterAllSetsCheck.CheckedChanged += (_, _) => UpdateFilterTestInputs();
+        row.Controls.Add(_filterAllSetsCheck);
+
         row.Controls.Add(MakeLabel("Partitions:"));
         _filterPartitionsBox.PlaceholderText = "e.g. 1,2 (0-5, warehouse only)";
         _filterPartitionsBox.Width = 160;
@@ -2327,7 +2334,9 @@ public sealed class MainForm : Form
             ForeColor = Color.DimGray,
             Margin = new Padding(3, 4, 3, 0),
             Text = "Live test applies the given sets and partitions, verifies the filter, then resets and verifies the empty " +
-                "filter state. Leave Sets and Partitions empty to only reset and verify the empty filter. The agent context " +
+                "filter state. Leave Sets and Partitions empty to only reset and verify the empty filter. Tick All sets to " +
+                "select every catalog set and check that all dialog pages can be read (the drawer set-row check is " +
+                "skipped; the test stops at the first tile that does not show the selected check mark). The agent context " +
                 "ignores partitions. The game must show the Drive Disc storage (warehouse) or the agent equipment list " +
                 "(agent) at 1920x1080 English. The test always tries to leave the game unfiltered."
         };
@@ -2346,6 +2355,7 @@ public sealed class MainForm : Form
         }
 
         var isWarehouse = _filterContextCombo.SelectedIndex == 0;
+        _filterSetsBox.Enabled = !_filterAllSetsCheck.Checked;
         _filterPartitionsBox.Enabled = isWarehouse;
         if (!isWarehouse)
         {
@@ -2642,6 +2652,8 @@ public sealed class MainForm : Form
         _scanVerifyButton.Enabled = !_verifyScanRunning && !_filterTestRunning && !_jobEngine.IsBusy;
         _filterTestButton.Enabled = !_filterTestRunning && !_verifyScanRunning && !_jobEngine.IsBusy;
         _filterContextCombo.Enabled = !_filterTestRunning;
+        _filterAllSetsCheck.Enabled = !_filterTestRunning;
+        _filterSetsBox.Enabled = !_filterTestRunning && !_filterAllSetsCheck.Checked;
         _filterTestDryRunCheck.Enabled = !_filterTestRunning;
     }
 
@@ -2655,7 +2667,10 @@ public sealed class MainForm : Form
         var isAgent = _filterContextCombo.SelectedIndex == 1;
         var contextText = isAgent ? "agent" : "warehouse";
         var context = isAgent ? FilterContext.Agent : FilterContext.Warehouse;
-        var sets = SplitFilterList(_filterSetsBox.Text);
+        var allSets = _filterAllSetsCheck.Checked;
+        var sets = allSets
+            ? _catalogs.DiscSetNames.Keys.OrderBy(key => key, StringComparer.Ordinal).ToList()
+            : SplitFilterList(_filterSetsBox.Text);
         var partitions = new List<int>();
         if (!isAgent)
         {
@@ -2676,7 +2691,7 @@ public sealed class MainForm : Form
         if (_filterTestDryRunCheck.Checked)
         {
             var maxSelectedSets = _profile.Filter?.MaxSelectedSets ?? DriveDiscFilterPlanner.DefaultMaxSelectedSets;
-            var setsPlan = DriveDiscFilterPlanner.NormalizeSets(sets, maxSelectedSets);
+            var setsPlan = allSets ? sets.ToArray() : DriveDiscFilterPlanner.NormalizeSets(sets, maxSelectedSets);
             var planText =
                 $"context={contextText}\n" +
                 $"sets={string.Join(",", setsPlan)}\n" +
@@ -2718,7 +2733,10 @@ public sealed class MainForm : Form
                 window.BringToFront();
 
                 var device = new GameFilterDevice(window, activeProfile, recognizer);
-                var controller = new DriveDiscFilterController(device, warehouseProfile, agentProfile, _catalogs, AppendManagerLog);
+                var controller = new DriveDiscFilterController(device, warehouseProfile, agentProfile, _catalogs, AppendManagerLog)
+                {
+                    SkipSelectedRowVerification = allSets,
+                };
                 if (sets.Count == 0 && partitions.Count == 0)
                 {
                     var cleared = await controller.ResetAsync(context, CancellationToken.None).ConfigureAwait(false);

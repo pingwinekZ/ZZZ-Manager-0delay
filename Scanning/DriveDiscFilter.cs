@@ -200,7 +200,36 @@ public static class DriveDiscFilterMatcher
             }
         }
 
-        return bestKey;
+        if (bestKey is not null)
+        {
+            return bestKey;
+        }
+
+        // OCR can read only one line of a two-line tile name (e.g. "Melody" or "Blade Song").
+        // A unique normalized containment resolves it; ambiguous pieces such as "Electro" fail closed.
+        var normalized = DiscPanelText.NameKey(trimmed);
+        if (normalized.Length >= 4)
+        {
+            string? partialKey = null;
+            var partialCount = 0;
+            foreach (var (setKey, label) in catalogs.DiscSetNames)
+            {
+                var normalizedLabel = DiscPanelText.NameKey(label);
+                if (normalizedLabel.Length > normalized.Length
+                    && normalizedLabel.Contains(normalized, StringComparison.Ordinal))
+                {
+                    partialKey = setKey;
+                    partialCount++;
+                }
+            }
+
+            if (partialCount == 1)
+            {
+                return partialKey;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>Returns the catalog key for a requested set key (case-insensitive), or null when unknown.</summary>

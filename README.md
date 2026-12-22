@@ -176,10 +176,11 @@ ZZZManager.exe --scan-verify [--process name] [--backend gdi|dxgi] [--profile na
                                                         Walk the open Drive Disc storage (verify only).
                                                         --filter-set/--filter-slot filter first (cleared
                                                         afterwards); --dry-run skips filtering.
-ZZZManager.exe --filter-test [--context warehouse|agent] [--sets key,key] [--partitions 0-5,0-5]
+ZZZManager.exe --filter-test [--context warehouse|agent] [--sets key,key | --all-sets] [--partitions 0-5,0-5]
                [--profile name] [--process name] [--backend gdi|dxgi] [--no-front] [--dry-run]
                                                         Apply a filter, verify it, then reset and verify
                                                         the empty filter state (--dry-run only prints).
+                                                        --all-sets tries every catalog set (all dialog pages).
 ZZZManager.exe --equip-recognize ... [--filter]           Agent recognition; --filter uses the set filter.
 ```
 

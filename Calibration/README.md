@@ -46,6 +46,9 @@ to apply, verify, reset and verify the empty state:
   applies the filter, verifies it, then resets and verifies the empty filter state.
 - `ZZZManager.exe --filter-test --context agent --sets WoodpeckerElectro` tests the agent drawer
   (set portion only).
+- `ZZZManager.exe --filter-test --context agent --all-sets` selects every catalog set to check that
+  all dialog pages and set names can be read (the drawer set-row check is skipped). The GUI has an
+  **All sets (try every catalog set)** checkbox for the same test.
 - `ZZZManager.exe --scan-verify --filter-set WoodpeckerElectro --filter-slot 4` scans the filtered
   warehouse list, then resets the filter. `--scan-verify --dry-run --filter-set ...` skips filtering.
 - `ZZZManager.exe --equip-recognize ... --filter` applies the target set filter in the agent slot

@@ -49,6 +49,13 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
         _delay = delay ?? Task.Delay;
     }
 
+    /// <summary>
+    /// Test-only switch: skip the drawer selected-set row check. The all-sets test selects every
+    /// catalog set, and the rows can extend past the visible drawer. The active filter indicator
+    /// and the tile check marks are still verified.
+    /// </summary>
+    public bool SkipSelectedRowVerification { get; set; }
+
     public async Task<FilterApplyResult> ApplyAsync(
         FilterContext context,
         IReadOnlyCollection<string> sets,
@@ -226,10 +233,17 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
                 return "Filter drawer is not open after confirming the sets.";
             }
 
-            var verifyError = VerifySelectedSetRows(profile, requestedSets);
-            if (verifyError is not null)
+            if (SkipSelectedRowVerification)
             {
-                return verifyError;
+                Log($"Skipped selected-set row verification for {requestedSets.Length} set(s).");
+            }
+            else
+            {
+                var verifyError = VerifySelectedSetRows(profile, requestedSets);
+                if (verifyError is not null)
+                {
+                    return verifyError;
+                }
             }
         }
 
@@ -376,7 +390,7 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
             page++;
             var pageNames = tiles.Count == 0
                 ? "(no set names read)"
-                : string.Join(", ", tiles.Select(tile => tile.SetKey));
+                : string.Join(", ", tiles.Select(tile => tile.SetKey ?? $"?{tile.RawText}"));
             Log($"Filter Sets dialog page {page}: {pageNames}");
 
             foreach (var tile in tiles)
@@ -578,8 +592,9 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
                 var texts = _device.Recognize(frame, regions);
                 var raw = string.Join(" ", texts.Where(text => !string.IsNullOrWhiteSpace(text))).Trim();
                 var key = DriveDiscFilterMatcher.MatchSetName(_catalogs, raw);
-                if (key is not null)
+                if (key is not null || raw.Length > 0)
                 {
+                    // Unmatched cells stay in the list (key null) so the page log shows their raw OCR text.
                     tiles.Add(new VisibleTile(row, column, topLeft, key, raw));
                 }
             }

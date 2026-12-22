@@ -85,10 +85,11 @@ internal static class Program
                                      [--profile <name>] [--process <name>] [--filter]
                                      Recognition-only /equip scan: open Equipment tab, select slot, page disc list, match target fingerprint.
                                      --filter applies the target set filter in the slot list (cleared afterwards).
-              ZZZManager.exe --filter-test [--context warehouse|agent] [--sets <key,key>] [--partitions <n,n>]
+              ZZZManager.exe --filter-test [--context warehouse|agent] [--sets <key,key> | --all-sets] [--partitions <n,n>]
                               [--profile <name>] [--process <name>] [--backend gdi|dxgi] [--no-front] [--dry-run]
                                     Exercise the in-game Drive Disc filter: apply the given sets/partitions, verify,
                                     then reset and verify the empty filter state. --dry-run prints the request only.
+                                    --all-sets tries every set in the catalog (reads all dialog pages).
               ZZZManager.exe --scan-verify [--process <name>] [--backend gdi|dxgi]
                               [--profile <name>] [--json] [--filter-set <key,key>] [--filter-slot <1-6,1-6>]
                                     Walk the open Drive Disc storage (verify only; no action keys).
@@ -543,6 +544,12 @@ internal static class Program
         var warehouseProfile = profiles.ResolveRequired(ReadOption(args, "--profile") ?? ScanOptions.DefaultProfileName);
         var agentProfile = profiles.Find("agent-en-1920x1080") ?? warehouseProfile;
         var catalogs = GameCatalogs.LoadDefault();
+        var allSets = HasFlag(args, "--all-sets");
+        if (allSets)
+        {
+            sets = catalogs.DiscSetNames.Keys.OrderBy(key => key, StringComparer.Ordinal).ToList();
+        }
+
         var activeProfile = context == FilterContext.Agent ? agentProfile : warehouseProfile;
         if (context == FilterContext.Agent)
         {
@@ -551,7 +558,7 @@ internal static class Program
 
         if (HasFlag(args, "--dry-run"))
         {
-            var setsPlan = DriveDiscFilterPlanner.NormalizeSets(sets, 32);
+            var setsPlan = allSets ? sets.ToArray() : DriveDiscFilterPlanner.NormalizeSets(sets, 32);
             Console.WriteLine($"context={context}");
             Console.WriteLine($"plan=filter-test");
             Console.WriteLine($"sets={string.Join(",", setsPlan)}");
@@ -577,7 +584,10 @@ internal static class Program
         }
 
         var device = new GameFilterDevice(window, activeProfile, recognizer);
-        var controller = new DriveDiscFilterController(device, warehouseProfile, agentProfile, catalogs, log);
+        var controller = new DriveDiscFilterController(device, warehouseProfile, agentProfile, catalogs, log)
+        {
+            SkipSelectedRowVerification = allSets,
+        };
         var apply = Task.Run(async () =>
         {
             FilterApplyResult result;

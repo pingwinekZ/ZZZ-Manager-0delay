@@ -151,7 +151,7 @@
           "cellHeight": 141,
           "columnPitch": 163,
           "rowPitch": 150,
-          "nameRectOffset": [ 5, 104, 145, 141 ],
+          "nameRectOffset": [ 5, 91, 145, 126 ],
           "selectedMarkRectOffset": [ 114, -4, 160, 36 ],
           "selectedMarkColor": [ 255, 254, 222, 0 ]
         },
@@ -345,7 +345,7 @@
           "cellHeight": 141,
           "columnPitch": 163,
           "rowPitch": 150,
-          "nameRectOffset": [ 5, 104, 145, 141 ],
+          "nameRectOffset": [ 5, 91, 145, 126 ],
           "selectedMarkRectOffset": [ 114, -4, 160, 36 ],
           "selectedMarkColor": [ 255, 254, 222, 0 ]
         },
