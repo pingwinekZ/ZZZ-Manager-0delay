@@ -1,0 +1,253 @@
+using System.Drawing;
+using ZZZManager.Calibration;
+using ZZZManager.Core;
+using ZZZManager.Ocr;
+
+namespace ZZZManager.Scanning;
+
+/// <summary>Outcome of an /equip recognition scan (dry-run safe, no equip actions).</summary>
+public enum EquipRecognitionResult
+{
+    None,
+    Found,
+    NotFound,
+    OcrError,
+    UiError,
+}
+
+/// <summary>Result of scanning the Equipment tab for a target disc.</summary>
+public sealed record EquipRecognitionReport(
+    EquipRecognitionResult Result,
+    string? Message,
+    ObservedDisc? Disc)
+{
+    public bool Found => Result == EquipRecognitionResult.Found;
+}
+
+/// <summary>
+/// Verify-only Equipment tab scanner (M4 recognition). Navigates Details → Equipment, selects a
+/// slot, pages the slot's disc list, reads each disc's detail panel via <see
+/// cref="DiscPanelInterpreter"/>, and matches against a target <see cref="DiscDto"/> fingerprint.
+/// No equip/unequip/replace actions are performed; fail closed on any unreadable panel or UI
+/// change it cannot explain.
+/// </summary>
+public sealed class EquipmentScanner
+{
+    private const int MaxPages = 100;
+
+    private readonly GameWindow _window;
+    private readonly ScanProfile _profile;
+    private readonly GameCatalogs _catalogs;
+    private readonly PaddleOcrRecognizer _recognizer;
+    private readonly Action<string>? _log;
+
+    public EquipmentScanner(
+        GameWindow window,
+        ScanProfile profile,
+        GameCatalogs catalogs,
+        PaddleOcrRecognizer recognizer,
+        Action<string>? log = null)
+    {
+        _window = window;
+        _profile = profile;
+        _catalogs = catalogs;
+        _recognizer = recognizer;
+        _log = log;
+    }
+
+    public async Task<EquipRecognitionReport> ScanForDiscAsync(
+        string agentKey,
+        DiscDto target,
+        int slotNumber,
+        CancellationToken cancellationToken)
+    {
+        _log?.Invoke($"equip-recognize: agent={agentKey} slot={slotNumber} target={target.SetKey}[{target.SlotKey}] {target.Rarity} Lv.{target.Level} {target.MainStatKey}");
+
+        // 1. Confirm we are on the expected agent by OCR'ing the name header.
+        using var frame0 = _window.CaptureFrame(_window.ClientScreenRect);
+        using var bitmap0 = frame0.ToBitmap();
+        var headerRect = ScaleRectangle(_profile.Rectangle("agentNameHeader"), bitmap0.Size);
+        var nameResult = AgentNameRecognizer.Recognize(bitmap0, headerRect, _catalogs, _recognizer);
+        if (!nameResult.Recognized)
+        {
+            return new EquipRecognitionReport(EquipRecognitionResult.UiError,
+                $"agent name not readable on current screen: {nameResult.Problem}", null);
+        }
+        if (!string.Equals(nameResult.AgentKey, agentKey, StringComparison.OrdinalIgnoreCase))
+        {
+            return new EquipRecognitionReport(EquipRecognitionResult.UiError,
+                $"expected agent {agentKey}, screen shows {nameResult.AgentKey}", null);
+        }
+
+        // 2. Open the Equipment tab.
+        if (!_profile.Points.TryGetValue("equipmentTab", out var tabPoint) || tabPoint.Length != 2)
+        {
+            return new EquipRecognitionReport(EquipRecognitionResult.UiError,
+                "profile is missing equipmentTab point", null);
+        }
+        _log?.Invoke("equip-recognize: clicking Equipment tab");
+        var tabChanged = await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
+            _window, _profile, ToScreenPoint(tabPoint), UiPanelWaits.EquipmentTabProbe, cancellationToken);
+        if (!tabChanged)
+        {
+            return new EquipRecognitionReport(EquipRecognitionResult.UiError,
+                "Equipment tab did not open (panel did not change)", null);
+        }
+
+        // 3. Select the target slot. Entering the Equipment tab does not show the disc list by
+        //    itself: a disc slot must be clicked first to open the list on the left.
+        var slotKey = $"discSlot{slotNumber}";
+        if (!_profile.Points.TryGetValue(slotKey, out var slotPoint) || slotPoint.Length != 2)
+        {
+            return new EquipRecognitionReport(EquipRecognitionResult.UiError,
+                $"profile is missing {slotKey} point", null);
+        }
+        if (!_profile.Rectangles.TryGetValue("discGridRect", out var gridCoords) || gridCoords.Length != 4)
+        {
+            return new EquipRecognitionReport(EquipRecognitionResult.UiError,
+                "profile is missing discGridRect rectangle", null);
+        }
+        var gridProbe = Rectangle.FromLTRB(gridCoords[0], gridCoords[1], gridCoords[2], gridCoords[3]);
+        var listOpened = false;
+        for (var attempt = 0; attempt < 2 && !listOpened; attempt++)
+        {
+            if (attempt > 0)
+            {
+                _log?.Invoke($"equip-recognize: slot {slotNumber} disc list still closed, retrying slot click");
+                await Task.Delay(300, cancellationToken).ConfigureAwait(false);
+            }
+
+            _log?.Invoke($"equip-recognize: clicking slot {slotNumber}");
+            listOpened = await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
+                _window, _profile, ToScreenPoint(slotPoint), gridProbe, cancellationToken);
+        }
+        if (!listOpened)
+        {
+            return new EquipRecognitionReport(EquipRecognitionResult.UiError,
+                $"slot {slotNumber} disc list did not open", null);
+        }
+        _log?.Invoke($"equip-recognize: slot {slotNumber} disc list opened");
+
+        // 4. Page through the disc list, matching each tile against the target.
+        return await ScanDiscPagesAsync(target, slotNumber, cancellationToken);
+    }
+
+    private async Task<EquipRecognitionReport> ScanDiscPagesAsync(
+        DiscDto target,
+        int slotNumber,
+        CancellationToken cancellationToken)
+    {
+        var gridCoords = _profile.Rectangles["discGridRect"];
+        var gridStandard = Rectangle.FromLTRB(gridCoords[0], gridCoords[1], gridCoords[2], gridCoords[3]);
+        var rows = Math.Max(1, _profile.VisibleRows);
+        var wheelArea = _profile.Points.TryGetValue("listWheelArea", out var wheelAreaPoint)
+            && wheelAreaPoint.Length == 2
+            ? wheelAreaPoint
+            : new[] { gridCoords[0] + (gridCoords[2] - gridCoords[0]) / 2, gridCoords[1] + (gridCoords[3] - gridCoords[1]) / 2 };
+        var wheelScreen = ToScreenPoint(wheelArea);
+
+        for (var page = 0; page < MaxPages; page++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            using var frame = _window.CaptureFrame(_window.ClientScreenRect);
+            using var bitmap = frame.ToBitmap();
+
+            // OCR every visible disc tile in the grid: click each tile center, read its detail
+            // panel, and match against the target fingerprint.
+            var gridRect = ScaleRectangle(_profile.Rectangle("discGridRect"), bitmap.Size);
+            var found = await ScanTilesOnPageAsync(gridRect, bitmap.Size, target, slotNumber, cancellationToken).ConfigureAwait(false);
+            if (found is { } disc)
+            {
+                return new EquipRecognitionReport(EquipRecognitionResult.Found,
+                    $"disc found on page {page}: {disc.SetKey}[{disc.SlotKey}]", disc);
+            }
+
+            if (page + 1 >= MaxPages)
+            {
+                break;
+            }
+
+            // The agent Equipment disc list has no game auto-scroll: one notch scrolls one row.
+            // Advance one full page (5 rows => 5 notches) and stop when the list stops moving.
+            var moved = await UiPanelWaits.ScrollListByNotchesAsync(
+                _window, _profile, wheelScreen, gridStandard, rows, cancellationToken).ConfigureAwait(false);
+            if (!moved)
+            {
+                return new EquipRecognitionReport(EquipRecognitionResult.NotFound,
+                    $"disc not found after {page + 1} page(s) (reached end of disc list)", null);
+            }
+        }
+
+        return new EquipRecognitionReport(EquipRecognitionResult.NotFound,
+            $"disc not found after {MaxPages} page(s)", null);
+    }
+
+    private async Task<ObservedDisc?> ScanTilesOnPageAsync(
+        Rectangle gridRect,
+        Size captureSize,
+        DiscDto target,
+        int slotNumber,
+        CancellationToken cancellationToken)
+    {
+        var columns = Math.Max(1, _profile.VisibleColumns);
+        var rows = Math.Max(1, _profile.VisibleRows);
+        var cellW = gridRect.Width / columns;
+        var cellH = gridRect.Height / rows;
+
+        for (var row = 0; row < rows; row++)
+        {
+            for (var col = 0; col < columns; col++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var tileCenter = new Point(
+                    gridRect.Left + col * cellW + cellW / 2,
+                    gridRect.Top + row * cellH + cellH / 2);
+                var screenTile = new Point(
+                    _window.ClientScreenRect.X + (int)Math.Round(tileCenter.X * _window.ClientScreenRect.Width / (double)captureSize.Width),
+                    _window.ClientScreenRect.Y + (int)Math.Round(tileCenter.Y * _window.ClientScreenRect.Height / (double)captureSize.Height));
+
+                await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
+                    _window, _profile, screenTile, UiPanelWaits.DetailPanelProbe, cancellationToken).ConfigureAwait(false);
+
+                using var detailFrame = _window.CaptureFrame(_window.ClientScreenRect);
+                using var detailBitmap = detailFrame.ToBitmap();
+                var readings = CaptureInspector.RecognizeProfileRois(
+                    detailBitmap, _profile, _recognizer,
+                    new[] { "name", "level", "mainStat", "mainStatValue",
+                        "subStat1", "subStatValue1", "subStat2", "subStatValue2",
+                        "subStat3", "subStatValue3", "subStat4", "subStatValue4" });
+                var texts = readings.ToDictionary(r => r.Key, r => r.Text, StringComparer.Ordinal);
+                var state = DiscStateProbe.Read(detailBitmap, _profile);
+                var panel = DiscPanelText.ParsePanel(key => texts.GetValueOrDefault(key));
+                var interpretation = DiscPanelInterpreter.Interpret(_catalogs, panel, state.Rarity, slotNumber);
+
+                if (interpretation.Disc is { } observed
+                    && DiscMatcher.Matches(target, observed))
+                {
+                    return observed;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private Point ToScreenPoint(int[] profilePoint)
+    {
+        var x = (int)Math.Round(profilePoint[0] * _window.ClientScreenRect.Width / (double)_profile.StandardScreen[0]);
+        var y = (int)Math.Round(profilePoint[1] * _window.ClientScreenRect.Height / (double)_profile.StandardScreen[1]);
+        return new Point(
+            Math.Clamp(x, _window.ClientScreenRect.X, _window.ClientScreenRect.Right - 1),
+            Math.Clamp(y, _window.ClientScreenRect.Y, _window.ClientScreenRect.Bottom - 1));
+    }
+
+    private static Rectangle ScaleRectangle(RectangleF normalized, Size imageSize)
+    {
+        var x = (int)Math.Round(normalized.X * imageSize.Width);
+        var y = (int)Math.Round(normalized.Y * imageSize.Height);
+        var width = Math.Max(1, (int)Math.Round(normalized.Width * imageSize.Width));
+        var height = Math.Max(1, (int)Math.Round(normalized.Height * imageSize.Height));
+        return new Rectangle(x, y, width, height);
+    }
+}

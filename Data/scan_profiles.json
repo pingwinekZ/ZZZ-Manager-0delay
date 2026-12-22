@@ -19,6 +19,7 @@
       "panelChangedMinimumAcceptMs": 120,
       "panelUnchangedFallbackMs": 110,
       "minPanelUnchangedFallbackMs": 80,
+      "postKeyPressDelayMs": 50,
       "listStableTimeoutMs": 500,
       "minListStableTimeoutMs": 300,
       "minScrollTickDelayMs": 80,
@@ -153,6 +154,7 @@
       "panelChangedMinimumAcceptMs": 120,
       "panelUnchangedFallbackMs": 110,
       "minPanelUnchangedFallbackMs": 80,
+      "postKeyPressDelayMs": 50,
       "listStableTimeoutMs": 500,
       "minListStableTimeoutMs": 300,
       "minScrollTickDelayMs": 80,
@@ -238,23 +240,35 @@
         "discSlot5": [ 1663, 540 ],
         "discSlot6": [ 1558, 321 ],
         "listWheelArea": [ 330, 540 ],
-        "scrollBarTop": [ 58, 140 ],
-        "scrollBarBottom": [ 58, 925 ]
+        "scrollBarTop": [ 58, 150 ],
+        "scrollBarBottom": [ 58, 930 ],
+        "agentBarLeftArrow": [ 1016, 51 ],
+        "agentBarRightArrow": [ 1773, 55 ],
+        "equipmentTab": [ 1655, 998 ],
+        "rarityBadge": [ 634, 196 ],
+        "trashButton": [ 1200, 54 ],
+        "lockButton": [ 1314, 53 ]
       },
-      "colors": {},
+      "colors": {
+        "rarityS": [ 255, 255, 181, 0 ],
+        "rarityA": [ 255, 233, 0, 255 ],
+        "rarityB": [ 255, 0, 169, 255 ]
+      },
       "rectangles": {
-        "name": [ 612, 127, 978, 193 ],
+        "name": [ 612, 127, 978, 280 ],
         "level": [ 696, 211, 860, 253 ],
-        "mainStat": [ 628, 300, 884, 350 ],
+        "mainStat": [ 628, 312, 884, 345 ],
         "mainStatValue": [ 889, 300, 972, 350 ],
-        "subStat1": [ 629, 398, 895, 446 ],
+        "subStat1": [ 629, 406, 895, 437 ],
         "subStatValue1": [ 902, 398, 972, 446 ],
-        "subStat2": [ 629, 450, 895, 498 ],
+        "subStat2": [ 629, 461, 895, 490 ],
         "subStatValue2": [ 901, 450, 972, 498 ],
-        "subStat3": [ 628, 502, 894, 550 ],
+        "subStat3": [ 628, 511, 894, 544 ],
         "subStatValue3": [ 901, 501, 972, 549 ],
-        "subStat4": [ 629, 554, 897, 602 ],
-        "subStatValue4": [ 901, 554, 972, 602 ]
+        "subStat4": [ 629, 562, 897, 596 ],
+        "subStatValue4": [ 902, 553, 973, 601 ],
+        "agentNameHeader": [ 1035, 272, 1520, 352 ],
+        "discGridRect": [ 79, 129, 586, 989 ]
       },
       "rowAnchor": {
         "mode": "levelPill",
@@ -273,6 +287,106 @@
         "seedTitleLines": 2,
         "maximumTitleLines": 3,
         "splitWrappedLines": true
+      }
+    },
+    {
+      "name": "agent-name-en-1920x1080",
+      "traversalMode": "SafeBandViewport",
+      "rowAdvanceMode": "WheelVerified",
+      "selectionAnchorMode": "",
+      "standardScreen": [ 1920, 1080 ],
+      "visibleRows": 4,
+      "visibleColumns": 9,
+      "waitForBackpackSeconds": 10,
+      "clickDelayMs": 90,
+      "loadTimeoutMs": 1200,
+      "loadPollMs": 50,
+      "panelSettleDelayMs": 90,
+      "minPanelSettleDelayMs": 40,
+      "panelChangedMinimumAcceptMs": 120,
+      "panelUnchangedFallbackMs": 180,
+      "minPanelUnchangedFallbackMs": 80,
+      "postKeyPressDelayMs": 50,
+      "listStableTimeoutMs": 500,
+      "minListStableTimeoutMs": 180,
+      "minScrollTickDelayMs": 40,
+      "listStableConfirmFrames": 1,
+      "wheelDelayMs": 420,
+      "scrollWheelDelta": -120,
+      "scrollTickDelta": -120,
+      "scrollTickDelayMs": 80,
+      "allowScrollRecovery": false,
+      "scrollMaxTicksPerRow": 25,
+      "calibrationRows": 5,
+      "duplicateRowThreshold": 9,
+      "resetToTopWheelTicks": 45,
+      "resetToTopWheelDelayMs": 6,
+      "colorTolerance": 26,
+      "visualProbes": {
+        "selectionAnchor": {
+          "edgeBandInner": 54,
+          "edgeBandOuter": 70,
+          "spanTop": -20,
+          "spanBottom": 44,
+          "sampleStep": 4,
+          "hueMinDegrees": 45,
+          "hueMaxDegrees": 100,
+          "minimumSaturation": 0.55,
+          "minimumValue": 0.45,
+          "minimumScore": 85,
+          "maximumOtherScore": 30,
+          "maximumAsymmetry": 8,
+          "requiredStableFrames": 2,
+          "releaseMaxSamples": 12,
+          "captureInflatePixels": 8
+        },
+        "requiredSignals": 2,
+        "requiredStableFrames": 2,
+        "pollMilliseconds": 250,
+        "backpackReady": {
+          "radius": 24,
+          "hueToleranceDegrees": 35,
+          "minimumSaturation": 0.45,
+          "minimumValue": 0.3,
+          "minimumCoverage": 0.12
+        },
+        "warehousePreflight": {
+          "warehouseTitle": "Drive Disc Storage",
+          "requiredStableFrames": 2,
+          "pollMilliseconds": 250,
+          "exactTitleMinimumConfidence": 0.55,
+          "fuzzyTitleMinimumConfidence": 0.75,
+          "maximumTitleEditDistance": 1,
+          "gridMinimumScore": 70,
+          "layoutMinimumScore": 70,
+          "countConsensusFrames": 2,
+          "countMaximumAttempts": 3,
+          "minimumInventoryCapacity": 100,
+          "maximumInventoryCapacity": 9999,
+          "monitorPollMilliseconds": 150,
+          "monitorFailureFrames": 2,
+          "monitorMaximumAgeMilliseconds": 300,
+          "monitorMinimumScore": 70
+        },
+        "rarity": {
+          "maximumScore": 42,
+          "minimumCandidateMargin": 8
+        },
+        "rowPresence": {
+          "patchRadius": 3,
+          "minimumLuminanceTolerance": 18,
+          "relativeLuminanceTolerance": 0.35,
+          "edgeThreshold": 18,
+          "minimumEdgeDensity": 0.003
+        }
+      },
+      "points": {
+        "agentBarLeftArrow": [ 1022, 51 ],
+        "agentBarRightArrow": [ 1783, 53 ]
+      },
+      "colors": {},
+      "rectangles": {
+        "agentNameHeader": [ 1035, 272, 1520, 352 ]
       }
     }
   ]

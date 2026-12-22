@@ -20,19 +20,22 @@ public sealed class GameCatalogs
     public Dictionary<string, string> StatLabels { get; }
     public Dictionary<string, List<string>> SlotMainStatKeys { get; }
     public HashSet<string> SubStatKeys { get; }
+    public Dictionary<string, string> AgentFullNameToKey { get; }
 
     private GameCatalogs(
         Dictionary<string, string> discSetNames,
         Dictionary<string, string> characterNames,
         Dictionary<string, string> statLabels,
         Dictionary<string, List<string>> slotMainStatKeys,
-        HashSet<string> subStatKeys)
+        HashSet<string> subStatKeys,
+        Dictionary<string, string> agentFullNameToKey)
     {
         DiscSetNames = discSetNames;
         CharacterNames = characterNames;
         StatLabels = statLabels;
         SlotMainStatKeys = slotMainStatKeys;
         SubStatKeys = subStatKeys;
+        AgentFullNameToKey = agentFullNameToKey;
     }
 
     public static GameCatalogs LoadDefault() => LoadFromDirectory(
@@ -42,6 +45,7 @@ public sealed class GameCatalogs
     {
         var discSetNames = ReadStringMap(Path.Combine(directory, "disc_names_en.json"));
         var characterNames = ReadStringMap(Path.Combine(directory, "character_names_en.json"));
+        var agentFullNameToKey = ReadStringMap(Path.Combine(directory, "agent_full_names.json"));
         var statCatalog = JsonSerializer.Deserialize<StatCatalog>(
             File.ReadAllText(Path.Combine(directory, "stat_labels_en.json")),
             JsonDefaults.Read) ?? throw new InvalidDataException("stat_labels_en.json is empty");
@@ -51,7 +55,8 @@ public sealed class GameCatalogs
             characterNames,
             statCatalog.Stats ?? new Dictionary<string, string>(StringComparer.Ordinal),
             statCatalog.SlotMainStatKeys ?? new Dictionary<string, List<string>>(StringComparer.Ordinal),
-            new HashSet<string>(statCatalog.SubStatKeys ?? new List<string>(), StringComparer.Ordinal));
+            new HashSet<string>(statCatalog.SubStatKeys ?? new List<string>(), StringComparer.Ordinal),
+            agentFullNameToKey);
     }
 
     private static Dictionary<string, string> ReadStringMap(string path)

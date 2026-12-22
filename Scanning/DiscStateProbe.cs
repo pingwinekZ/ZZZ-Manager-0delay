@@ -24,22 +24,36 @@ public static class DiscStateProbe
     public const int ActiveMedianLuminance = 80;
     public const int MinimumRaritySamples = 30;
 
+    /// <summary>
+    /// Distance in profile pixels from the top of the level pill (the row anchor) down to the
+    /// center of the rarity badge beside it. Independent of how many lines the disc title wraps to.
+    /// </summary>
+    public const int RarityBadgeCenterOffsetFromPillTop = 22;
+
     public static DiscPanelState Read(Bitmap frame, ScanProfile profile)
     {
-        var locked = ReadButtonActive(frame, profile, "lockButton");
-        var discarded = ReadButtonActive(frame, profile, "trashButton");
-        var rarity = ReadRarity(frame, profile);
+        var anchorTop = ResolveAnchorTop(frame, profile);
+        var offsetY = ResolveRowOffsetY(anchorTop, profile);
+        var locked = ReadButtonActive(frame, profile, "lockButton", offsetY);
+        var discarded = ReadButtonActive(frame, profile, "trashButton", offsetY);
+        var rarity = ReadRarity(frame, profile, offsetY, anchorTop);
         return new DiscPanelState(locked, discarded, rarity);
     }
 
     public static bool? ReadButtonActive(Bitmap frame, ScanProfile profile, string pointKey)
+    {
+        var anchorTop = ResolveAnchorTop(frame, profile);
+        return ReadButtonActive(frame, profile, pointKey, ResolveRowOffsetY(anchorTop, profile));
+    }
+
+    private static bool? ReadButtonActive(Bitmap frame, ScanProfile profile, string pointKey, int offsetY)
     {
         if (!profile.Points.TryGetValue(pointKey, out var point) || point.Length != 2)
         {
             return null;
         }
 
-        var center = ToPixel(point, frame.Size, profile);
+        var center = ToPixel(point, frame.Size, profile, offsetY);
         var halfX = ScaleDistance(ButtonBoxHalfSize, frame.Width, profile.StandardScreen[0]);
         var halfY = ScaleDistance(ButtonBoxHalfSize, frame.Height, profile.StandardScreen[1]);
         var luminances = new List<int>((halfX * 2) * (halfY * 2));
@@ -68,12 +82,25 @@ public static class DiscStateProbe
 
     public static string? ReadRarity(Bitmap frame, ScanProfile profile)
     {
+        var anchorTop = ResolveAnchorTop(frame, profile);
+        return ReadRarity(frame, profile, ResolveRowOffsetY(anchorTop, profile), anchorTop);
+    }
+
+    private static string? ReadRarity(Bitmap frame, ScanProfile profile, int offsetY, int? anchorTop)
+    {
         if (!profile.Points.TryGetValue("rarityBadge", out var point) || point.Length != 2)
         {
             return null;
         }
 
-        var center = ToPixel(point, frame.Size, profile);
+        // With a dynamic row anchor the badge always sits beside the level pill, whatever the
+        // calibrated point Y was (a one-line capture calibrates it ~33 px higher than a two-line
+        // one). Follow the detected level pill vertically and use the calibrated X only; fall
+        // back to the seeded point + measured offset when the anchor is not detected.
+        var standardCenter = anchorTop is { } pillTop && profile.RowAnchor is { IsEnabled: true }
+            ? new[] { point[0], pillTop + RarityBadgeCenterOffsetFromPillTop }
+            : new[] { point[0], point[1] + offsetY };
+        var center = ToPixel(standardCenter, frame.Size, profile);
         var halfX = ScaleDistance(RarityBoxHalfSize, frame.Width, profile.StandardScreen[0]);
         var halfY = ScaleDistance(RarityBoxHalfSize, frame.Height, profile.StandardScreen[1]);
         var red = 0;
@@ -115,10 +142,41 @@ public static class DiscStateProbe
 
     public static int Luminance(Color color) => ((color.R * 299) + (color.G * 587) + (color.B * 114)) / 1000;
 
-    private static Point ToPixel(int[] profilePoint, Size frameSize, ScanProfile profile)
+    private static int? ResolveAnchorTop(Bitmap frame, ScanProfile profile)
+    {
+        var layout = profile.RowAnchor;
+        if (layout is not { IsEnabled: true })
+        {
+            return null;
+        }
+
+        using var pixels = ProfileRoiResolver.PixelMap.Create(frame);
+        return ProfileRoiResolver.TryDetectAnchorTop(
+            pixels, profile.StandardScreen, frame.Size, layout, out var anchorTop)
+            ? anchorTop
+            : null;
+    }
+
+    /// <summary>
+    /// Vertical shift (in profile pixels) of the detail panel content when the profile uses a
+    /// <see cref="RowAnchorLayout"/>: a one-line disc title moves the level pill and the rarity
+    /// badge next to it upward compared with the seeded two-line layout.
+    /// </summary>
+    private static int ResolveRowOffsetY(int? anchorTop, ScanProfile profile)
+    {
+        var layout = profile.RowAnchor;
+        if (anchorTop is not { } top || layout is not { IsEnabled: true })
+        {
+            return 0;
+        }
+
+        return top - layout.SeedAnchorTop;
+    }
+
+    private static Point ToPixel(int[] profilePoint, Size frameSize, ScanProfile profile, int offsetY = 0)
     {
         var x = (int)Math.Round(profilePoint[0] * frameSize.Width / (double)profile.StandardScreen[0]);
-        var y = (int)Math.Round(profilePoint[1] * frameSize.Height / (double)profile.StandardScreen[1]);
+        var y = (int)Math.Round((profilePoint[1] + offsetY) * frameSize.Height / (double)profile.StandardScreen[1]);
         return new Point(
             Math.Clamp(x, 0, Math.Max(0, frameSize.Width - 1)),
             Math.Clamp(y, 0, Math.Max(0, frameSize.Height - 1)));

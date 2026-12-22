@@ -76,6 +76,54 @@ public static class CalibrationChecklist
             "Open the same agent's Details → Equipment tab. The agent name is not shown here: capture the Drive " +
             "Disc loadout slots on the right with a disc selected so the selected disc and its detail preview are " +
             "visible. If a disc slot's list is opened, capture that as 'agent_slot_list' too."),
+        new("agent_name_header_multi",
+            "Agent name headers for 3-5 distinct agents (Base Stats tab)",
+            AgentGroup,
+            Required: true,
+            "Capture the Details → Base Stats screen for at least 3-5 different agents, including one with a single-word " +
+            "name and one with a two-word name (e.g. 'Robin', 'Zhu Yuan', 'Soldier 11'), so agent-name OCR templates " +
+            "cover the full range. Agent bar must be visible at the top."),
+        new("agent_bar_left_end",
+            "Agent bar scrolled to the left end",
+            AgentGroup,
+            Required: true,
+            "On the Details screen, scroll/cycle the agent bar all the way left so the first agent is selected and the " +
+            "left arrow is disabled/absent. Capture the header area."),
+        new("agent_bar_right_end",
+            "Agent bar scrolled to the right end",
+            AgentGroup,
+            Required: true,
+            "Cycle the agent bar all the way right so the last agent is selected and the right arrow is disabled/absent. " +
+            "Capture the header area."),
+        new("equipment_slot_occupied",
+            "Equipment tab with one occupied slot selected",
+            AgentGroup,
+            Required: true,
+            "Equipment tab with a disc equipped in at least one slot and that slot selected, so the selected-disc preview " +
+            "panel shows a one-line title (e.g. 'Yunkui Tales [ 1 ]')."),
+        new("equipment_slot_wrapped_title",
+            "Selected disc preview with a wrapped two-line title",
+            AgentGroup,
+            Required: true,
+            "Select a disc whose name wraps onto two lines (e.g. 'Bunny in Wonderland' / '[ 1 ]') so the preview panel " +
+            "shows the title on two lines and the level pill + stat rows are shifted down."),
+        new("equipment_disc_grid_top",
+            "Equipment disc grid scrolled to top (scrollbar visible)",
+            AgentGroup,
+            Required: true,
+            "Open a slot's disc list and scroll to the very top; capture the left 4x5 disc grid with the vertical " +
+            "scrollbar at the left edge (top/bottom arrows visible)."),
+        new("equipment_disc_grid_bottom",
+            "Equipment disc grid scrolled to bottom (scrollbar visible)",
+            AgentGroup,
+            Required: true,
+            "Scroll the same slot list to the very bottom and capture it, so scrollbar thumb position at both extremes " +
+            "is calibrated."),
+        new("equipment_disc_grid_middle",
+            "Equipment disc grid mid-scroll (scrollbar visible)",
+            AgentGroup,
+            Required: false,
+            "Scroll the slot list to a middle position and capture it, for validating thumb displacement per wheel notch."),
         new("agent_slot_list",
             "Slot disc list opened (Filter / Compare / Recommend / Dismantle)",
             AgentGroup,

@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using ZZZManager.Core;
@@ -132,8 +133,8 @@ public sealed class ScanProfile
 
     public IReadOnlyList<string> OrderedRoiKeys()
     {
-        return
-        [
+        var known = new[]
+        {
             "name",
             "level",
             "mainStat",
@@ -146,7 +147,12 @@ public sealed class ScanProfile
             "subStatValue3",
             "subStat4",
             "subStatValue4"
-        ];
+        };
+        var extra = Rectangles
+            .Keys
+            .Where(key => !known.Contains(key))
+            .ToArray();
+        return known.Concat(extra).ToList();
     }
 }
 

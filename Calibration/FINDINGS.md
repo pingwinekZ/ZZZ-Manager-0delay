@@ -89,6 +89,14 @@ game text in English). These drive the layout profile and the later scan/executo
 - The agent name is **not** shown on the `Equipment` tab. It is shown on the agent Details screen
   with the `Base Stats` tab selected: `AGENT INFO` header contains faction + name (e.g. `Robin`)
   and the agent bar of portraits sits at the top.
+- The agent-name header at 1920×1080 is isolated by profile rectangle
+  `agentNameHeader` `[1035, 272, 1520, 352]` (below the faction line, above the specialty/nickname
+  line). Names can wrap onto two lines (`Alexandrina` / `Sebastiane`), so the recognizer segments
+  bright rows into individual lines and OCRs each line separately. Feeding both lines to the
+  single-line PP-OCR recognizer at once produces garbage (`Aebanirinea`); pre-upscaling with
+  nearest-neighbor hurt more than it helped because PP-OCR always resizes to 48 px height.
+  Tight grayscale line crops with padding read all 29 header captures exactly; an Otsu-binarized
+  pass is kept as a fallback.
 - Tabs at the bottom of the Details screen: `Base Stats`, `Skills`, `Equipment` (the selected tab
   is highlighted yellow).
 - Equipment tab / slot list: disc list on the left, selected disc detail in the middle (two-line
@@ -96,6 +104,20 @@ game text in English). These drive the layout profile and the later scan/executo
   Top bar: `Filter`, `R` (trash), `T` (lock), `L Dismantle`, `Drive Disc Customization`.
   Bottom bar: `L Compare`, `Recommend`, `Unequip All`, `Remove` or `Replace` (when a different disc
   is selected), `Enhance`.
+- After clicking the `Equipment` tab the screen can show only the character and the six-slot drive
+  disc wheel, with no disc list on the left. One of the six disc slots must be clicked first to
+  display the disc list. Automation must wait for the tab transition to finish before clicking the
+  slot (change baseline captured before the click, then settle after the change) or the slot click
+  lands while the tab is still animating and is ignored.
+- The agent Equipment disc list is a fixed 4-column × 5-row viewport with **no game-forced
+  auto-scroll**: every wheel notch scrolls one row, so scanning advances a full page by rolling
+  the wheel 5 notches (`listWheelArea`). Scroll movement and the bottom of the list are detected
+  from the list scrollbar thumb (same `WarehouseScrollbarProbe`/`WarehouseScrollMotion` logic as
+  the warehouse): the thumb lives at x≈58 with arrow marks at y≈133–138 and 941–946, so the
+  profile track points are `[58,150]`/`[58,930]` (excluding the arrows). When no thumb is visible
+  the list fits the viewport and is already at the end. Grid-pixel probes alone are unreliable
+  here because hover/selection animations change the grid even without scrolling, which produced
+  phantom extra pages.
 - Owner-switch confirm popup: `<Disc set> [ 1 ] is currently equipped by <Agent>. Switch?` with
   `Cancel` / `Confirm` (the current owner's name is highlighted in orange).
 
@@ -111,6 +133,14 @@ game text in English). These drive the layout profile and the later scan/executo
   length: the dark level pill is located in a vertical search band, the title lines are laid out
   between the fixed title top and the gap above the pill, and every other preview rectangle is
   shifted by the measured offset.
+- The rarity badge (`S`/`A`/`B` circle) sits immediately left of the level pill and shifts with it:
+  center x≈637, and center y = level-pill top + 22 px (two-line title: anchor 209 → badge 231;
+  one-line title: anchor 176 → badge 198; badge bbox is 29×29). `DiscStateProbe` follows the
+  detected level pill vertically and uses the `rarityBadge` point's X only, so the calibrated Y
+  does not matter when the title wraps differently. The profile also carries
+  `rarityS`/`rarityA`/`rarityB` colors. The Equipment preview has no per-disc lock/trash state
+  buttons (the top-bar `R`/`T` icons are key hints at `[1200,54]`/`[1314,53]`; reading them only
+  gives inactive=false and is not used in the Equipment fingerprint).
 - Wrapped labels (e.g. `Anomaly Proficiency` with `+1` on the next line) still fit in the same
   row height and are OCR'd line by line, then joined with spaces.
 - The left disc grid has a vertical scrollbar at its left edge (track around x≈58, top/bottom
@@ -120,3 +150,13 @@ game text in English). These drive the layout profile and the later scan/executo
   profile (editable/movable in the calibration editor).
 - Disc detail panel notes apply here too: a Level-0 disc may have only 3 substats (`Set Effect`
   row ignored), and the title's `]` may OCR as `1` (e.g. `Feathered Fate [51` = slot 5).
+- On the Equipment tab the disc list is already filtered to the clicked loadout slot, so the
+  disc's slot is known even when title OCR loses the whole bracket suffix (`FeatheredFate`,
+  `FeatheredFate ]`, `FeatheredFate 1]`). The scanner passes the clicked slot as
+  `expectedSlot`; a readable bracket still wins, and the fallback only fills a missing slot.
+  `DiscPanelText.ParseTitle` also repairs a surviving closing bracket without an opening one.
+- OCR slip repairs in the detail panel: stat labels get a conservative edit-distance repair only
+  within the requested category (substats / percent vs flat, single clear winner), so
+  `AnomaiyProtlclency` resolves to `anomProf`; trailing stray punctuation after an upgrade counter
+  (`CRIT DMG +2 .`) is ignored when stripping the counter. Roll-total errors that mention an
+  unknown/missing substat are downstream of that row being skipped, not a roll-table mismatch.

@@ -36,7 +36,11 @@ public static class DiscPanelInterpreter
         @"(?:Lv\.?|LEVEL)?\s*(?<level>\d{1,2})",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
-    public static DiscPanelInterpretation Interpret(GameCatalogs catalogs, ParsedDiscPanel panel, string? rarity)
+    public static DiscPanelInterpretation Interpret(
+        GameCatalogs catalogs,
+        ParsedDiscPanel panel,
+        string? rarity,
+        int? expectedSlot = null)
     {
         ArgumentNullException.ThrowIfNull(catalogs);
         ArgumentNullException.ThrowIfNull(panel);
@@ -47,7 +51,9 @@ public static class DiscPanelInterpreter
             problems.Add($"rarity not recognised ('{DiscPanelText.Clean(rarity)}')");
         }
 
-        // --- Set name + slot from the title.
+        // --- Set name + slot from the title. In the agent Equipment tab the list is opened by
+        // clicking a specific drive-disc slot, so every disc in it has that slot even when OCR
+        // drops the bracketed suffix from the title.
         var title = panel.Title;
         var setKey = ResolveSetKey(catalogs, title.SetName);
         if (setKey is null)
@@ -56,7 +62,13 @@ public static class DiscPanelInterpreter
         }
 
         string? slotKey = null;
-        if (title.Slot is >= 1 and <= 6)
+        if (expectedSlot is >= 1 and <= 6)
+        {
+            // In the agent Equipment tab the list is filtered by the clicked slot, so the
+            // caller's slot is authoritative even when title OCR drops or misreads the bracket.
+            slotKey = expectedSlot.Value.ToString(CultureInfo.InvariantCulture);
+        }
+        else if (title.Slot is >= 1 and <= 6)
         {
             slotKey = title.Slot.Value.ToString(CultureInfo.InvariantCulture);
         }
@@ -112,7 +124,7 @@ public static class DiscPanelInterpreter
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var row in panel.SubStats)
         {
-            var key = ResolveStatKey(catalogs, row.Label, row.IsPercent);
+            var key = ResolveStatKey(catalogs, row.Label, row.IsPercent, catalogs.SubStatKeys);
             if (key is null)
             {
                 problems.Add($"unknown substat '{row.Label}'");
@@ -345,6 +357,8 @@ public static class DiscPanelInterpreter
 
         var keyWithoutPercent = key.TrimEnd('%');
         string? match = null;
+        var exactAmbiguous = false;
+        var candidates = new List<(string StatKey, int Distance)>();
         foreach (var (statKey, statLabel) in catalogs.StatLabels)
         {
             if (restrictToKeys is not null && !restrictToKeys.Contains(statKey, StringComparer.Ordinal))
@@ -359,23 +373,69 @@ public static class DiscPanelInterpreter
             }
 
             var normalizedLabel = NormalizeStatLabel(statLabel);
+            var labelWithoutPercent = statIsPercent ? normalizedLabel.TrimEnd('%') : normalizedLabel;
             var labelMatches = string.Equals(normalizedLabel, key, StringComparison.Ordinal)
-                || (statIsPercent && string.Equals(normalizedLabel.TrimEnd('%'), keyWithoutPercent, StringComparison.Ordinal));
-            if (!labelMatches)
+                || (statIsPercent && string.Equals(labelWithoutPercent, keyWithoutPercent, StringComparison.Ordinal));
+            if (labelMatches)
             {
+                if (match is not null)
+                {
+                    // Ambiguous catalog entry: fail closed.
+                    exactAmbiguous = true;
+                }
+                else
+                {
+                    match = statKey;
+                }
+
                 continue;
             }
 
-            if (match is not null)
-            {
-                // Ambiguous catalog entry: fail closed.
-                return null;
-            }
-
-            match = statKey;
+            candidates.Add((statKey, EditDistance(keyWithoutPercent, labelWithoutPercent)));
         }
 
-        return match;
+        if (exactAmbiguous)
+        {
+            return null;
+        }
+
+        if (match is not null)
+        {
+            return match;
+        }
+
+        // Conservative OCR repair for stat labels ("AnomaiyProtlclency" -> Anomaly Proficiency).
+        // Only when the displayed value's percent flag is known, so flat/percent pairs cannot be
+        // confused, and only when one catalog label is clearly closest.
+        if (!isPercent.HasValue || candidates.Count == 0)
+        {
+            return null;
+        }
+
+        candidates.Sort(static (left, right) =>
+        {
+            var byDistance = left.Distance.CompareTo(right.Distance);
+            return byDistance != 0 ? byDistance : StringComparer.Ordinal.Compare(left.StatKey, right.StatKey);
+        });
+        var maxEdits = keyWithoutPercent.Length switch
+        {
+            >= 12 => 4,
+            >= 8 => 2,
+            >= 6 => 1,
+            _ => 0
+        };
+        var best = candidates[0];
+        if (best.Distance > maxEdits)
+        {
+            return null;
+        }
+
+        if (candidates.Count > 1 && candidates[1].Distance - best.Distance < 2)
+        {
+            return null;
+        }
+
+        return best.StatKey;
     }
 
     /// <summary>Lowercase letters/digits plus '%' (percent labels must stay distinct from flat labels).</summary>

@@ -43,6 +43,9 @@ internal static class Program
                 "--preflight" => RunPreflight(args),
                 "--capture" => RunCapture(args),
                 "--ocr-smoke" => RunOcrSmoke(args),
+                "--agent-name-smoke" => RunAgentNameSmoke(args),
+                "--agent-cycle-test" => RunAgentCycleTest(args),
+                "--equip-recognize" => RunEquipRecognize(args),
                 "--scan-verify" => RunScanVerify(args),
                 _ => UnknownCommand(args[0])
             };
@@ -71,8 +74,15 @@ internal static class Program
                   --profile <name>     Layout profile name (default: warehouse-en-1920x1080).
                   --note <text>        Note stored in the JSON sidecar.
                   --no-front           Do not bring the game window to the front first.
-              ZZZManager.exe --ocr-smoke [--image <png>] [--profile <name>]
+              ZZZManager.exe --ocr-smoke [--image <png>] [--profile <name>] [--slot <1-6>]
                                     Load PP-OCRv5 and optionally OCR a captured PNG.
+              ZZZManager.exe --agent-name-smoke --image <png> [--profile <name>]
+                                    OCR the agent-name header and match it to a catalog agent key.
+              ZZZManager.exe --agent-cycle-test [--profile <name>] [--process <name>] [--max <n>] [--settle <ms>]
+                                     Scan the agent name, click the right arrow, and loop until the same agent is seen again.
+              ZZZManager.exe --equip-recognize --agent <key> --set <key> --slot <1-6> --rarity <S|A|B> --level <n> --mainstat <key>
+                                     [--profile <name>] [--process <name>]
+                                     Recognition-only /equip scan: open Equipment tab, select slot, page disc list, match target fingerprint.
               ZZZManager.exe --scan-verify [--process <name>] [--backend gdi|dxgi]
                               [--profile <name>] [--json]
                                     Walk the open Drive Disc storage (verify only; no action keys).
@@ -237,7 +247,10 @@ internal static class Program
         var texts = inspection.Rois.ToDictionary(reading => reading.Key, reading => reading.Text, StringComparer.Ordinal);
         var panel = DiscPanelText.ParsePanel(key => texts.GetValueOrDefault(key));
         var state = DiscStateProbe.Read(bitmap, profile);
-        var interpretation = DiscPanelInterpreter.Interpret(GameCatalogs.LoadDefault(), panel, state.Rarity);
+        int? expectedSlot = int.TryParse(ReadOption(args, "--slot"), out var slot) && slot is >= 1 and <= 6
+            ? slot
+            : null;
+        var interpretation = DiscPanelInterpreter.Interpret(GameCatalogs.LoadDefault(), panel, state.Rarity, expectedSlot);
         Console.WriteLine();
         Console.WriteLine($"Panel state: locked={FormatFlag(state.Locked)}, discarded={FormatFlag(state.Discarded)}, rarity={state.Rarity ?? "unreadable"}");
         if (interpretation.Disc is { } disc)
@@ -251,6 +264,236 @@ internal static class Program
         }
 
         return 0;
+    }
+
+    private static int RunAgentNameSmoke(string[] args)
+    {
+        var status = OcrModelPreflight.Check(loadSession: false);
+        if (!status.Ok)
+        {
+            Console.Error.WriteLine($"ok=false");
+            Console.Error.WriteLine($"error={status.Summary}: {status.Detail}");
+            return 1;
+        }
+
+        var imagePath = ReadOption(args, "--image");
+        if (string.IsNullOrWhiteSpace(imagePath))
+        {
+            Console.Error.WriteLine("error=--image <png> is required");
+            return 2;
+        }
+
+        if (!File.Exists(imagePath))
+        {
+            Console.Error.WriteLine($"error=Image not found: {imagePath}");
+            return 2;
+        }
+
+        var profileName = ReadOption(args, "--profile") ?? ScanOptions.DefaultProfileName;
+        var profiles = ScanProfileFile.Load();
+        var profile = profiles.ResolveRequired(profileName);
+
+        using var recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
+        using var bitmap = new Bitmap(imagePath);
+
+        if (!profile.Rectangles.TryGetValue("agentNameHeader", out var rect))
+        {
+            Console.Error.WriteLine("error=profile has no agentNameHeader rectangle");
+            return 2;
+        }
+        var header = new Rectangle(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
+        var scaled = CaptureInspector.ScaleProfileRect(profile, header, bitmap.Size);
+
+        var result = AgentNameRecognizer.Recognize(bitmap, scaled, GameCatalogs.LoadDefault(), recognizer);
+        Console.WriteLine($"ok={(result.Recognized ? "true" : "false")}");
+        Console.WriteLine($"agentKey={result.AgentKey ?? ""}");
+        Console.WriteLine($"agentName={result.AgentName ?? ""}");
+        Console.WriteLine($"rawText={result.RawText ?? ""}");
+        if (result.Problem is { } problem)
+        {
+            Console.WriteLine($"problem={problem}");
+        }
+
+        return result.Recognized ? 0 : 1;
+    }
+
+    private static int RunAgentCycleTest(string[] args)
+    {
+        var status = OcrModelPreflight.Check(loadSession: false);
+        if (!status.Ok)
+        {
+            Console.Error.WriteLine($"ok=false");
+            Console.Error.WriteLine($"error={status.Summary}: {status.Detail}");
+            return 1;
+        }
+
+        var processName = ReadOption(args, "--process") ?? "ZenlessZoneZero";
+        var profileName = ReadOption(args, "--profile") ?? "agent-en-1920x1080";
+        var maxLoops = ReadOption(args, "--max");
+        var settleMsOpt = ReadOption(args, "--settle");
+        var maxAttempts = int.TryParse(maxLoops, out var m) && m > 0 ? m : 80;
+        var settleMs = int.TryParse(settleMsOpt, out var s) && s >= 0 ? s : 400;
+
+        using var recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
+        var catalogs = GameCatalogs.LoadDefault();
+        var profiles = ScanProfileFile.Load();
+        var profile = profiles.ResolveRequired(profileName);
+
+        if (!profile.Rectangles.TryGetValue("agentNameHeader", out var headerRect) ||
+            !profile.Points.TryGetValue("agentBarRightArrow", out var arrow))
+        {
+            Console.Error.WriteLine("error=profile is missing agentNameHeader rectangle or agentBarRightArrow point");
+            return 2;
+        }
+
+        var header = new Rectangle(headerRect[0], headerRect[1], headerRect[2] - headerRect[0], headerRect[3] - headerRect[1]);
+        var clientW = profile.StandardScreen[0];
+        var clientH = profile.StandardScreen[1];
+
+        using var window = GameWindow.Find(processName);
+        window.ConfigureCaptureMode(CaptureMode.Gdi, null);
+        window.BringToFront();
+
+        string? firstKey = null;
+        var steps = new List<(int Step, string Key, string Name, bool Recognized)>();
+        var consecutiveFailures = 0;
+
+        for (var step = 0; step < maxAttempts; step++)
+        {
+            using var frame = window.CaptureFrame(window.ClientScreenRect);
+            using var bitmap = frame.ToBitmap();
+            var scaled = CaptureInspector.ScaleProfileRect(profile, header, bitmap.Size);
+            var result = AgentNameRecognizer.Recognize(bitmap, scaled, catalogs, recognizer);
+
+            var line = result.Recognized ? $"{result.AgentKey} ({result.AgentName})" : "UNREADABLE";
+            Console.WriteLine($"step={step:D2} name={line}");
+            steps.Add((step, result.AgentKey ?? "", result.AgentName ?? "", result.Recognized));
+
+            if (result.Recognized)
+            {
+                consecutiveFailures = 0;
+                if (firstKey is null)
+                {
+                    firstKey = result.AgentKey;
+                    Console.WriteLine($"first={firstKey}");
+                }
+                else if (string.Equals(result.AgentKey, firstKey, StringComparison.OrdinalIgnoreCase) && step > 0)
+                {
+                    Console.WriteLine($"cycled back to {firstKey} after {step} right-arrow clicks");
+                    return 0;
+                }
+            }
+            else
+            {
+                consecutiveFailures++;
+                if (consecutiveFailures >= 8)
+                {
+                    Console.Error.WriteLine("error=too many consecutive unreadable agent names");
+                    return 1;
+                }
+            }
+
+            if (step + 1 < maxAttempts)
+            {
+                var cx = (int)Math.Round(arrow[0] * window.ClientScreenRect.Width / (double)clientW);
+                var cy = (int)Math.Round(arrow[1] * window.ClientScreenRect.Height / (double)clientH);
+                var screen = new Point(window.ClientScreenRect.X + cx, window.ClientScreenRect.Y + cy);
+                window.LeftClick(screen, Math.Max(0, profile.ClickDelayMs));
+                Thread.Sleep(settleMs);
+            }
+        }
+
+        Console.Error.WriteLine($"error=did not cycle back to {firstKey} within {maxAttempts} clicks");
+        return 1;
+    }
+
+    private static int RunEquipRecognize(string[] args)
+    {
+        var status = OcrModelPreflight.Check(loadSession: false);
+        if (!status.Ok)
+        {
+            Console.Error.WriteLine($"ok=false");
+            Console.Error.WriteLine($"error={status.Summary}: {status.Detail}");
+            return 1;
+        }
+
+        var processName = ReadOption(args, "--process") ?? "ZenlessZoneZero";
+        var profileName = ReadOption(args, "--profile") ?? "agent-en-1920x1080";
+
+        var agentKey = ReadOption(args, "--agent");
+        if (string.IsNullOrWhiteSpace(agentKey))
+        {
+            Console.Error.WriteLine("error=--agent <key> is required");
+            return 2;
+        }
+
+        var setKey = ReadOption(args, "--set");
+        if (string.IsNullOrWhiteSpace(setKey))
+        {
+            Console.Error.WriteLine("error=--set <key> is required");
+            return 2;
+        }
+
+        var slotOpt = ReadOption(args, "--slot");
+        if (!int.TryParse(slotOpt, out var slotNumber) || slotNumber < 1 || slotNumber > 6)
+        {
+            Console.Error.WriteLine("error=--slot <1-6> is required");
+            return 2;
+        }
+
+        var rarity = ReadOption(args, "--rarity") ?? "S";
+        var levelOpt = ReadOption(args, "--level");
+        if (!int.TryParse(levelOpt, out var level))
+        {
+            Console.Error.WriteLine("error=--level <n> is required");
+            return 2;
+        }
+
+        var mainStatKey = ReadOption(args, "--mainstat");
+        if (string.IsNullOrWhiteSpace(mainStatKey))
+        {
+            Console.Error.WriteLine("error=--mainstat <key> is required");
+            return 2;
+        }
+
+        using var recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
+        var catalogs = GameCatalogs.LoadDefault();
+        var profiles = ScanProfileFile.Load();
+        var profile = profiles.ResolveRequired(profileName);
+
+        using var window = GameWindow.Find(processName);
+        window.ConfigureCaptureMode(CaptureMode.Gdi, null);
+        window.BringToFront();
+
+        var scanner = new EquipmentScanner(window, profile, catalogs, recognizer, message => Console.WriteLine($"log={message}"));
+        var target = new DiscDto
+        {
+            SetKey = setKey,
+            SlotKey = slotNumber.ToString(),
+            Rarity = rarity,
+            Level = level,
+            MainStatKey = mainStatKey,
+            Substats = new List<DiscSubstatDto>()
+        };
+
+        var report = Task.Run(() => scanner.ScanForDiscAsync(agentKey, target, slotNumber, CancellationToken.None))
+            .GetAwaiter().GetResult();
+
+        Console.WriteLine($"ok={(report.Found ? "true" : "false")}");
+        Console.WriteLine($"result={report.Result}");
+        Console.WriteLine($"agent={agentKey}");
+        Console.WriteLine($"slot={slotNumber}");
+        Console.WriteLine($"target={target.SetKey}[{target.SlotKey}] {target.Rarity} Lv.{target.Level} {target.MainStatKey}");
+        if (report.Disc is { } disc)
+        {
+            Console.WriteLine($"found={disc.SetKey}[{disc.SlotKey}] {disc.Rarity} Lv.{disc.Level} {disc.MainStatKey}");
+        }
+        if (report.Message is { } msg)
+        {
+            Console.WriteLine($"message={msg}");
+        }
+
+        return report.Found ? 0 : 1;
     }
 
     private static int RunScanVerify(string[] args)

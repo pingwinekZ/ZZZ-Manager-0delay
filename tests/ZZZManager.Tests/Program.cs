@@ -22,6 +22,7 @@ internal static class Program
         Run("stat tables: infer upgrades from display values", TestUpgradeInference);
         Run("stat tables: main stat expected values", TestMainStatValues);
         Run("matcher: fingerprint and substat matching", TestMatcher);
+        Run("agent name: ambiguity disambiguation", TestAgentNameAmbiguity);
         Run("matcher: duplicate tie-breaking", TestDuplicateTieBreaking);
         Run("panel: English OCR panel -> fingerprint", () => TestPanelInterpretation(catalogs));
         Run("probe: lock/discard/rarity pixel state", () => TestStateProbe(catalogs));
@@ -545,6 +546,62 @@ internal static class Program
         AssertEqual("Ellen", matches[0].Location, "first match in inventory order");
     }
 
+    private static void TestAgentNameAmbiguity()
+    {
+        var catalogs = GameCatalogs.LoadDefault();
+
+        // Exact full name wins over the shared-substring Soldiers.
+        var anby = AgentNameRecognizer.Match("Anby Demara", catalogs);
+        AssertTrue(anby.Recognized, "Anby Demara recognized");
+        AssertEqual("Anby", anby.AgentKey, "exact Anby Demara");
+
+        // Short name "Anby" must resolve to the specific "Anby Demara", not "Soldier 0 - Anby".
+        var anbyShort = AgentNameRecognizer.Match("Anby", catalogs);
+        AssertTrue(anbyShort.Recognized, "Anby recognized");
+        AssertEqual("Anby", anbyShort.AgentKey, "Anby resolves to Anby Demara, not Soldier0Anby");
+
+        // Billy Kid exact and its short form; not Starlight - Billy.
+        var billy = AgentNameRecognizer.Match("Billy Kid", catalogs);
+        AssertTrue(billy.Recognized, "Billy Kid recognized");
+        AssertEqual("Billy", billy.AgentKey, "exact Billy Kid");
+
+        var billyShort = AgentNameRecognizer.Match("Billy", catalogs);
+        AssertTrue(billyShort.Recognized, "Billy recognized");
+        AssertEqual("Billy", billyShort.AgentKey, "Billy resolves to Billy Kid, not StarlightBilly");
+
+        // Wrapped two-line name with a space (Alexandrina Sebastiane).
+        var alex = AgentNameRecognizer.Match("Alexandrina Sebastiane", catalogs);
+        AssertTrue(alex.Recognized, "Alexandrina Sebastiane recognized");
+        AssertEqual("Rina", alex.AgentKey, "Alexandrina maps to Rina");
+
+        // OCR with a stray character is still fuzzy-matched.
+        var fuzzy = AgentNameRecognizer.Match("Ben Biger", catalogs);
+        AssertTrue(fuzzy.Recognized, "Ben Biger fuzzy");
+        AssertEqual("Ben", fuzzy.AgentKey, "Ben Biger maps to Ben");
+
+        // In-game full header names resolve to their short agent keys.
+        AssertEqual("Nekomata", AgentNameRecognizer.Match("Nekomiya Mana", catalogs).AgentKey, "Nekomiya Mana");
+        AssertEqual("Lucy", AgentNameRecognizer.Match("Luciana de Montefio", catalogs).AgentKey, "Luciana de Montefio");
+        AssertEqual("Yuzuha", AgentNameRecognizer.Match("Ukinami Yuzuha", catalogs).AgentKey, "Ukinami Yuzuha");
+        AssertEqual("Roxy", AgentNameRecognizer.Match("Roxy Ifrita Pryce", catalogs).AgentKey, "Roxy Ifrita Pryce");
+        AssertEqual("Remielle", AgentNameRecognizer.Match("Remielle Dan", catalogs).AgentKey, "Remielle Dan");
+        AssertEqual("Sigrid", AgentNameRecognizer.Match("Sigrid de L'Azur", catalogs).AgentKey, "Sigrid de L'Azur");
+
+        // Missing spaces (common OCR quirk) still match the same agent.
+        AssertEqual("Yuzuha", AgentNameRecognizer.Match("UkinamiYuzuha", catalogs).AgentKey, "spacing-insensitive compact match");
+
+        // One OCR digit/letter slip in a long name must still pick the full name, not the short
+        // "Anby" substring.
+        var soldier = AgentNameRecognizer.Match("Soldier O - Anby", catalogs);
+        AssertTrue(soldier.Recognized, "Soldier O - Anby recognized");
+        AssertEqual("Soldier0Anby", soldier.AgentKey, "Soldier O - Anby maps to Soldier0Anby, not Anby");
+
+        // Garbage from merged two-line OCR and ambiguous short-name readings fail closed.
+        AssertTrue(!AgentNameRecognizer.Match("Aebanirinea", catalogs).Recognized, "garbage does not match");
+        AssertTrue(!AgentNameRecognizer.Match("lexandrina", catalogs).Recognized, "truncated name does not match");
+        AssertTrue(!AgentNameRecognizer.Match("Cobin", catalogs).Recognized, "ambiguous Robin/Corin tie fails closed");
+    }
+
     private static void TestDuplicateTieBreaking()
     {
         var dto = MakeDisc("t");
@@ -754,6 +811,85 @@ internal static class Program
         AssertTrue(level0.IsReadable, $"level-0 3-substat panel readable: {level0.ProblemSummary}");
         AssertEqual(3, level0.Disc!.Substats.Count, "level-0 substat count");
 
+        // Equipment list title OCR drops the slot bracket entirely or keeps only the closing
+        // bracket ("FeatheredFate", "FeatheredFate ]", "FeatheredFate 1]").
+        var bareTitle = DiscPanelText.ParseTitle("FeatheredFate");
+        AssertEqual("FeatheredFate", bareTitle.SetName, "bare title name");
+        AssertEqual<int?>(null, bareTitle.Slot, "bare title has no slot");
+        var strayCloseTitle = DiscPanelText.ParseTitle("FeatheredFate ]");
+        AssertEqual("FeatheredFate", strayCloseTitle.SetName, "stray closing bracket title name");
+        AssertEqual<int?>(null, strayCloseTitle.Slot, "stray closing bracket has no slot");
+        var missingOpenTitle = DiscPanelText.ParseTitle("FeatheredFate 1]");
+        AssertEqual("FeatheredFate", missingOpenTitle.SetName, "missing opening bracket title name");
+        AssertEqual<int?>(1, missingOpenTitle.Slot, "missing opening bracket keeps slot");
+
+        // The Equipment tab list is per-slot, so the selected slot disambiguates a title without
+        // a readable bracket suffix (wrapped two-line title capture).
+        var expectedSlotPanel = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "FeatheredFate ]",
+            ["level"] = "Lv. 0/15",
+            ["mainStat"] = "HP",
+            ["mainStatValue"] = "550",
+            ["subStat1"] = "DEF",
+            ["subStatValue1"] = "15",
+            ["subStat2"] = "HP",
+            ["subStatValue2"] = "3%",
+            ["subStat3"] = "PEN",
+            ["subStatValue3"] = "9",
+            ["subStat4"] = "Set Effect",
+            ["subStatValue4"] = "",
+        }), "S", expectedSlot: 1);
+        AssertTrue(expectedSlotPanel.IsReadable, $"expected-slot panel readable: {expectedSlotPanel.ProblemSummary}");
+        AssertEqual("FeatheredFate", expectedSlotPanel.Disc!.SetKey, "expected-slot set");
+        AssertEqual("1", expectedSlotPanel.Disc!.SlotKey, "expected-slot slot");
+        AssertEqual(3, expectedSlotPanel.Disc!.Substats.Count, "expected-slot substat count");
+        var misreadSlot = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Monument of the Star [1]",
+            ["level"] = "Lv. 15/15",
+            ["mainStat"] = "CRIT Rate",
+            ["mainStatValue"] = "24%",
+            ["subStat1"] = "ATK +1",
+            ["subStatValue1"] = "38",
+            ["subStat2"] = "DEF +2",
+            ["subStatValue2"] = "14.4%",
+            ["subStat3"] = "CRIT DMG +1",
+            ["subStatValue3"] = "9.6%",
+            ["subStat4"] = "ATK +1",
+            ["subStatValue4"] = "6%",
+        }), "S", expectedSlot: 4);
+        AssertTrue(misreadSlot.IsReadable, $"expected slot stays authoritative: {misreadSlot.ProblemSummary}");
+        AssertEqual("4", misreadSlot.Disc!.SlotKey, "clicked slot beats title OCR slot");
+
+        // Real OCR slips from the Equipment capture: typo'd stat label, trailing period after the
+        // orange upgrade counter, and stat-level percent flag disambiguation.
+        AssertEqual("anomProf", DiscPanelInterpreter.ResolveStatKey(catalogs, "AnomaiyProtlclency", false, catalogs.SubStatKeys),
+            "OCR typo stat label resolves");
+        AssertEqual<string?>(null, DiscPanelInterpreter.ResolveStatKey(catalogs, "AnomaiyProtlclency", true, catalogs.SubStatKeys),
+            "OCR typo cannot cross flat/percent");
+        var noisyStats = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
+        {
+            ["name"] = "Freedom Blues[1]",
+            ["level"] = "Lv. 15/15",
+            ["mainStat"] = "HP",
+            ["mainStatValue"] = "2,200",
+            ["subStat1"] = "AnomaiyProtlclency +1",
+            ["subStatValue1"] = "18",
+            ["subStat2"] = "CRIT Rate",
+            ["subStatValue2"] = "2.4%",
+            ["subStat3"] = "DEF +1",
+            ["subStatValue3"] = "9.6%",
+            ["subStat4"] = "CRIT DMG +2 .",
+            ["subStatValue4"] = "14.4%",
+        }), "S");
+        AssertTrue(noisyStats.IsReadable, $"noisy substats readable: {noisyStats.ProblemSummary}");
+        AssertEqual(4, noisyStats.Disc!.Substats.Count, "noisy substat count");
+        AssertEqual("anomProf", noisyStats.Disc!.Substats[0].Key, "noisy stat1 key");
+        AssertEqual(2, noisyStats.Disc!.Substats[0].Upgrades, "noisy stat1 rolls");
+        AssertEqual("crit_dmg_", noisyStats.Disc!.Substats[3].Key, "noisy stat4 key");
+        AssertEqual(3, noisyStats.Disc!.Substats[3].Upgrades, "trailing period after counter still parsed");
+
         // Fail-closed checks.
         var counterMismatch = DiscPanelInterpreter.Interpret(catalogs, ParsePanel(new Dictionary<string, string>
         {
@@ -881,6 +1017,22 @@ internal static class Program
         AssertEqual<bool?>(false, state.Locked, "dark lock button -> unlocked");
         AssertEqual<bool?>(true, state.Discarded, "active trash button -> discarded");
         AssertEqual("A", state.Rarity, "magenta badge -> rarity A");
+
+        // Agent Equipment profile: a one-line title moves the level pill up by 33 px, and the
+        // rarity badge next to it must be read at the shifted position ([637,231] -> y 198).
+        var agentProfile = ScanProfileFile.Load().ResolveRequired("agent-en-1920x1080");
+        using var agentBitmap = new Bitmap(1920, 1080);
+        using (var graphics = Graphics.FromImage(agentBitmap))
+        {
+            graphics.Clear(Color.FromArgb(40, 40, 40));
+            using var pillBrush = new SolidBrush(Color.FromArgb(4, 4, 4));
+            graphics.FillRectangle(pillBrush, 640, 176, 270, 35);
+            using var rarityBrush = new SolidBrush(Color.FromArgb(242, 181, 22));
+            graphics.FillEllipse(rarityBrush, 637 - 18, 198 - 18, 36, 36);
+        }
+
+        state = DiscStateProbe.Read(agentBitmap, agentProfile);
+        AssertEqual("S", state.Rarity, "agent one-line title -> shifted rarity badge");
     }
 
     private static void TestRowMotion()
@@ -1067,6 +1219,28 @@ internal static class Program
             using var largeFrame = new Bitmap(largePath);
             AssertTrue(WarehouseScrollbarProbe.TryRead(largeFrame, profile, out var largeThumb, out var largeError), $"large inventory thumb ({largeError})");
             AssertTrue(largeThumb.Height > 4 && largeThumb.Height < 30, $"large inventory thumb height {largeThumb.Height:F2}");
+        }
+
+        // Agent Equipment list scrollbar: top/middle/bottom captures; the track window must
+        // exclude the arrow marks at y≈133–138 / 941–946 so exactly the thumb run is found.
+        var agentProfile = ScanProfileFile.Load().ResolveRequired("agent-en-1920x1080");
+        var agentPaths = new[]
+        {
+            Path.Combine(captures, "20261221-151227-797-equipment_disc_grid_top.png"),
+            Path.Combine(captures, "20261221-151255-077-equipment_disc_grid_middle.png"),
+            Path.Combine(captures, "20261221-151235-830-equipment_disc_grid_bottom.png"),
+        };
+        if (agentPaths.All(File.Exists))
+        {
+            using var agentTopFrame = new Bitmap(agentPaths[0]);
+            using var agentMiddleFrame = new Bitmap(agentPaths[1]);
+            using var agentBottomFrame = new Bitmap(agentPaths[2]);
+            AssertTrue(WarehouseScrollbarProbe.TryRead(agentTopFrame, agentProfile, out var agentTopThumb, out var agentTopError), $"agent top capture thumb ({agentTopError})");
+            AssertTrue(WarehouseScrollbarProbe.TryRead(agentMiddleFrame, agentProfile, out var agentMiddleThumb, out var agentMiddleError), $"agent middle capture thumb ({agentMiddleError})");
+            AssertTrue(WarehouseScrollbarProbe.TryRead(agentBottomFrame, agentProfile, out var agentBottomThumb, out var agentBottomError), $"agent bottom capture thumb ({agentBottomError})");
+            AssertTrue(WarehouseScrollMotion.IsAtTop(agentTopThumb, agentProfile.Points["scrollBarTop"][1]), "agent top thumb is at top");
+            AssertTrue(agentBottomThumb.Bottom > 920, $"agent bottom thumb bottom {agentBottomThumb.Bottom:F2}");
+            AssertTrue(Math.Abs(agentMiddleThumb.Height - agentTopThumb.Height) < 4, $"agent thumb height stable {agentTopThumb.Height:F2}/{agentMiddleThumb.Height:F2}");
         }
 
         // Motion decisions from measured scales: 1 row ~88px at 57 discs, ~3px at ~2000 discs.

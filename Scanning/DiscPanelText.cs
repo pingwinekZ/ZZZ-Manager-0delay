@@ -40,7 +40,7 @@ public sealed record ParsedDiscPanel(
 public static class DiscPanelText
 {
     private static readonly Regex UpgradeSuffix = new(
-        @"^(?<name>.*?)\s*\+\s*(?<upgrades>\d{1,2})\s*$",
+        @"^(?<name>.*?)\s*\+\s*(?<upgrades>\d{1,2})\s*[^\p{L}\p{N}]*\s*$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex NumberValue = new(
@@ -105,6 +105,28 @@ public static class DiscPanelText
         var open = text.LastIndexOfAny(['[', '(']);
         if (open < 0)
         {
+            // OCR sometimes drops only the opening bracket ("FeatheredFate 1]") or the slot digit
+            // inside it ("FeatheredFate ]"). Handle a surviving closing bracket without an opening.
+            if (text.Length > 1 && text[^1] is ']' or ')' or '}' or '】')
+            {
+                var beforeClose = text[..^1].TrimEnd();
+                var tokenStart = FindTrailingSlotTokenStart(beforeClose);
+                if (tokenStart >= 0
+                    && TryParseSlotToken(beforeClose[tokenStart..], out var trailingSlot))
+                {
+                    var trailingName = beforeClose[..tokenStart].TrimEnd();
+                    if (trailingName.Length > 0)
+                    {
+                        return new ParsedDiscTitle(trailingName, trailingSlot, text);
+                    }
+                }
+
+                if (beforeClose.Length > 0 && tokenStart < 0)
+                {
+                    return new ParsedDiscTitle(beforeClose, null, text);
+                }
+            }
+
             return new ParsedDiscTitle(text, null, text);
         }
 
@@ -130,6 +152,61 @@ public static class DiscPanelText
         }
 
         int? slot = null;
+        if (TryParseSlotToken(body, out var parsed))
+        {
+            slot = parsed;
+        }
+        else if (body.Any(character => !char.IsWhiteSpace(character)))
+        {
+            // Not a numeric bracket suffix: keep the whole title as the set name.
+            return new ParsedDiscTitle(text, null, text);
+        }
+
+        return new ParsedDiscTitle(name.Length > 0 ? name : text, slot, text);
+    }
+
+    /// <summary>
+    /// Finds the start of a trailing slot token before a stray closing bracket, e.g. the "1" in
+    /// "FeatheredFate 1". Rejects tokens glued to an ordinary word that are not digits, so a name
+    /// ending in "l" is not mistaken for slot 1.
+    /// </summary>
+    private static int FindTrailingSlotTokenStart(string text)
+    {
+        var end = text.Length - 1;
+        while (end >= 0 && char.IsWhiteSpace(text[end]))
+        {
+            end--;
+        }
+
+        if (end < 0)
+        {
+            return -1;
+        }
+
+        var start = end;
+        while (start >= 0 && end - start + 1 < 2 && IsSlotTokenChar(text[start]))
+        {
+            start--;
+        }
+
+        start++;
+        var length = end - start + 1;
+        if (length <= 0 || !IsSlotTokenChar(text[start]))
+        {
+            return -1;
+        }
+
+        if (start > 0 && !char.IsWhiteSpace(text[start - 1]) && !char.IsDigit(text[start]))
+        {
+            return -1;
+        }
+
+        return start;
+    }
+
+    private static bool TryParseSlotToken(string body, out int slot)
+    {
+        slot = 0;
         var digits = new StringBuilder(body.Length);
         foreach (var character in body)
         {
@@ -152,20 +229,18 @@ public static class DiscPanelText
             }
             else
             {
-                // Not a numeric bracket suffix: keep the whole title as the set name.
-                return new ParsedDiscTitle(text, null, text);
+                return false;
             }
         }
 
-        if (digits.Length is >= 1 and <= 2
+        return digits.Length is >= 1 and <= 2
             && int.TryParse(digits.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsed)
-            && parsed is >= 1 and <= 6)
-        {
-            slot = parsed;
-        }
-
-        return new ParsedDiscTitle(name.Length > 0 ? name : text, slot, text);
+            && parsed is >= 1 and <= 6
+            && (slot = parsed) != 0;
     }
+
+    private static bool IsSlotTokenChar(char character)
+        => char.IsDigit(character) || character is 'O' or 'o' or 'Q' or 'l' or 'I' or '|' or 'i';
 
     /// <summary>Removes the orange upgrade counter suffix (e.g. "HP +2" → "HP") from a substat label.</summary>
     public static string StripUpgradeCounter(string? label)

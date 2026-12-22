@@ -48,8 +48,19 @@ public sealed class MainForm : Form
     private readonly Button _captureButton = new();
     private readonly Button _openFolderButton = new();
     private readonly Button _ocrButton = new();
+    private readonly Button _showGrayButton = new();
+    private readonly Button _agentCycleButton = new();
     private readonly CheckBox _overlayCheck = new();
     private readonly CheckBox _autoAdvanceCheck = new();
+
+    // Equipment tab recognition test (M4).
+    private readonly Button _equipTabButton = new();
+    private readonly TextBox _equipAgentBox = new();
+    private readonly NumericUpDown _equipSlotSpin = new();
+    private readonly TextBox _equipSetBox = new();
+    private readonly TextBox _equipRarityBox = new();
+    private readonly TextBox _equipLevelBox = new();
+    private readonly TextBox _equipMainStatBox = new();
 
     private readonly Label _ocrStatusLabel = new();
     private readonly PreviewPanel _preview = new();
@@ -109,6 +120,7 @@ public sealed class MainForm : Form
     private bool _verifyScanRunning;
     private readonly ZodFeedClient _zodFeed = new();
 
+    private CancellationTokenSource? _testCts;
     private PaddleOcrRecognizer? _recognizer;
     private ScanProfile _profile;
     private string _currentImagePath = "";
@@ -142,7 +154,7 @@ public sealed class MainForm : Form
         MinimumSize = new Size(1180, 760);
         Size = new Size(1480, 940);
         Font = new Font("Segoe UI", 9f);
-        KeyPreview = false;
+        KeyPreview = true;
 
         BuildLayout();
         _ready = true;
@@ -471,6 +483,65 @@ public sealed class MainForm : Form
         _ocrButton.AutoSize = true;
         _ocrButton.Click += (_, _) => _ = RunOcrOnPreviewAsync();
         buttons.Controls.Add(_ocrButton);
+
+        _showGrayButton.Text = "Show last agent-name grayscale crop";
+        _showGrayButton.AutoSize = true;
+        _showGrayButton.Enabled = false;
+        _showGrayButton.Click += (_, _) => ShowLastGrayCrop();
+        buttons.Controls.Add(_showGrayButton);
+
+        _agentCycleButton.Text = "Agent-name cycle test (live)";
+        _agentCycleButton.AutoSize = true;
+        _agentCycleButton.Padding = new Padding(6, 3, 6, 3);
+        _agentCycleButton.Click += (_, _) => _ = RunAgentCycleTestAsync();
+        buttons.Controls.Add(_agentCycleButton);
+
+        _equipTabButton.Text = "Equipment tab test (live)";
+        _equipTabButton.AutoSize = true;
+        _equipTabButton.Padding = new Padding(6, 3, 6, 3);
+        _equipTabButton.Margin = new Padding(8, 0, 3, 0);
+        _equipTabButton.Click += (_, _) => _ = RunEquipTabTestAsync();
+
+        var equipLabel = new Label { AutoSize = true, Text = "Agent:", Margin = new Padding(6, 6, 3, 0) };
+        _equipAgentBox.Text = "Ben";
+        _equipAgentBox.Width = 80;
+        _equipAgentBox.Margin = new Padding(0, 6, 8, 0);
+        var slotLabel = new Label { AutoSize = true, Text = "Slot:", Margin = new Padding(6, 6, 3, 0) };
+        _equipSlotSpin.Minimum = 1;
+        _equipSlotSpin.Maximum = 6;
+        _equipSlotSpin.Value = 1;
+        _equipSlotSpin.Width = 50;
+        _equipSlotSpin.Margin = new Padding(0, 6, 8, 0);
+        var setLabel = new Label { AutoSize = true, Text = "Set:", Margin = new Padding(6, 6, 3, 0) };
+        _equipSetBox.Text = "WoodpeckerElectro";
+        _equipSetBox.Width = 110;
+        _equipSetBox.Margin = new Padding(0, 6, 8, 0);
+        var rarityLabel = new Label { AutoSize = true, Text = "Rarity:", Margin = new Padding(6, 6, 3, 0) };
+        _equipRarityBox.Text = "S";
+        _equipRarityBox.Width = 36;
+        _equipRarityBox.Margin = new Padding(0, 6, 8, 0);
+        var levelLabel = new Label { AutoSize = true, Text = "Level:", Margin = new Padding(6, 6, 3, 0) };
+        _equipLevelBox.Text = "15";
+        _equipLevelBox.Width = 40;
+        _equipLevelBox.Margin = new Padding(0, 6, 8, 0);
+        var mainStatLabel = new Label { AutoSize = true, Text = "MainStat:", Margin = new Padding(6, 6, 3, 0) };
+        _equipMainStatBox.Text = "atk_";
+        _equipMainStatBox.Width = 64;
+        _equipMainStatBox.Margin = new Padding(0, 6, 0, 0);
+
+        buttons.Controls.Add(_equipTabButton);
+        buttons.Controls.Add(equipLabel);
+        buttons.Controls.Add(_equipAgentBox);
+        buttons.Controls.Add(slotLabel);
+        buttons.Controls.Add(_equipSlotSpin);
+        buttons.Controls.Add(setLabel);
+        buttons.Controls.Add(_equipSetBox);
+        buttons.Controls.Add(rarityLabel);
+        buttons.Controls.Add(_equipRarityBox);
+        buttons.Controls.Add(levelLabel);
+        buttons.Controls.Add(_equipLevelBox);
+        buttons.Controls.Add(mainStatLabel);
+        buttons.Controls.Add(_equipMainStatBox);
 
         _overlayCheck.Text = "Show profile overlay (drag to edit)";
         _overlayCheck.AutoSize = true;
@@ -1574,6 +1645,443 @@ public sealed class MainForm : Form
         }
     }
 
+    private void ShowLastGrayCrop()
+    {
+        var gray = AgentNameRecognizer.LastGrayBitmap;
+        if (gray is null)
+        {
+            _ocrBox.Text = "No agent-name grayscale crop available yet. Run the agent-name cycle test or equipment tab test first.";
+            return;
+        }
+
+        _preview.SetImage((Bitmap)gray.Clone());
+        _preview.SetPlaceholder("Agent-name header region (grayscale, segmented into lines before OCR). Run a test to refresh.");
+        _ocrBox.Text = $"Showing last agent-name grayscale crop ({gray.Width}x{gray.Height}).";
+        AppendLog(_ocrBox.Text);
+        _showGrayButton.Enabled = true;
+    }
+
+    private async Task RunAgentCycleTestAsync()
+    {
+        if (_busy)
+        {
+            return;
+        }
+
+        var status = OcrModelPreflight.Check(loadSession: false);
+        if (!status.Ok)
+        {
+            RefreshOcrStatus();
+            var message = $"{status.Summary}: {status.Detail}";
+            _ocrBox.Text = message;
+            AppendLog(message);
+            return;
+        }
+
+        var profile = _profile;
+        if (profile is null)
+        {
+            _ocrBox.Text = "No layout profile selected.";
+            return;
+        }
+
+        if (!profile.Rectangles.TryGetValue("agentNameHeader", out var headerRect) ||
+            !profile.Points.TryGetValue("agentBarRightArrow", out var arrow))
+        {
+            _ocrBox.Text = "Profile is missing agentNameHeader rectangle or agentBarRightArrow point. Add them in the profile editor.";
+            AppendLog(_ocrBox.Text);
+            return;
+        }
+
+        var maxClicks = 80;
+        var settleMs = 400;
+        var header = new Rectangle(headerRect[0], headerRect[1], headerRect[2] - headerRect[0], headerRect[3] - headerRect[1]);
+
+        _testCts?.Dispose();
+        _testCts = new CancellationTokenSource();
+
+        _busy = true;
+        _agentCycleButton.Enabled = false;
+        _ocrButton.Enabled = false;
+        Cursor = Cursors.WaitCursor;
+
+        var sb = new StringBuilder();
+        void LogLine(string line)
+        {
+            sb.AppendLine(line);
+            AppendLog(line);
+        }
+
+        try
+        {
+            _recognizer ??= new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
+
+            using var window = GameWindow.Find(_processBox.Text.Trim());
+            window.ConfigureCaptureMode(CaptureMode.Gdi, null);
+            window.BringToFront();
+
+            string? firstKey = null;
+            var consecutiveFailures = 0;
+
+            for (var step = 0; step < maxClicks; step++)
+            {
+                _testCts.Token.ThrowIfCancellationRequested();
+                using var frame = window.CaptureFrame(window.ClientScreenRect);
+                using var bitmap = frame.ToBitmap();
+                var scaled = CaptureInspector.ScaleProfileRect(profile, header, bitmap.Size);
+                var match = AgentNameRecognizer.Recognize(bitmap, scaled, _catalogs, _recognizer);
+                if (step == 0)
+                {
+                    LogLine($"header rect=[{scaled.X},{scaled.Y} {scaled.Width}x{scaled.Height}] on {bitmap.Width}x{bitmap.Height} capture");
+                }
+            var line = match.Recognized
+                ? $"{match.AgentKey} ({match.AgentName}) raw=\"{match.RawText}\""
+                : $"UNREADABLE ({match.Problem ?? "no text"})";
+            LogLine($"step={step:D2} name={line}");
+            if (match.Recognized)
+            {
+                consecutiveFailures = 0;
+                if (firstKey is null)
+                {
+                    firstKey = match.AgentKey;
+                    LogLine($"first={firstKey}");
+                }
+                else if (step > 0 && string.Equals(match.AgentKey, firstKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    LogLine($"cycled back to {firstKey} after {step} right-arrow clicks");
+                    _ocrBox.Text = sb.ToString();
+                    return;
+                }
+            }
+            else
+            {
+                consecutiveFailures++;
+                if (consecutiveFailures >= 8)
+                {
+                    LogLine("error=too many consecutive unreadable agent names — tune the agentNameHeader rectangle.");
+                    break;
+                }
+            }
+
+                if (step + 1 < maxClicks)
+                {
+                    var cx = (int)Math.Round(arrow[0] * window.ClientScreenRect.Width / (double)profile.StandardScreen[0]);
+                    var cy = (int)Math.Round(arrow[1] * window.ClientScreenRect.Height / (double)profile.StandardScreen[1]);
+                    var screen = new Point(window.ClientScreenRect.X + cx, window.ClientScreenRect.Y + cy);
+                    window.LeftClick(screen, Math.Max(0, profile.ClickDelayMs));
+                    await Task.Delay(settleMs);
+                }
+            }
+
+            LogLine($"error=did not cycle back to {firstKey} within {maxClicks} clicks");
+        }
+        catch (OperationCanceledException)
+        {
+            LogLine("agent-cycle test cancelled by user.");
+        }
+        catch (Exception ex)
+        {
+            LogLine($"agent-cycle test failed: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            _ocrBox.Text = sb.ToString();
+            Cursor = Cursors.Default;
+            _agentCycleButton.Enabled = true;
+            _ocrButton.Enabled = true;
+            _showGrayButton.Enabled = AgentNameRecognizer.LastGrayBitmap is not null;
+            _busy = false;
+            _testCts?.Dispose();
+            _testCts = null;
+        }
+    }
+
+    private async Task RunEquipTabTestAsync()
+    {
+        if (_busy)
+        {
+            return;
+        }
+
+        var status = OcrModelPreflight.Check(loadSession: false);
+        if (!status.Ok)
+        {
+            RefreshOcrStatus();
+            var message = $"{status.Summary}: {status.Detail}";
+            _ocrBox.Text = message;
+            AppendLog(message);
+            return;
+        }
+
+        var profile = _profile;
+        if (profile is null)
+        {
+            _ocrBox.Text = "No layout profile selected.";
+            return;
+        }
+
+        var requiredPoints = new[] { "equipmentTab", $"discSlot{(int)_equipSlotSpin.Value}" };
+        var missing = new List<string>();
+        foreach (var key in requiredPoints)
+        {
+            if (!profile.Points.ContainsKey(key)) missing.Add(key);
+        }
+        foreach (var key in new[] { "agentNameHeader", "discGridRect", "name", "level", "mainStat", "mainStatValue", "subStat1", "subStatValue1", "subStat2", "subStatValue2", "subStat3", "subStatValue3", "subStat4", "subStatValue4" })
+        {
+            if (!profile.Rectangles.ContainsKey(key)) missing.Add(key);
+        }
+        if (missing.Count > 0)
+        {
+            _ocrBox.Text = "Profile is missing: " + string.Join(", ", missing) + ". Add them in the profile editor.";
+            AppendLog(_ocrBox.Text);
+            return;
+        }
+
+        var agentKey = _equipAgentBox.Text.Trim();
+        if (agentKey.Length == 0)
+        {
+            _ocrBox.Text = "Enter an agent key (e.g. Ben).";
+            return;
+        }
+
+        var setKey = _equipSetBox.Text.Trim();
+        var rarity = _equipRarityBox.Text.Trim();
+        if (rarity.Length == 0) rarity = "S";
+        var levelOpt = _equipLevelBox.Text.Trim();
+        if (!int.TryParse(levelOpt, out var level) || level < 1 || level > 15)
+        {
+            _ocrBox.Text = "Enter a valid level (1-15).";
+            return;
+        }
+        var mainStatKey = _equipMainStatBox.Text.Trim();
+        if (mainStatKey.Length == 0)
+        {
+            _ocrBox.Text = "Enter a main stat key (e.g. atk_).";
+            return;
+        }
+
+        var slotNumber = (int)_equipSlotSpin.Value;
+
+        var sb = new StringBuilder();
+        void LogLine(string line)
+        {
+            sb.AppendLine(line);
+            AppendLog(line);
+        }
+
+        LogLine($"equip-tab test: agent={agentKey} slot={slotNumber} target={setKey}[{slotNumber}] {rarity} Lv.{level} {mainStatKey}");
+
+        _testCts?.Dispose();
+        _testCts = new CancellationTokenSource();
+
+        _busy = true;
+        _equipTabButton.Enabled = false;
+        _ocrButton.Enabled = false;
+        Cursor = Cursors.WaitCursor;
+
+        try
+        {
+            using var recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
+            var catalogs = GameCatalogs.LoadDefault();
+
+            using var window = GameWindow.Find(_processBox.Text.Trim());
+            window.ConfigureCaptureMode(CaptureMode.Gdi, null);
+            window.BringToFront();
+
+            // 1. Confirm the expected agent is on screen via name header OCR.
+            using var frame0 = window.CaptureFrame(window.ClientScreenRect);
+            using var bitmap0 = frame0.ToBitmap();
+            var headerRect = CaptureInspector.ScaleProfileRect(profile, new Rectangle(
+                profile.Rectangles["agentNameHeader"][0], profile.Rectangles["agentNameHeader"][1],
+                profile.Rectangles["agentNameHeader"][2] - profile.Rectangles["agentNameHeader"][0],
+                profile.Rectangles["agentNameHeader"][3] - profile.Rectangles["agentNameHeader"][1]), bitmap0.Size);
+            LogLine($"header rect=[{headerRect.X},{headerRect.Y} {headerRect.Width}x{headerRect.Height}] on {bitmap0.Width}x{bitmap0.Height} capture");
+            var nameResult = AgentNameRecognizer.Recognize(bitmap0, headerRect, catalogs, recognizer);
+            if (!nameResult.Recognized)
+            {
+                LogLine($"agent name not readable: {nameResult.Problem}");
+                _ocrBox.Text = sb.ToString();
+                return;
+            }
+            LogLine($"screen agent={nameResult.AgentKey} ({nameResult.AgentName}) raw=\"{nameResult.RawText}\"");
+            if (!string.Equals(nameResult.AgentKey, agentKey, StringComparison.OrdinalIgnoreCase))
+            {
+                LogLine($"expected agent {agentKey}, screen shows {nameResult.AgentKey} — aborting.");
+                _ocrBox.Text = sb.ToString();
+                return;
+            }
+
+            // 2. Open the Equipment tab.
+            var tabPoint = profile.Points["equipmentTab"];
+            var tabScreen = new Point(
+                window.ClientScreenRect.X + (int)Math.Round(tabPoint[0] * window.ClientScreenRect.Width / (double)profile.StandardScreen[0]),
+                window.ClientScreenRect.Y + (int)Math.Round(tabPoint[1] * window.ClientScreenRect.Height / (double)profile.StandardScreen[1]));
+            LogLine($"clicking Equipment tab at {tabScreen.X},{tabScreen.Y}");
+            if (!await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
+                    window, profile, tabScreen, UiPanelWaits.EquipmentTabProbe, _testCts.Token))
+            {
+                LogLine("Equipment tab did not open — tune equipmentTab point.");
+                _ocrBox.Text = sb.ToString();
+                return;
+            }
+            LogLine("Equipment tab opened.");
+
+            // 3. Select the target slot. Entering the Equipment tab does not show the disc list by
+            //    itself: a disc slot (the six loadout slots on the wheel) must be clicked first.
+            var slotKey = $"discSlot{slotNumber}";
+            var slotPoint = profile.Points[slotKey];
+            var slotScreen = new Point(
+                window.ClientScreenRect.X + (int)Math.Round(slotPoint[0] * window.ClientScreenRect.Width / (double)profile.StandardScreen[0]),
+                window.ClientScreenRect.Y + (int)Math.Round(slotPoint[1] * window.ClientScreenRect.Height / (double)profile.StandardScreen[1]));
+            var gridCoords = profile.Rectangles["discGridRect"];
+            var gridProbe = Rectangle.FromLTRB(gridCoords[0], gridCoords[1], gridCoords[2], gridCoords[3]);
+            var listOpened = false;
+            for (var attempt = 0; attempt < 2 && !listOpened; attempt++)
+            {
+                if (attempt > 0)
+                {
+                    LogLine($"slot {slotNumber} disc list still closed — retrying slot click.");
+                    await Task.Delay(300, _testCts.Token);
+                }
+
+                LogLine($"clicking slot {slotNumber} at {slotScreen.X},{slotScreen.Y}");
+                listOpened = await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
+                    window, profile, slotScreen, gridProbe, _testCts.Token);
+            }
+            if (!listOpened)
+            {
+                LogLine($"disc list for slot {slotNumber} did not open — tune discSlot{slotNumber} point.");
+                _ocrBox.Text = sb.ToString();
+                return;
+            }
+            LogLine($"slot {slotNumber} disc list opened.");
+
+            // 4. Page through the disc list, reading each tile's detail panel.
+            var gridRect = profile.Rectangles["discGridRect"];
+            var grid = new Rectangle(gridRect[0], gridRect[1], gridRect[2] - gridRect[0], gridRect[3] - gridRect[1]);
+            var columns = Math.Max(1, profile.VisibleColumns);
+            var rows = Math.Max(1, profile.VisibleRows);
+            var cellW = grid.Width / columns;
+            var cellH = grid.Height / rows;
+
+            // The agent Equipment disc list is a 4x5 viewport without game-driven auto-scroll.
+            // One wheel notch scrolls one row, so advance one full page by rolling it by
+            // `rows` notches (5 notches for the current 5-row page).
+            var wheelArea = profile.Points.TryGetValue("listWheelArea", out var wheelAreaPoint)
+                && wheelAreaPoint.Length == 2
+                ? wheelAreaPoint
+                : new[] { grid.Left + grid.Width / 2, grid.Top + grid.Height / 2 };
+            var wheelScreen = new Point(
+                window.ClientScreenRect.X + (int)Math.Round(wheelArea[0] * window.ClientScreenRect.Width / (double)profile.StandardScreen[0]),
+                window.ClientScreenRect.Y + (int)Math.Round(wheelArea[1] * window.ClientScreenRect.Height / (double)profile.StandardScreen[1]));
+
+            var target = new DiscDto
+            {
+                SetKey = setKey,
+                SlotKey = slotNumber.ToString(),
+                Rarity = rarity,
+                Level = level,
+                MainStatKey = mainStatKey,
+                Substats = new List<DiscSubstatDto>()
+            };
+
+            var maxPages = 100;
+            var pagesScanned = 0;
+            var discsRead = 0;
+            var found = false;
+
+            for (var page = 0; page < maxPages; page++)
+            {
+                _testCts.Token.ThrowIfCancellationRequested();
+                pagesScanned++;
+
+                var pageFound = false;
+                for (var row = 0; row < rows && !pageFound; row++)
+                {
+                    for (var col = 0; col < columns; col++)
+                    {
+                        var tileCenter = new Point(
+                            grid.Left + col * cellW + cellW / 2,
+                            grid.Top + row * cellH + cellH / 2);
+                        var tileScaleX = window.ClientScreenRect.Width / (double)profile.StandardScreen[0];
+                        var tileScaleY = window.ClientScreenRect.Height / (double)profile.StandardScreen[1];
+                        var screenTile = new Point(
+                            window.ClientScreenRect.X + (int)Math.Round(tileCenter.X * tileScaleX),
+                            window.ClientScreenRect.Y + (int)Math.Round(tileCenter.Y * tileScaleY));
+                        await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
+                            window, profile, screenTile, UiPanelWaits.DetailPanelProbe, _testCts.Token);
+
+                        using var detailFrame = window.CaptureFrame(window.ClientScreenRect);
+                        using var detailBitmap = detailFrame.ToBitmap();
+
+                        var readings = CaptureInspector.RecognizeProfileRois(
+                            detailBitmap, profile, recognizer,
+                            new[] { "name", "level", "mainStat", "mainStatValue",
+                                "subStat1", "subStatValue1", "subStat2", "subStatValue2",
+                                "subStat3", "subStatValue3", "subStat4", "subStatValue4" });
+                        var texts = readings.ToDictionary(r => r.Key, r => r.Text, StringComparer.Ordinal);
+                        var state = DiscStateProbe.Read(detailBitmap, profile);
+                        var panel = DiscPanelText.ParsePanel(key => texts.GetValueOrDefault(key));
+                        var interpretation = DiscPanelInterpreter.Interpret(catalogs, panel, state.Rarity, slotNumber);
+
+                        if (interpretation.Disc is { } observed)
+                        {
+                            discsRead++;
+                            LogLine($"page {page} tile [{row},{col}]: {observed.SetKey}[{observed.SlotKey}] {observed.Rarity} Lv.{observed.Level} {observed.MainStatKey}");
+                            if (DiscMatcher.Matches(target, observed))
+                            {
+                                LogLine($"MATCH on page {page} tile [{row},{col}]");
+                                found = true;
+                                pageFound = true;
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            LogLine($"page {page} tile [{row},{col}]: UNREADABLE ({interpretation.ProblemSummary})");
+                        }
+                    }
+                }
+
+                if (found) break;
+
+                if (page + 1 >= maxPages) break;
+
+                // Scroll down by one full page (5 notches for the 5 visible rows) and stop when
+                // the grid no longer changes (bottom of the disc list).
+                var moved = await UiPanelWaits.ScrollListByNotchesAsync(
+                    window, profile, wheelScreen, grid, rows, _testCts.Token);
+                if (!moved)
+                {
+                    LogLine($"reached end of disc list after page {page}.");
+                    break;
+                }
+            }
+
+            LogLine(found ? $"TARGET FOUND after {pagesScanned} page(s), {discsRead} disc(s) read."
+                : $"TARGET NOT FOUND after {pagesScanned} page(s), {discsRead} disc(s) read.");
+        }
+        catch (OperationCanceledException)
+        {
+            LogLine("equip-tab test cancelled by user.");
+        }
+        catch (Exception ex)
+        {
+            LogLine($"equip-tab test failed: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            _ocrBox.Text = sb.ToString();
+            Cursor = Cursors.Default;
+            _equipTabButton.Enabled = true;
+            _ocrButton.Enabled = true;
+            _showGrayButton.Enabled = AgentNameRecognizer.LastGrayBitmap is not null;
+            _busy = false;
+            _testCts?.Dispose();
+            _testCts = null;
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Misc UI helpers
     // ---------------------------------------------------------------------------------------------
@@ -2482,6 +2990,18 @@ public sealed class MainForm : Form
         _recognizer = null;
         _preview.SetImage(null);
         base.OnFormClosed(e);
+    }
+
+    /// <summary>Escape force-stops any running agent-name / equipment test.</summary>
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Escape && _testCts is { IsCancellationRequested: false })
+        {
+            _testCts.Cancel();
+            AppendLog("Test cancelled by user (Escape).");
+            e.Handled = true;
+        }
     }
 
     /// <summary>
