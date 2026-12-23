@@ -10,6 +10,7 @@ using ZZZManager.Ocr;
 using ZZZManager.Scanning;
 using ZZZManager.Server;
 
+#if DEBUG
 namespace ZZZManager.Ui;
 
 /// <summary>
@@ -129,6 +130,7 @@ public sealed class MainForm : Form
     private readonly GameEquipmentActionSource _equipmentSource;
     private readonly ManagerInstructionExecutor _instructionExecutor;
     private readonly ManagerServer _managerServer;
+    private readonly FailureDiagnostics _diagnostics = new();
     private readonly HttpClient _serverHttp = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     {
         Timeout = TimeSpan.FromSeconds(10),
@@ -186,6 +188,9 @@ public sealed class MainForm : Form
         _managerServer = new ManagerServer(_jobEngine, _managerSettings, IsGameProcessRunning);
         _jobEngine.Log += AppendManagerLog;
         _managerServer.Log += AppendManagerLog;
+        _diagnostics.ProcessName = DefaultProcessName;
+        _diagnostics.Log += AppendManagerLog;
+        _jobEngine.InstructionFailed += failure => _diagnostics.CaptureFailure(failure);
         _zodFeed.Log += AppendManagerLog;
         _zodFeed.Start();
 
@@ -820,6 +825,7 @@ public sealed class MainForm : Form
         }
 
         _serverProcessName = processName;
+        _diagnostics.ProcessName = processName;
 
         try
         {
@@ -840,6 +846,7 @@ public sealed class MainForm : Form
             _windowStatusLabel.Text =
                 $"Window found: client {client.Width}×{client.Height} at ({client.X},{client.Y}), DPI {window.Dpi}, {backendText}. {sizeNote}.";
             _serverProcessName = processName;
+            _diagnostics.ProcessName = processName;
             _windowStatusLabel.ForeColor = client.Width == 1920 && client.Height == 1080
                 ? Color.FromArgb(0, 110, 60)
                 : Color.FromArgb(170, 70, 0);
@@ -3408,6 +3415,7 @@ public sealed class MainForm : Form
 
     private void AppendManagerLog(string message)
     {
+        _diagnostics.AddLog(message);
         if (IsDisposed || Disposing)
         {
             return;
@@ -4621,3 +4629,4 @@ public sealed class MainForm : Form
         }
     }
 }
+#endif

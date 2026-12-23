@@ -27,8 +27,61 @@ internal static class Program
 
         NativeMethods.TryEnablePerMonitorDpiAwareness();
         ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm());
-        return 0;
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) => ReportUiCrash(e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            WriteCrashLog(e.ExceptionObject as Exception ?? new Exception(e.ExceptionObject?.ToString() ?? "Unknown error"));
+        try
+        {
+#if DEBUG
+            // Debug builds keep the calibration, capture, OCR and test tools.
+            Application.Run(new MainForm());
+#else
+            // Release builds and the release package show only the end-user manager window.
+            Application.Run(new UserMainForm());
+#endif
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            ReportUiCrash(ex);
+            return 1;
+        }
+    }
+
+    private static void ReportUiCrash(Exception exception)
+    {
+        var logPath = WriteCrashLog(exception);
+        try
+        {
+            MessageBox.Show(
+                $"ZZZ Manager stopped because of an error.\n\n{exception.Message}\n\n" +
+                (logPath is null ? "The error log could not be written." : $"Details were written to:\n{logPath}"),
+                "ZZZ Manager error",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
+        catch
+        {
+        }
+    }
+
+    private static string? WriteCrashLog(Exception exception)
+    {
+        try
+        {
+            var directory = AppPaths.DataDirectory;
+            Directory.CreateDirectory(directory);
+            var path = Path.Combine(directory, "error.log");
+            File.AppendAllText(
+                path,
+                $"[{DateTimeOffset.Now:O}] ZZZ Manager {AppInfo.Version} ({AppInfo.AssemblyVersion})\n{exception}\n\n");
+            return path;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static int RunCommandLine(string[] args)
@@ -72,7 +125,7 @@ internal static class Program
               ZZZManager.exe --preflight                    Report profiles, OCR model and game window status (JSON).
               ZZZManager.exe --capture <shot-id> [options]  Capture the game client area for a checklist shot.
                   --process <name>     Game process name (default: ZenlessZoneZero).
-                  --backend gdi|dxgi   Capture backend (default: gdi).
+                  --backend gdi|dxgi|wgc   Capture backend (default: gdi).
                   --out <dir>          Capture folder (default: <repo>/calibration/captures).
                   --profile <name>     Layout profile name (default: warehouse-en-1920x1080).
                   --note <text>        Note stored in the JSON sidecar.
@@ -99,11 +152,11 @@ internal static class Program
                                     main stat and sub-stats, press Tune x01/x10, skip the animation, verify the
                                     Tuning Results screen and press Return or Tune Again.
               ZZZManager.exe --filter-test [--context warehouse|agent] [--sets <key,key> | --all-sets] [--partitions <n,n>]
-                              [--profile <name>] [--process <name>] [--backend gdi|dxgi] [--no-front] [--dry-run]
+                              [--profile <name>] [--process <name>] [--backend gdi|dxgi|wgc] [--no-front] [--dry-run]
                                     Exercise the in-game Drive Disc filter: apply the given sets/partitions, verify,
                                     then reset and verify the empty filter state. --dry-run prints the request only.
                                     --all-sets tries every set in the catalog (reads all dialog pages).
-              ZZZManager.exe --scan-verify [--process <name>] [--backend gdi|dxgi]
+              ZZZManager.exe --scan-verify [--process <name>] [--backend gdi|dxgi|wgc]
                               [--profile <name>] [--json] [--filter-set <key,key>] [--filter-slot <1-6,1-6>]
                                     Walk Drive Disc storage (opens it with B from the in-game screen if needed; verify only, no action keys).
                                     With --filter-set/--filter-slot the list is filtered first and cleared afterwards.
@@ -202,7 +255,7 @@ internal static class Program
     {
         if (args.Length < 2 || args[1].StartsWith("--", StringComparison.Ordinal))
         {
-            Console.Error.WriteLine("Usage: ZZZManager.exe --capture <shot-id> [--process name] [--backend gdi|dxgi] [--out dir] [--profile name] [--note text] [--no-front]");
+            Console.Error.WriteLine("Usage: ZZZManager.exe --capture <shot-id> [--process name] [--backend gdi|dxgi|wgc] [--out dir] [--profile name] [--note text] [--no-front]");
             return 2;
         }
 
@@ -918,7 +971,7 @@ internal static class Program
             return mode;
         }
 
-        throw new ArgumentException($"Unknown capture backend: {value}. Expected gdi or dxgi.");
+        throw new ArgumentException($"Unknown capture backend: {value}. Expected gdi, dxgi or wgc.");
     }
 
     private static string? ReadOption(string[] args, string optionName)

@@ -1,6 +1,6 @@
 # ZZZ Manager — Implementation Plan
 
-Status: M0-M5 are implemented and live-validated; Drive Disc Customization (`POST /tune`) is implemented and live-validated for the Return flow (`after: "again"` is not live-confirmed yet); M6 (hardening, packaging, docs and live validation against the deployed site) remains. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
+Status: M0-M5 are implemented and live-validated; Drive Disc Customization (`POST /tune`) is implemented and live-validated for the Return flow (`after: "again"` is not live-confirmed yet); M6 hardening, packaging and docs are implemented (`MANAGER_API.md`, `scripts/package.ps1`); live validation against the deployed website remains. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
 
 ## 1. Goal
 
@@ -312,7 +312,7 @@ after each key.
 | M3 | `T`/`R` executor with post-press verification; `/lock` and `/dismantle` work end to end; tested from the site's Disc management page. |
 | M4 | `/equip` recognition: agent-name OCR and agent-bar cycling, Equipment tab, slot list filtering/paging, tile/preview matching. |
 | M5 | `/equip` execution: Equip/Replace, owner-switch prompt, unequip, slot verification; tested from the site's Equip in Game button. |
-| M6 | Hardening, packaging, docs (`MANAGER_API.md` equivalent), live validation against the deployed site. |
+| M6 | Hardening (loopback Host check, strict origins, connection cap, atomic settings, crash log), packaging (`scripts/package.ps1`, self-contained win-x64 zip + SHA-256), docs (`MANAGER_API.md`, README/PLAN updates), live validation against the deployed site. Hardening, packaging and docs are done; live validation against the deployed site is pending. |
 
 ## 10. Risks and open points
 
@@ -327,7 +327,8 @@ after each key.
 
 ## 11. Next steps
 
-M0–M2 are done (calibration
-foundation, local API/job engine/matcher, English warehouse scan with verify-only report and the
-ZOD live feed client). Next is **M3**: the `T`/`R` executor with post-press verification so `/lock`
-and `/dismantle` work end to end from the site's Disc management page.
+M0–M5 and the `/tune` Return flow are done and live-validated. M6 hardening, packaging
+(`scripts/package.ps1`, self-contained win-x64 zip) and docs (`MANAGER_API.md`) are done.
+Next: run the deployed-site validation checklist in [MANAGER_API.md](MANAGER_API.md) — configure
+the deployed site origin, run real `/lock`, `/dismantle`, `/equip` and `/tune` jobs from the live
+site — and confirm `/tune` `after: "again"` in the live game.

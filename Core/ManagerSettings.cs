@@ -50,8 +50,24 @@ public sealed class ManagerSettings
         Normalize();
         Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
         var temp = SettingsPath + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(this, JsonDefaults.Settings));
-        File.Move(temp, SettingsPath, overwrite: true);
+        try
+        {
+            File.WriteAllText(temp, JsonSerializer.Serialize(this, JsonDefaults.Settings));
+            File.Move(temp, SettingsPath, overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(temp))
+                {
+                    File.Delete(temp);
+                }
+            }
+            catch
+            {
+            }
+        }
     }
 
     public void Normalize()
@@ -85,7 +101,11 @@ public sealed class ManagerSettings
         }
 
         if (!Uri.TryCreate(origin.Trim(), UriKind.Absolute, out var uri)
-            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+            || !string.IsNullOrEmpty(uri.UserInfo)
+            || (uri.AbsolutePath.Length > 1)
+            || uri.Query.Length > 0
+            || uri.Fragment.Length > 0)
         {
             return false;
         }

@@ -1,23 +1,26 @@
 # ZZZ Manager
 
 A local Windows tool that reads the English **Zenless Zone Zero** Drive Disc storage with computer
-vision / OCR (PP-OCRv5) and will manage discs in game (lock / unlock / mark as discarded and
-equip-in-game) for the zenless-optimizer companion site.
+vision / OCR (PP-OCRv5) and manages discs in game (lock / unlock, mark as discarded, equip in game
+and create discs through Drive Disc Customization) for the zenless-optimizer companion site.
 
 ZZZ Manager is a fork of [ZZZ-Scanner.Next](https://github.com/ZztIsolation/ZZZ-Scanner.Next)
 (MIT, Copyright (c) 2025 TeaHeart), retargeted to .NET 10 and stripped down to an English-only
 foundation. The optimizer web integration, Helper/Launcher, Chinese data/strings, fast-OCR shadow
 tooling and the export/cleaning pipeline were removed. See [PLAN.md](PLAN.md) for the roadmap.
 
-## Current status: M3 — T/R action execution with post-press verification (/lock, /dismantle)
+## Current status: M6 — hardening, packaging, docs and deployed-site validation
 
-The M0 calibration foundation, the M1 server/matching layer and the M2 verify-only warehouse
-scan are in place:
+The M0–M5 calibration, server/matching, warehouse scan, action execution and equip flows are in
+place and live-validated, and `POST /tune` is implemented and live-validated for the Return flow.
+The M6 hardening, packaging and documentation work is complete; live validation against the
+deployed website is the remaining M6 item.
 
 - Game window detection (`ZenlessZoneZero` by default) with client size, DPI and capture backend
   reporting; refuses to run when the game needs elevation.
-- GDI and DXGI desktop capture, click / wheel / drag input, selection-anchor scrolling and the
-  visual preflight evaluators inherited from the upstream scanner (fail-closed checks included).
+- GDI and DXGI desktop capture (GDI default) plus opt-in Windows Graphics Capture (WGC) window
+  capture, click / wheel / drag input, selection-anchor scrolling and the visual preflight
+  evaluators inherited from the upstream scanner (fail-closed checks included).
 - PP-OCRv5 mobile recognizer runtime with a startup preflight (file presence, pinned SHA-256, ONNX
   session load).
 - Calibration window: guided shot checklist, one-click / global-hotkey capture of the game client
@@ -109,6 +112,25 @@ scan are in place:
   dry run/live) that selects only the main stat and no substats on the Stats Selection screen.
   Leave Main stat empty for a random main stat (partitions 4-6); the Count selector is locked to
   `x01` while a main stat is filled in.
+- **M6 hardening, packaging and docs**: the server rejects non-loopback `Host` headers (DNS
+  rebinding defence), validates origins strictly, caps concurrent clients at 16, keeps the 20 s
+  request timeout / 64 KB header / 5 MB body limits, saves settings atomically and writes UI
+  crash details to `Data\error.log`. On a failed instruction (`ui_error` / `ocr_error`) the app
+  saves the last screen image, a short activity log and a state JSON into `Data\diagnostics`
+  (newest 30 failure sets are kept); the release window has **Open logs folder** and
+  **Export diagnostics…** buttons to open that folder or save a zip with the diagnostics,
+  settings, `error.log` and a summary. While a job runs, a click-through animated GIF
+  (`Data\indicator.gif`) bounces around the screen; the overlay is click-through, never takes
+  focus, is excluded from screen capture by `WDA_EXCLUDEFROMCAPTURE` and stays visible during
+  game captures (it is never hidden or re-shown, so it does not flicker), and stays hidden if
+  Windows does not support capture exclusion, so it cannot cover the game capture or receive
+  mouse/keyboard input. Release builds use a clean end-user window
+  (`UserMainForm`: server controls, allowed website address, status, cancel button, activity log
+  with the diagnostics buttons, with a Catppuccin Mocha dark theme); the full
+  calibration, capture, OCR, filter/tune test and HTTP test tools remain in Debug builds
+  (`MainForm`). `scripts/package.ps1` builds a self-contained `win-x64` release zip with the OCR
+  model, data and docs plus a SHA-256 file; [MANAGER_API.md](MANAGER_API.md) documents the API,
+  deployed-site setup, security and validation checklist.
 - **ZOD live feed client (M2)**: connects to `ws://127.0.0.1:23313/ws`, reconnects every 5 s and
   keeps the latest snapshot as in-app context (Manager status line; never used instead of
   on-screen verification).
@@ -118,10 +140,32 @@ scan are in place:
 ## Requirements
 
 - Windows 10/11 x64
-- .NET SDK 10.0 (`net10.0-windows`, Windows Forms)
-- The game running in English at 1920×1080 (windowed or borderless) for calibration captures
+- Release package: no .NET runtime or SDK needed (self-contained `win-x64`)
+- Building from source: .NET SDK 10.0 (`net10.0-windows`, Windows Forms) and PowerShell
+- The game running in English at 1920×1080 (windowed or borderless) for calibration captures and
+  live jobs
 
 ## Getting started
+
+### Run the release package
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+```
+
+The script verifies/downloads the OCR model, runs the unit tests, publishes a self-contained
+`win-x64` build and writes `dist\ZZZManager-<version>-win-x64.zip` plus a `.sha256` checksum.
+Use `-SkipTests` only for local quick builds. Extract the zip to a writable folder (not
+`Program Files`) and run `ZZZManager.exe`; the package includes the OCR model, data and docs.
+The binary is not code-signed, so SmartScreen may ask for confirmation. The release window shows
+only the end-user controls: server start/stop, port, manager enabled, dry run, in-game filters,
+allowed website address, job status, cancel button and activity log. Setup, the HTTP API,
+security notes and the deployed-site validation checklist are in [MANAGER_API.md](MANAGER_API.md).
+
+### Build and run from source
+
+Debug builds open the developer window with calibration, capture, OCR tests, filter/tune test
+groups and the HTTP test client. Release builds open the end-user window.
 
 ```powershell
 # 1. Fetch the pinned PP-OCRv5 model (not tracked in Git; verifies SHA-256)
@@ -139,11 +183,15 @@ dotnet run --project ZZZManager.csproj -c Debug
 dotnet run --project tests\ZZZManager.Tests\ZZZManager.Tests.csproj -c Debug
 ```
 
-### Using the Manager tab (M1)
+### Using the Manager tab (M1, developer/Debug window)
 
-1. Open the **Manager server & test panel (M1)** tab.
-2. Check the port (`8765` by default), **Manager enabled**, **Dry run**, and optionally add the
-   public site origin under additional allowed origins (loopback origins are always allowed).
+The release window exposes the same server settings and log without the test groups below.
+
+1. Open the **Manager server & test panel (M1)** tab in a Debug build.
+2. Check the port (`8765` by default), **Manager enabled**, **Dry run**, and add the deployed site
+   origin (for example `https://your-site.example`) under additional allowed origins; loopback
+   origins are always allowed. See [MANAGER_API.md](MANAGER_API.md) for deployed-site setup and
+   browser local-network permissions.
 3. Click **Start server**. `GET http://127.0.0.1:8765/health` should report `"status":"ok"`.
 4. Pick an endpoint, adjust the example JSON if needed and click **Send job**. The test client
    posts to the real endpoint, polls `/status` and displays the `/result` payload. In M3 the job
@@ -199,21 +247,21 @@ capture health score.
 ```text
 ZZZManager.exe                                          Open the calibration window.
 ZZZManager.exe --list-shots                             List calibration shot ids.
-ZZZManager.exe --preflight [--process name] [--backend gdi|dxgi] [--out dir]
+ZZZManager.exe --preflight [--process name] [--backend gdi|dxgi|wgc] [--out dir]
                                                         JSON report: profiles, OCR model, game window.
-ZZZManager.exe --capture <shot-id> [--process name] [--backend gdi|dxgi] [--out dir]
+ZZZManager.exe --capture <shot-id> [--process name] [--backend gdi|dxgi|wgc] [--out dir]
                [--profile name] [--note text] [--no-front]
                                                         Capture a shot without opening the window.
 ZZZManager.exe --ocr-smoke [--image <png>] [--profile name]
                                                         Load the OCR runtime and optionally OCR a capture
                                                         (prints panel state and fingerprint too).
-ZZZManager.exe --scan-verify [--process name] [--backend gdi|dxgi] [--profile name] [--json]
+ZZZManager.exe --scan-verify [--process name] [--backend gdi|dxgi|wgc] [--profile name] [--json]
                [--filter-set key,key] [--filter-slot 1-6,1-6] [--dry-run]
                                                         Walk the open Drive Disc storage (verify only).
                                                         --filter-set/--filter-slot filter first (cleared
                                                         afterwards); --dry-run skips filtering.
 ZZZManager.exe --filter-test [--context warehouse|agent] [--sets key,key | --all-sets] [--partitions 0-5,0-5]
-               [--profile name] [--process name] [--backend gdi|dxgi] [--no-front] [--dry-run]
+               [--profile name] [--process name] [--backend gdi|dxgi|wgc] [--no-front] [--dry-run]
                                                         Apply a filter, verify it, then reset and verify
                                                         the empty filter state (--dry-run only prints).
                                                         --all-sets tries every catalog set (all dialog pages).
@@ -236,6 +284,7 @@ ZZZManager.exe --tune --set <key> [--slot <1-6|random>] [--mainstat <key>] [--su
 
 | Path | Purpose |
 |---|---|
+| `MANAGER_API.md` | Local API contract, release setup, deployed-site connection, security and troubleshooting. |
 | `Program.cs` | Entry point: WinForms calibration window and CLI commands. |
 | `Ui/MainForm.cs` | Calibration / capture window. |
 | `Calibration/` | Shot checklist, capture service, metadata, overlay renderer, OCR inspector. |
@@ -249,6 +298,7 @@ ZZZManager.exe --tune --set <key> [--slot <1-6|random>] [--mainstat <key>] [--su
 | `tests/ZZZManager.Tests/` | Dependency-free console test runner for the Core + Server layers. |
 | `Resources/models/` | PP-OCRv5 ONNX model (downloaded, gitignored) and character dictionary. |
 | `scripts/fetch-ocr-model.ps1` | Pinned model download + SHA-256 verification. |
+| `scripts/package.ps1` | Self-contained win-x64 release build, checks and zip + SHA-256 output. |
 | `calibration/` | Notes for the capture folder (captures themselves are gitignored). |
 
 ## Attribution and license

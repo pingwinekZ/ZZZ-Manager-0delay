@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -46,12 +47,15 @@ internal static class Program
         await RunAsync("action: executor caches the scan per job", () => TestActionExecutorScanCache());
         Run("json: wire shapes and snake_case statuses", TestWireJson);
         Run("settings: origin policy", TestOriginPolicy);
+        Run("diagnostics: failure state, screenshot, log and export", TestFailureDiagnostics);
+        Run("capture: default backend stays on proven GDI capture", TestDefaultCaptureMode);
         Run("equip: UI text parsing, prompt probe and capture OCR", () => TestEquipUi(catalogs));
         await RunAsync("equip: executor equip, owner switch, unequip, dry run and failures", TestEquipExecutor);
         Run("tune: UI text parsing, stat matching and profile layout", () => TestTuneUi(catalogs));
         Run("tune: OCR on tuning screen captures", () => TestTuneCaptureOcr(catalogs));
         await RunAsync("tune: executor flow, dry run and failures", TestTuneExecutor);
         await RunAsync("server: tune flow and validation", TestTuneServer);
+        await RunAsync("job engine: failure diagnostics hook", TestJobFailureHook);
 
         await RunAsync("server: health, CORS, preflight, idle status", TestServerBasics);
         await RunAsync("server: lock job lifecycle and result summary", TestLockJobLifecycle);
@@ -141,9 +145,15 @@ internal static class Program
         string path,
         string? json = null,
         string? origin = null,
-        IEnumerable<(string Name, string Value)>? headers = null)
+        IEnumerable<(string Name, string Value)>? headers = null,
+        string? host = null)
     {
         using var request = new HttpRequestMessage(method, path);
+        if (host is not null)
+        {
+            request.Headers.Host = host;
+        }
+
         if (origin is not null)
         {
             request.Headers.TryAddWithoutValidation("Origin", origin);
@@ -2891,6 +2901,8 @@ internal static class Program
         AssertTrue(!settings.IsOriginAllowed(""), "empty origin denied");
         AssertTrue(!settings.IsOriginAllowed("ftp://localhost"), "non-http scheme denied");
         AssertTrue(!settings.IsOriginAllowed("http://localhost.evil.example"), "lookalike host denied");
+        AssertTrue(!settings.IsOriginAllowed("http://localhost/path"), "origin with path denied");
+        AssertTrue(!settings.IsOriginAllowed("http://user@localhost:3000"), "origin with userinfo denied");
 
         AssertEqual("https://play.example.com", ManagerSettings.NormalizeOrigin("https://Play.Example.com/"), "normalize origin");
         AssertEqual("https://example.com", ManagerSettings.NormalizeOrigin("https://example.com:443/path"), "default port stripped");
@@ -2900,6 +2912,123 @@ internal static class Program
         AssertTrue(settings.IsOriginAllowed("https://play.example.com"), "configured origin allowed");
         AssertTrue(!settings.IsOriginAllowed("http://play.example.com"), "different scheme denied");
         AssertTrue(!settings.IsOriginAllowed("https://play.example.com:8443"), "different port denied");
+    }
+
+    private static void TestDefaultCaptureMode()
+    {
+        AssertEqual(CaptureMode.Gdi, new ScanOptions().CaptureMode, "default capture mode");
+    }
+
+    private static void TestFailureDiagnostics()
+    {
+        var temp = Path.Combine(Path.GetTempPath(), "zzzmanager-diag-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var diagnostics = new FailureDiagnostics
+            {
+                Directory = Path.Combine(temp, "diagnostics"),
+                ProcessName = "NoSuchGameProcess"
+            };
+            var messages = new List<string>();
+            diagnostics.Log += message => messages.Add(message);
+            diagnostics.AddLog("first recent log line");
+            diagnostics.AddLog("second recent log line");
+            diagnostics.CaptureScreenshot = () => new Bitmap(8, 8);
+
+            var instruction = new JobInstruction("bad-1", JobAction.Lock, MakeDisc("bad-1"), string.Empty);
+            diagnostics.CaptureFailure(new InstructionFailureContext(
+                "job-123", 1, 3, false, instruction, InstructionExecutionResult.UiError("panel mismatch")));
+
+            var files = Directory.GetFiles(diagnostics.Directory);
+            AssertTrue(files.Any(file => file.EndsWith(".png", StringComparison.OrdinalIgnoreCase)), "failure screenshot saved");
+            AssertTrue(files.Any(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase)), "failure state saved");
+            AssertTrue(files.Any(file => file.EndsWith(".log", StringComparison.OrdinalIgnoreCase)), "failure log saved");
+            var state = File.ReadAllText(files.Single(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase)));
+            AssertContains(state, "\"status\": \"ui_error\"", "state status");
+            AssertContains(state, "panel mismatch", "state message");
+            AssertContains(state, "bad-1", "state instruction id");
+            var shortLog = File.ReadAllText(files.Single(file => file.EndsWith(".log", StringComparison.OrdinalIgnoreCase)));
+            AssertContains(shortLog, "first recent log line", "short log first line");
+            AssertContains(shortLog, "second recent log line", "short log second line");
+            AssertTrue(messages.Any(message => message.Contains("Failure details saved", StringComparison.Ordinal)), "save log message");
+
+            // OCR failures save state and log even when no game window is available for a screenshot.
+            diagnostics.CaptureScreenshot = null;
+            diagnostics.CaptureFailure(new InstructionFailureContext(
+                "job-124", 0, 1, true, instruction, InstructionExecutionResult.OcrError("unreadable panel")));
+            var allFiles = Directory.GetFiles(diagnostics.Directory);
+            var ocrStatePath = allFiles
+                .Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(File.GetLastWriteTimeUtc)
+                .First();
+            var ocrState = File.ReadAllText(ocrStatePath);
+            AssertContains(ocrState, "\"status\": \"ocr_error\"", "ocr state status");
+            AssertContains(ocrState, "\"screenshotError\":", "ocr screenshot error recorded");
+            AssertTrue(allFiles.Count(file => file.EndsWith(".log", StringComparison.OrdinalIgnoreCase)) >= 2, "ocr log saved");
+
+            // Success does not create diagnostics.
+            var beforeSuccess = Directory.GetFiles(diagnostics.Directory).Length;
+            diagnostics.CaptureFailure(new InstructionFailureContext(
+                "job-125", 0, 1, false, instruction, InstructionExecutionResult.Success()));
+            AssertEqual(beforeSuccess, Directory.GetFiles(diagnostics.Directory).Length, "success creates no diagnostics");
+
+            var zip = Path.Combine(temp, "export.zip");
+            var exported = diagnostics.ExportBundle(zip);
+            AssertEqual(zip, exported, "export path");
+            using var archive = ZipFile.OpenRead(zip);
+            var entries = archive.Entries.Select(entry => entry.FullName).ToList();
+            AssertTrue(entries.Any(entry => entry.StartsWith("diagnostics/", StringComparison.Ordinal) && entry.EndsWith(".json", StringComparison.OrdinalIgnoreCase)), "zip has diagnostics state");
+            AssertTrue(entries.Contains("summary.txt"), "zip has summary");
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(temp))
+                {
+                    Directory.Delete(temp, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static async Task TestJobFailureHook()
+    {
+        using var host = TestHost.Start((instruction, context, ct) => Task.FromResult(
+            instruction.Id == "bad"
+                ? InstructionExecutionResult.OcrError("unreadable panel")
+                : InstructionExecutionResult.Success()));
+        var failures = new List<InstructionFailureContext>();
+        host.Engine.InstructionFailed += failure =>
+        {
+            lock (failures)
+            {
+                failures.Add(failure);
+            }
+        };
+
+        var post = await SendAsync(host.Http, HttpMethod.Post, "/lock", LockJson(MakeDisc("bad")));
+        AssertEqual(202, post.Status, $"failed job accepted ({post.Body})");
+        using var accepted = JsonDocument.Parse(post.Body);
+        var jobId = accepted.RootElement.GetProperty("jobId").GetString()!;
+        await WaitForCompletedAsync(host.Http, jobId);
+        AssertEqual(1, failures.Count, "failure hook called once");
+        AssertEqual(jobId, failures[0].JobId, "failure job id");
+        AssertEqual(0, failures[0].Index, "failure index");
+        AssertEqual(1, failures[0].Total, "failure total");
+        AssertEqual(false, failures[0].DryRun, "failure dry run");
+        AssertEqual("bad", failures[0].Instruction.Id, "failure instruction id");
+        AssertEqual(InstructionOutcome.OcrError, failures[0].Result.Outcome, "failure outcome");
+        AssertEqual("unreadable panel", failures[0].Result.Message ?? string.Empty, "failure message");
+
+        var ok = await SendAsync(host.Http, HttpMethod.Post, "/lock", LockJson(MakeDisc("ok")));
+        AssertEqual(202, ok.Status, $"ok job accepted ({ok.Body})");
+        using var acceptedOk = JsonDocument.Parse(ok.Body);
+        await WaitForCompletedAsync(host.Http, acceptedOk.RootElement.GetProperty("jobId").GetString()!);
+        AssertEqual(1, failures.Count, "success does not trigger failure hook");
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -2991,6 +3120,15 @@ internal static class Program
         AssertEqual(403, blocked.Status, "blocked origin status");
         AssertContains(blocked.Body, "Origin not allowed", "blocked origin error");
         AssertEqual<string?>(null, blocked.AllowOrigin, "no ACAO for blocked origin");
+
+        // DNS rebinding defence: non-loopback Host headers are rejected; loopback Hosts pass.
+        var badHost = await SendAsync(host.Http, HttpMethod.Get, "/health", host: "evil.example");
+        AssertEqual(403, badHost.Status, "non-loopback Host blocked");
+        AssertContains(badHost.Body, "Host not allowed", "blocked Host error");
+        var localHost = await SendAsync(host.Http, HttpMethod.Get, "/health", host: $"localhost:{host.Server.Port}");
+        AssertEqual(200, localHost.Status, "localhost Host allowed");
+        var loopbackHost = await SendAsync(host.Http, HttpMethod.Get, "/health", host: $"127.0.0.1:{host.Server.Port}");
+        AssertEqual(200, loopbackHost.Status, "127.0.0.1 Host allowed");
 
         // Preflight OPTIONS for an allowed origin.
         var preflight = await SendAsync(

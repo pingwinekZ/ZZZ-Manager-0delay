@@ -1,0 +1,344 @@
+# ZZZ Manager — Local API and Operations Guide
+
+ZZZ Manager is a portable Windows app that runs a small HTTP server on `127.0.0.1` and acts on
+Drive Discs in the English **Zenless Zone Zero** game UI for the zenless-optimizer website. The
+website sends jobs to the local server; ZZZ Manager reads the game screen with OCR, verifies each
+target, performs the requested action with game inputs, and reports per-instruction results.
+
+This document covers installation, connecting the deployed website, the HTTP contract, security
+boundaries and troubleshooting. For build and calibration details see [README.md](README.md) and
+[PLAN.md](PLAN.md).
+
+## 1. Install and run (release package)
+
+End users need the release zip, not the .NET SDK or a compiler.
+
+1. Build or download `ZZZManager-<version>-win-x64.zip` and its `.sha256` file.
+2. Check the checksum (optional):
+
+   ```powershell
+   Get-FileHash .\ZZZManager-0.1.0-win-x64.zip -Algorithm SHA256
+   ```
+
+3. Extract the zip to a writable folder, for example `C:\Tools\ZZZManager`. Do not extract under
+   `Program Files`; settings and logs are stored next to the executable.
+4. Run `ZZZManager.exe`.
+
+The package is self-contained (`win-x64`) and includes the PP-OCRv5 model, `Data\scan_profiles.json`,
+the English catalogs and the docs. The binary is not code-signed, so Windows SmartScreen may show a
+warning; choose **More info → Run anyway** only if you trust the source. No installer, admin rights
+or Windows Firewall rule are needed because the server listens on loopback only.
+
+Requirements:
+
+- Windows 10/11 x64.
+- English game UI at 1920×1080 (windowed or borderless).
+- ZZZ Manager must run at the same or higher integrity level as the game. If the game runs as
+  administrator, run ZZZ Manager as administrator too; otherwise Windows blocks input to the game.
+
+### Build the release package from source
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+```
+
+The script verifies the pinned OCR model (downloads it when missing), runs the unit tests,
+publishes a self-contained win-x64 build, removes debug files, checks the required payload, copies
+the docs, runs `ZZZManager.exe --preflight` and writes:
+
+- `dist\ZZZManager-<version>-win-x64.zip`
+- `dist\ZZZManager-<version>-win-x64.zip.sha256`
+- `publish\ZZZManager-<version>-win-x64\` (unzipped package)
+
+Use `-SkipTests` to skip only the test run. Release builds should not skip tests.
+
+## 2. Manager window setup
+
+Open ZZZ Manager. The release window shows only the end-user manager controls below in a Catppuccin
+Mocha dark theme; Debug builds also have calibration, OCR, filter/tune test groups and a test client
+on separate tabs.
+
+| Control | Meaning |
+|---|---|
+| Port | Local listening port. Default `8765`. Change it while the server is stopped. |
+| Start server / Stop server | Starts or stops the loopback listener. The status line shows the bound address. |
+| Manager enabled | Off pauses the manager: `POST` endpoints return `503`, `GET /health` still reports `enabled: false`. |
+| Dry run | Executors scan and verify but send no game input. Use this for a first connection test. |
+| Use in-game filters | Allows the in-game Drive Disc filter for scans. Default on. |
+| Cancel job | Cancels the running job (`Ctrl+Alt+Q`). Remaining instructions are reported as `aborted`. |
+| Website address allowed to connect | Public website origins, one per line or comma separated, for example `https://your-site.example`. Exact scheme + host + port must match the website origin. |
+| Activity log | Shows server events, job progress and errors. |
+| Open logs folder | Opens `Data\diagnostics`, where failed instructions save their last screen image, short log and state JSON. |
+| Export diagnostics… | Saves a zip with the `Data\diagnostics` files, `manager_settings.json`, `error.log` and a short `summary.txt`. |
+| Job indicator | While a job runs, the animated GIF `Data\indicator.gif` bounces inside the screen edges. It is click-through, never takes focus, has no taskbar button, is excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), and stays visible during game capture (it is never hidden or re-shown, so it does not flicker); if Windows cannot exclude it from capture, it is not shown. |
+
+Settings are saved to `Data\manager_settings.json` next to `ZZZManager.exe`. If settings cannot
+be read, defaults are used. Unreadable crash details from the UI are written to `Data\error.log`.
+When an instruction fails with `ui_error` or `ocr_error`, the app saves the last screen image
+(`.png`, when the game window is available), a short `.log` with the last activity lines and a
+`.json` state file into `Data\diagnostics` (the newest 30 failure sets are kept). The diagnostics
+zip contains this folder, `manager_settings.json`, `error.log` and `summary.txt`. Replace
+`Data\indicator.gif` with your own transparent-background GIF to change the job indicator.
+
+### Connect the deployed website
+
+1. Find the deployed site origin: the browser address bar origin only, for example
+   `https://zzz.example.com` (no path, slash, or query).
+2. Paste that origin into **Website address allowed to connect** in the ZZZ Manager window.
+3. Keep **Manager enabled** on and **Dry run** off for real actions.
+4. Click **Start server**. `http://127.0.0.1:8765/health` must report `"status":"ok"`.
+5. Open the deployed site in the browser and start a job from the site's Disc management page.
+6. When the browser asks for permission to access devices or apps on the local network, allow it.
+
+Loopback origins (`localhost`, `127.0.0.1`, `[::1]`, any port) are always allowed so the local
+site build works without extra settings. Public origins are denied unless listed. HTTPS pages
+calling `http://127.0.0.1` trigger a Private Network Access preflight; the server answers it with
+`Access-Control-Allow-Private-Network: true` and normal CORS headers.
+
+## 3. HTTP API contract
+
+Base URL: `http://127.0.0.1:<port>` (default `8765`). One request per connection
+(`Connection: close`). Request and response bodies are UTF-8 JSON with camelCase field names,
+except result statuses and summary counters, which use the snake_case names below.
+
+### Endpoints
+
+| Method and path | Request | Success response |
+|---|---|---|
+| `GET /health` | — | `200 {"status":"ok","enabled":bool,"busy":bool,"gameAlive":bool}` |
+| `GET /status` | — | `200` job state: idle, running or completed (see below) |
+| `GET /result?jobId=<id>` | — | `200 {"results":[...],"summary":{...}}`; unknown id `404` |
+| `POST /lock` | `{"lock":[DiscDto],"unlock":[DiscDto]}` | `202 {"jobId":"...","total":n}` |
+| `POST /dismantle` | `{"dismantle":[DiscDto]}` | `202 {"jobId":"...","total":n}` |
+| `POST /equip` | `{"equip":[{"disc":DiscDto,"location":"agentKey"}]}` | `202 {"jobId":"...","total":n}` |
+| `POST /tune` | `{"tune":[TuneInstruction]}` | `202 {"jobId":"...","total":n}` |
+
+`/lock` requires at least one entry across `lock` and `unlock`. `/dismantle` also accepts an
+optional `unmark` list for clearing a discard mark; the website does not send it.
+
+### `DiscDto`
+
+```json
+{
+  "id": "woodpecker-electro-slot-2",
+  "setKey": "WoodpeckerElectro",
+  "slotKey": "2",
+  "rarity": "S",
+  "level": 15,
+  "mainStatKey": "atk",
+  "substats": [
+    { "key": "pen", "value": 27 },
+    { "key": "crit_dmg_", "value": 0.096 },
+    { "key": "hp_", "value": 0.06 },
+    { "key": "atk_", "value": 0.03 }
+  ],
+  "location": "",
+  "lock": false
+}
+```
+
+- `id` is the correlation id, unique per job, and is echoed in `results[].id`.
+- `lock` is optional. `location` is the owner agent key; empty or absent means unequipped.
+- Substats carry `key` plus either `upgrades` (number of rolls, base roll included) or `value`
+  (displayed value; percentages are fractions, checked with ±0.15 tolerance). The site normally
+  sends only `upgrades`.
+- Identity matching uses set, slot, rarity, level, main stat and exact substat keys + upgrades
+  (unordered). `location` and `lock` only break ties between identical discs; on-screen state is
+  authoritative for the action decision.
+
+### `EquipInstruction`
+
+```json
+{
+  "equip": [
+    { "disc": { "id": "d1", "setKey": "WoodpeckerElectro", "slotKey": "4", "rarity": "S", "level": 15, "mainStatKey": "crit_", "substats": [] }, "location": "Ellen" }
+  ]
+}
+```
+
+`location` is the target agent key, or `""` to unequip the disc from its current owner. Unknown
+agent keys are rejected with `400`.
+
+### `TuneInstruction`
+
+```json
+{
+  "tune": [
+    {
+      "id": "tune-1",
+      "setKey": "BunnyInWonderland",
+      "slotKey": "6",
+      "mainStatKey": "",
+      "substats": [],
+      "count": 1,
+      "after": "return"
+    }
+  ]
+}
+```
+
+- `slotKey`: `"1"`–`"6"`, or empty / `"random"` for a random partition.
+- `mainStatKey`: optional.
+  - Partitions `1`–`3` have one fixed main stat each (`1` = `hp`, `2` = `atk`, `3` = `def`).
+    `mainStatKey` must be empty or exactly that key.
+  - Partitions `4`–`6`: empty means a random main stat; otherwise the key must be a main-stat
+    option for that partition (for a random partition, an option of any of partitions `4`–`6`).
+    With a selected main stat the game offers only Tune x01 and shows a confirmation prompt.
+- `substats`: 0–2 distinct known substat keys; a substat may not equal the effective main stat.
+- `count`: `1` (default) or `10`. `10` is valid only when the main stat is random.
+- `after`: `"return"` (default) or `"again"`. `"again"` requires a `Tune Again` button on the
+  results screen (selected-partition results); random-partition results have only `Return` and
+  return `ui_error`.
+
+### Job status and results
+
+`GET /status` returns one of:
+
+```json
+{ "state": "idle" }
+```
+
+```json
+{ "state": "running", "jobId": "job-1", "progress": { "completed": 1, "total": 3, "phase": "scanning" } }
+```
+
+```json
+{ "state": "completed", "jobId": "job-1", "summary": { "total": 3, "success": 2, "already_correct": 1, "not_found": 0, "errors": 0, "aborted": 0 } }
+```
+
+`GET /result?jobId=<id>` returns:
+
+```json
+{
+  "results": [
+    { "id": "d1", "status": "success" },
+    { "id": "d2", "status": "already_correct" },
+    { "id": "d3", "status": "not_found", "message": "disc not found in storage" }
+  ],
+  "summary": { "total": 3, "success": 1, "already_correct": 1, "not_found": 1, "errors": 0, "aborted": 0 }
+}
+```
+
+Per-instruction statuses: `success`, `already_correct`, `not_found`, `ocr_error`, `ui_error`,
+`aborted`. Only `success` and `already_correct` are written back to the site database. The summary
+counters are `total`, `success`, `already_correct`, `not_found`, `errors`, `aborted` and optional
+`note`.
+
+### Validation and limits
+
+- Maximum 300 instructions per job (matching the site's `MANAGER_MAX_BATCH`).
+- Unique instruction `id` per job.
+- `/lock`: slot `1`–`6`, rarity `S`/`A`/`B`, level within the rarity cap, 1–4 substats, no
+  duplicate substat keys, no substat equal to the main stat, non-empty set and main-stat keys.
+- `/dismantle`: rejects discs sent with `lock: true`. If the game shows the disc as locked, the
+  executor reports `ui_error` and presses no key.
+- `/equip`: `location` must resolve to a known agent key or be empty (unequip).
+- `/tune`: rules listed in the `TuneInstruction` section above.
+- Maximum request body: 5 MB. Maximum header size: 64 KB. Request timeout: 20 seconds. Chunked
+  request bodies are rejected with `411`.
+- One job at a time. A job is accepted only when the manager is enabled and not busy.
+
+### Errors
+
+Error bodies are `{"error":"..."}` with these status codes:
+
+| Status | When |
+|---|---|
+| `400` | Validation error, missing body, invalid JSON |
+| `403` | Disallowed `Origin` or non-loopback `Host` |
+| `404` | Unknown route or unknown `jobId` |
+| `405` | Wrong HTTP method |
+| `409` | Manager busy with another job |
+| `411` | Chunked request body |
+| `413` | Request body larger than 5 MB |
+| `431` | Request headers larger than 64 KB |
+| `500` | Internal error (details in the Manager job log) |
+| `503` | Manager paused (`enabled` off) |
+
+There is no cancel endpoint. The website stops polling after 20 minutes; in-app **Cancel job**
+(or `Ctrl+Alt+Q`) is an extra and reports remaining instructions as `aborted`.
+
+## 4. Security and hardening
+
+- The server binds to `127.0.0.1` only. It is not reachable from the LAN or the internet.
+- **Host check:** requests with a non-loopback `Host` header are rejected with `403`, which blocks
+  DNS-rebinding pages from reaching the local server through a public hostname. Loopback hosts
+  (`localhost`, `127.0.0.1`, `[::1]`) are accepted.
+- **Origin check:** browser requests from any origin other than loopback origins and configured
+  `AllowedOrigins` are rejected with `403` and receive no CORS headers. Configured origins are
+  normalized to scheme + host + port; paths, userinfo, wildcards and invalid URLs are rejected.
+- **Resource limits:** 64 KB headers, 5 MB body, 20 s per-request timeout, 16 concurrent client
+  connections (extra connections wait briefly, then close).
+- **No authentication token:** loopback-only binding and the origin allowlist protect browser
+  access. Any local process can still call the server without an `Origin` header, so do not run
+  untrusted software on the same Windows account while the manager is running.
+- **Fail-closed game actions:** unknown screens or failed verification return `ui_error` or
+  `ocr_error` and send no further input. Dry run scans and verifies without sending input. A
+  locked disc is never sent the discard key.
+- **Settings and logs:** settings are written atomically to `Data\manager_settings.json`; UI
+  crashes are appended to `Data\error.log`; failed instructions save a last screen image, short
+  log and state JSON to `Data\diagnostics` (newest 30 sets). Keep the app folder writable by the
+  current user only.
+- **Job indicator overlay:** click-through (`WS_EX_TRANSPARENT`), no activation
+  (`WS_EX_NOACTIVATE`, `ShowWithoutActivation`), no taskbar button, and excluded from screen
+  capture (`SetWindowDisplayAffinity` with `WDA_EXCLUDEFROMCAPTURE`). Game jobs use the proven
+  GDI/DXGI capture path by default; the overlay is excluded from those captures by Windows and
+  is never hidden/re-shown during captures (no flicker). WGC window capture is also available as
+  an opt-in backend. If capture exclusion fails, the indicator is not shown. It never sends
+  input or changes focus.
+
+## 5. Live validation checklist (deployed site)
+
+Run this after installing the release zip or starting the app from the build output:
+
+1. Run `ZZZManager.exe --preflight`. Confirm `"ok": true`, the OCR model hash matches and the game
+   window is found (`client` 1920×1080 for the calibrated profiles).
+2. In the ZZZ Manager window, add the deployed site origin to **Website address allowed to
+   connect**, keep **Manager enabled** on, set **Dry run** off (or on for a first no-input check),
+   and start the server.
+3. Open `http://127.0.0.1:8765/health` in a browser on the same PC. Confirm `"status":"ok"`,
+   `"enabled":true` and `"gameAlive":true` with the game running.
+4. Open the deployed site, start a small real job such as locking or unlocking one Drive Disc,
+   and allow the browser's local-network permission prompt.
+5. Confirm the site shows the job status and final result, and that the game state matches the
+   reported status (`success` / `already_correct` / error).
+6. Repeat for `/equip` (Equip in Game) and `/tune` (create a disc, Return flow). Test cancellation
+   and **Manager enabled** off if desired.
+7. Check the Manager job log for errors and confirm the server answers the site origin with
+   `Access-Control-Allow-Origin` and `Access-Control-Allow-Private-Network: true`.
+
+Current status: live validation from the website passed for `/lock`, `/dismantle` and `/equip`
+(M3/M5) and for `/tune` Return (set replace, partition/main stat, Tune x01/x10, Tuning Results,
+Return) on 2026-12-23. Validation from the deployed site and `/tune` `after: "again"` remain to
+be confirmed.
+
+## 6. Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Website shows CORS or network error | The site origin must be exactly in **Website address allowed to connect** (scheme, host, port). Check the server is running and the port matches. Allow the browser's local-network permission. |
+| `503 Manager is paused` | Turn **Manager enabled** on. |
+| `409 Manager is busy...` | Wait for the current job to finish or cancel it in the app. |
+| `Cannot start server ... address already in use` | Another process uses the port (often another ZZZ Manager or the packet-capture tool). Pick another port and update the site setting. |
+| `gameAlive: false` or scan fails to find the game | Start the game in English at 1920×1080. If the game is elevated, run ZZZ Manager as administrator. |
+| Actions do nothing in game | Check the game is focused/foreground when the job runs, the UI language is English, and the **Dry run** box is off. |
+| OCR model / preflight error | Run `scripts\fetch-ocr-model.ps1` and check the SHA-256. The release zip already contains the model, so a missing model usually means files were deleted or moved. |
+| Failed instruction (error result) | Click **Open logs folder** in the release window and open the newest files in `Data\diagnostics`: `.png` last screen, `.log` recent activity, `.json` job/instruction state. Use **Export diagnostics…** to save a zip for support. |
+| Job indicator does not show | Windows capture exclusion is unavailable, so the indicator stays hidden to protect OCR. `Data\indicator.gif` may also be missing or unreadable. |
+| Settings not saved | Extract the app to a writable folder (not `Program Files`). |
+| App crashes | Check `Data\error.log` in the app folder and the Manager job log. |
+
+## 7. CLI reference
+
+`ZZZManager.exe --help` lists all CLI commands. The most useful ones:
+
+```text
+ZZZManager.exe --preflight                  Profiles, OCR model and game window report (JSON).
+ZZZManager.exe --list-shots                 Calibration shot list.
+ZZZManager.exe --scan-verify                Verify-only warehouse scan.
+ZZZManager.exe --equip-execute ...         Run one /equip instruction.
+ZZZManager.exe --tune --set <key> ...      Run one /tune instruction.
+ZZZManager.exe --filter-test ...           Test the in-game Drive Disc filter.
+```
+
+See [README.md](README.md) for the full option list and calibration workflow.

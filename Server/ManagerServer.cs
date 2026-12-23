@@ -16,6 +16,7 @@ namespace ZZZManager.Server;
 public sealed class ManagerServer : IDisposable
 {
     private const int MaxHeaderBytes = 64 * 1024;
+    private const int MaxConcurrentClients = 16;
 
     private readonly JobEngine _engine;
     private readonly ManagerSettings _settings;
@@ -26,6 +27,7 @@ public sealed class ManagerServer : IDisposable
     private CancellationTokenSource? _cancellation;
     private Task? _acceptLoop;
     private int _boundPort;
+    private readonly SemaphoreSlim _clientSlots = new(MaxConcurrentClients, MaxConcurrentClients);
 
     public event Action<string>? Log;
 
@@ -161,7 +163,35 @@ public sealed class ManagerServer : IDisposable
                 continue;
             }
 
-            _ = Task.Run(() => HandleClientAsync(client, cancellationToken), CancellationToken.None);
+            _ = Task.Run(async () =>
+            {
+                var acquired = false;
+                try
+                {
+                    acquired = await _clientSlots.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+                    if (!acquired)
+                    {
+                        client.Dispose();
+                        return;
+                    }
+
+                    await HandleClientAsync(client, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    client.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                finally
+                {
+                    if (acquired)
+                    {
+                        _clientSlots.Release();
+                    }
+                }
+            }, CancellationToken.None);
         }
     }
 
@@ -349,6 +379,27 @@ public sealed class ManagerServer : IDisposable
         return -1;
     }
 
+    private static bool IsAllowedHost(Dictionary<string, string> headers)
+    {
+        if (!headers.TryGetValue("Host", out var hostHeader) || string.IsNullOrWhiteSpace(hostHeader))
+        {
+            return true;
+        }
+
+        var host = hostHeader.Trim();
+        if (host.Length == 0 || host.Contains('/') || host.Contains('\\') || host.Contains('@'))
+        {
+            return false;
+        }
+
+        return Uri.TryCreate($"http://{host}", UriKind.Absolute, out var uri)
+            && uri.IsLoopback
+            && string.IsNullOrEmpty(uri.UserInfo)
+            && (uri.AbsolutePath.Length == 0 || uri.AbsolutePath == "/")
+            && string.IsNullOrEmpty(uri.Query)
+            && string.IsNullOrEmpty(uri.Fragment);
+    }
+
     private static (string Path, string Query) SplitTarget(string target)
     {
         if (Uri.TryCreate(target, UriKind.Absolute, out var absolute)
@@ -368,6 +419,14 @@ public sealed class ManagerServer : IDisposable
         if (request.InvalidStatus is { } invalidStatus)
         {
             return Response.Json(invalidStatus, new ErrorResponse(request.InvalidMessage ?? "Bad request"));
+        }
+
+        // DNS rebinding defence: browsers send the requested hostname in Host. Only loopback
+        // hostnames are accepted so a public page cannot reach the local server through a
+        // rebound DNS name. Requests without Host (HTTP/1.0, local tools) are allowed.
+        if (!IsAllowedHost(request.Headers))
+        {
+            return Response.Json(403, new ErrorResponse("Host not allowed"));
         }
 
         // Origin policy: loopback origins and configured origins are allowed; cross-origin browser

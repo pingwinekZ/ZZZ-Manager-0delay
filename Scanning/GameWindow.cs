@@ -87,6 +87,18 @@ public sealed class GameWindow : IDisposable
             return;
         }
 
+        var requested = mode.ToString().ToLowerInvariant();
+        try
+        {
+            SwitchCaptureSource(WgcWindowCaptureSource.Create(_handle));
+            log?.Invoke($"Capture backend active: wgc. client={_clientScreenRect}, captureFrameBackend={_captureSource.FrameBackendName}");
+            return;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"Capture backend fallback: requested={requested}, active=pending-dxgi, reason={ex.GetType().Name}: {ex.Message}");
+        }
+
         try
         {
             var framePolicy = DxgiFrameBackendPolicy.Current;
@@ -97,7 +109,7 @@ public sealed class GameWindow : IDisposable
         {
             var framePolicy = DxgiFrameBackendPolicy.Current;
             SwitchCaptureSource(new GdiCaptureSource());
-            log?.Invoke($"Capture backend fallback: requested=dxgi, active=gdi, dxgiFramePolicy={framePolicy.Name}, captureFrameBackend={_captureSource.FrameBackendName}, reason={ex.GetType().Name}: {ex.Message}");
+            log?.Invoke($"Capture backend fallback: requested={requested}, active=gdi, dxgiFramePolicy={framePolicy.Name}, captureFrameBackend={_captureSource.FrameBackendName}, reason={ex.GetType().Name}: {ex.Message}");
         }
     }
 

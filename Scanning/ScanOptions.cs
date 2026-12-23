@@ -3,7 +3,8 @@ namespace ZZZManager.Scanning;
 public enum CaptureMode
 {
     Gdi,
-    Dxgi
+    Dxgi,
+    Wgc
 }
 
 /// <summary>
@@ -29,5 +30,8 @@ public sealed class ScanOptions
     public bool AnchorForceActive { get; set; }
     public bool BringToFront { get; set; } = true;
     public bool ShowDebugImages { get; set; }
+    // GDI is the proven game capture path; the job indicator is excluded from its frames by
+    // WDA_EXCLUDEFROMCAPTURE and never needs to hide. WGC window capture is available as an
+    // opt-in backend (CaptureMode.Wgc or CaptureMode.Dxgi, which tries WGC first).
     public CaptureMode CaptureMode { get; set; } = CaptureMode.Gdi;
 }

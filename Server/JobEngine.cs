@@ -5,6 +5,15 @@ namespace ZZZManager.Server;
 
 public sealed record JobAcceptResult(bool Accepted, JobAccepted? Job, int StatusCode, string? Error);
 
+/// <summary>Details passed to diagnostics when an instruction ends in ui_error or ocr_error.</summary>
+public sealed record InstructionFailureContext(
+    string JobId,
+    int Index,
+    int Total,
+    bool DryRun,
+    JobInstruction Instruction,
+    InstructionExecutionResult Result);
+
 /// <summary>
 /// In-process job queue / state machine: accepts one validated job at a time, executes its
 /// instructions sequentially through an <see cref="IInstructionExecutor"/>, records per-instruction
@@ -39,6 +48,9 @@ public sealed class JobEngine : IDisposable
 
     public event Action<string>? Log;
     public event Action? StateChanged;
+
+    /// <summary>Raised after an instruction ends with ui_error or ocr_error (for failure diagnostics).</summary>
+    public event Action<InstructionFailureContext>? InstructionFailed;
 
     public JobEngine(IInstructionExecutor executor, GameCatalogs catalogs, ManagerSettings settings)
     {
@@ -386,6 +398,24 @@ public sealed class JobEngine : IDisposable
 
                 SafeLog($"Job {job.JobId} [{job.Results.Count}/{job.Instructions.Count}] {instruction.Id}: {status}" +
                     (string.IsNullOrEmpty(result.Message) ? string.Empty : $" — {result.Message}"));
+                if (executionResult.Outcome is InstructionOutcome.UiError or InstructionOutcome.OcrError)
+                {
+                    try
+                    {
+                        InstructionFailed?.Invoke(new InstructionFailureContext(
+                            job.JobId,
+                            index,
+                            job.Instructions.Count,
+                            _settings.DryRun,
+                            instruction,
+                            executionResult));
+                    }
+                    catch (Exception ex)
+                    {
+                        SafeLog($"Failure diagnostics error: {ex.Message}");
+                    }
+                }
+
                 StateChanged?.Invoke();
             }
         }
