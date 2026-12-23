@@ -325,6 +325,73 @@
         "worldCameraHint": [ 65, 955, 240, 1005 ],
         "worldShortcutHint": [ 65, 1012, 340, 1060 ]
       },
+      "tune": {
+        "customizationButton": [ 1785, 52 ],
+        "mainTitle": [ 1280, 118, 1780, 185 ],
+        "partitionDescription": [ 1195, 848, 1780, 915 ],
+        "setName": [ 965, 944, 1135, 988 ],
+        "orientationButton": [ 940, 720, 1145, 785 ],
+        "trackSettingsButton": [ 940, 985, 1150, 1045 ],
+        "tuneButton01": [ 1200, 958, 1510, 1030 ],
+        "tuneButton10": [ 1530, 958, 1840, 1030 ],
+        "slotPoints": [
+          [ 1398, 363 ],
+          [ 1315, 524 ],
+          [ 1398, 685 ],
+          [ 1631, 685 ],
+          [ 1713, 524 ],
+          [ 1631, 363 ]
+        ],
+        "trackDialog": {
+          "title": [ 415, 185, 760, 255 ],
+          "closePoint": [ 1485, 211 ],
+          "confirmRect": [ 790, 832, 1120, 902 ],
+          "gridRect": [ 805, 405, 1515, 850 ],
+          "gridCenter": [ 1160, 620 ],
+          "firstCellCenter": [ 897, 490 ],
+          "columns": 4,
+          "visibleRows": 2,
+          "cellWidth": 162,
+          "cellHeight": 152,
+          "columnPitch": 177,
+          "rowPitch": 170,
+          "nameRectOffset": [ 8, 106, 157, 147 ]
+        },
+        "stats": {
+          "title": [ 520, 110, 830, 175 ],
+          "currentSet": [ 95, 415, 445, 470 ],
+          "mainFirstCellCenter": [ 699, 330 ],
+          "mainColumns": 2,
+          "mainRows": 5,
+          "mainCellWidth": 274,
+          "mainCellHeight": 54,
+          "mainColumnPitch": 298,
+          "mainRowPitch": 82,
+          "subFirstCellCenter": [ 1355, 330 ],
+          "subColumns": 2,
+          "subRows": 5,
+          "subCellWidth": 270,
+          "subCellHeight": 52,
+          "subColumnPitch": 297,
+          "subRowPitch": 82,
+          "substatCountRect": [ 1725, 235, 1800, 285 ],
+          "confirmRect": [ 1185, 905, 1480, 980 ],
+          "confirmPoint": [ 1331, 945 ],
+          "cancelPoint": [ 1020, 945 ]
+        },
+        "results": {
+          "title": [ 930, 105, 1200, 170 ],
+          "skipRect": [ 1630, 20, 1870, 90 ],
+          "repeatButtonRect": [ 1000, 960, 1425, 1030 ],
+          "returnButtonRect": [ 1450, 960, 1740, 1030 ],
+          "returnCenteredButtonRect": [ 1250, 955, 1530, 1035 ]
+        },
+        "confirm": {
+          "title": [ 660, 355, 1270, 435 ],
+          "confirmButtonRect": [ 1035, 725, 1225, 790 ],
+          "cancelButtonRect": [ 745, 725, 910, 790 ]
+        }
+      },
       "rowAnchor": {
         "mode": "levelPill",
         "anchorKey": "level",

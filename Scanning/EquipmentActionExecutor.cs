@@ -315,16 +315,18 @@ public sealed class EquipmentActionExecutor : IInstructionExecutor, IDisposable
     }
 }
 
-/// <summary>Routes Equip instructions to the equip executor and all other actions to the warehouse executor.</summary>
+/// <summary>Routes Equip and Tune instructions to their executors and all other actions to the warehouse executor.</summary>
 public sealed class ManagerInstructionExecutor : IInstructionExecutor, IJobCleanupExecutor
 {
     private readonly IInstructionExecutor _warehouse;
     private readonly IInstructionExecutor _equipment;
+    private readonly IInstructionExecutor? _tune;
 
-    public ManagerInstructionExecutor(IInstructionExecutor warehouse, IInstructionExecutor equipment)
+    public ManagerInstructionExecutor(IInstructionExecutor warehouse, IInstructionExecutor equipment, IInstructionExecutor? tune = null)
     {
         _warehouse = warehouse;
         _equipment = equipment;
+        _tune = tune;
     }
 
     public Task<InstructionExecutionResult> ExecuteAsync(
@@ -332,9 +334,19 @@ public sealed class ManagerInstructionExecutor : IInstructionExecutor, IJobClean
         InstructionExecutionContext context,
         CancellationToken cancellationToken)
     {
-        return instruction.Action == JobAction.Equip
-            ? _equipment.ExecuteAsync(instruction, context, cancellationToken)
-            : _warehouse.ExecuteAsync(instruction, context, cancellationToken);
+        if (instruction.Action == JobAction.Equip)
+        {
+            return _equipment.ExecuteAsync(instruction, context, cancellationToken);
+        }
+
+        if (instruction.Action == JobAction.Tune)
+        {
+            return _tune is not null
+                ? _tune.ExecuteAsync(instruction, context, cancellationToken)
+                : Task.FromResult(InstructionExecutionResult.UiError("Tuning is not available in this executor setup; no game input was sent."));
+        }
+
+        return _warehouse.ExecuteAsync(instruction, context, cancellationToken);
     }
 
     public async Task CleanupJobAsync(string jobId)
@@ -347,6 +359,11 @@ public sealed class ManagerInstructionExecutor : IInstructionExecutor, IJobClean
         if (_equipment is IJobCleanupExecutor equipmentCleanup)
         {
             await equipmentCleanup.CleanupJobAsync(jobId).ConfigureAwait(false);
+        }
+
+        if (_tune is IJobCleanupExecutor tuneCleanup)
+        {
+            await tuneCleanup.CleanupJobAsync(jobId).ConfigureAwait(false);
         }
     }
 }

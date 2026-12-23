@@ -100,6 +100,14 @@ public sealed class MainForm : Form
     private readonly CheckBox _filterTestDryRunCheck = new();
     private readonly Button _filterTestButton = new();
     private readonly Label _filterTestStatusLabel = new();
+    private readonly TextBox _tuneTestSetBox = new();
+    private readonly ComboBox _tuneTestPartitionCombo = new();
+    private readonly TextBox _tuneTestMainStatBox = new();
+    private readonly ComboBox _tuneTestCountCombo = new();
+    private readonly ComboBox _tuneTestAfterCombo = new();
+    private readonly CheckBox _tuneTestDryRunCheck = new();
+    private readonly Button _tuneTestButton = new();
+    private readonly Label _tuneTestStatusLabel = new();
     private readonly TextBox _originsBox = new();
     private readonly ComboBox _testEndpointCombo = new();
     private readonly Button _testLoadExampleButton = new();
@@ -116,6 +124,8 @@ public sealed class MainForm : Form
     private readonly WarehouseActionExecutor _actionExecutor;
     private readonly GameWarehouseActionSource _actionSource;
     private readonly EquipmentActionExecutor _equipmentExecutor;
+    private readonly GameTuneActionSource _tuneSource;
+    private readonly DriveDiscTuneExecutor _tuneExecutor;
     private readonly GameEquipmentActionSource _equipmentSource;
     private readonly ManagerInstructionExecutor _instructionExecutor;
     private readonly ManagerServer _managerServer;
@@ -130,6 +140,7 @@ public sealed class MainForm : Form
     private bool _testJobRunning;
     private bool _verifyScanRunning;
     private bool _filterTestRunning;
+    private bool _tuneTestRunning;
     private readonly ZodFeedClient _zodFeed = new();
 
     private CancellationTokenSource? _testCts;
@@ -165,7 +176,12 @@ public sealed class MainForm : Form
             UseInGameFilters = _managerSettings.UseInGameFilters,
             Log = AppendManagerLog,
         };
-        _instructionExecutor = new ManagerInstructionExecutor(_actionExecutor, _equipmentExecutor);
+        _tuneSource = new GameTuneActionSource(scanOptions, _catalogs, AppendManagerLog);
+        _tuneExecutor = new DriveDiscTuneExecutor(_tuneSource)
+        {
+            Log = AppendManagerLog,
+        };
+        _instructionExecutor = new ManagerInstructionExecutor(_actionExecutor, _equipmentExecutor, _tuneExecutor);
         _jobEngine = new JobEngine(_instructionExecutor, _catalogs, _managerSettings);
         _managerServer = new ManagerServer(_jobEngine, _managerSettings, IsGameProcessRunning);
         _jobEngine.Log += AppendManagerLog;
@@ -2150,7 +2166,7 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 5,
+            RowCount = 6,
             Padding = new Padding(8),
             BackColor = SystemColors.Control
         };
@@ -2158,13 +2174,15 @@ public sealed class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
         root.Controls.Add(BuildServerGroup(), 0, 0);
         root.Controls.Add(BuildFilterTestGroup(), 0, 1);
-        root.Controls.Add(BuildOriginsGroup(), 0, 2);
-        root.Controls.Add(BuildTestPanelGroup(), 0, 3);
-        root.Controls.Add(BuildManagerLogGroup(), 0, 4);
+        root.Controls.Add(BuildTuneTestGroup(), 0, 2);
+        root.Controls.Add(BuildOriginsGroup(), 0, 3);
+        root.Controls.Add(BuildTestPanelGroup(), 0, 4);
+        root.Controls.Add(BuildManagerLogGroup(), 0, 5);
         return root;
     }
 
@@ -2253,7 +2271,7 @@ public sealed class MainForm : Form
             Text = "The server binds 127.0.0.1 only. Loopback origins (localhost, 127.0.0.1, [::1]) on any port " +
                 "are always allowed. Settings are stored in the output folder's Data\\manager_settings.json. " +
                 "M3: /lock and /dismantle jobs scan the open Drive Disc storage, match the full fingerprint, " +
-                "press T/R and re-read the panel to verify; /equip still waits for M4-M5. " +
+                "press T/R and re-read the panel to verify; /equip runs the equip flow; /tune runs Drive Disc Customization. " +
                 "The ZOD live feed at ws://127.0.0.1:23313/ws is read for in-app context only."
         };
         layout.Controls.Add(hint, 0, 1);
@@ -2355,6 +2373,233 @@ public sealed class MainForm : Form
         group.Controls.Add(layout);
         UpdateFilterTestInputs();
         return group;
+    }
+
+    private Control BuildTuneTestGroup()
+    {
+        var group = new GroupBox
+        {
+            Text = "Drive Disc Customization (tune) test",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(8)
+        };
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = 2
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var row = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            WrapContents = true,
+            Margin = new Padding(0)
+        };
+
+        row.Controls.Add(MakeLabel("Set:"));
+        _tuneTestSetBox.Text = "BunnyInWonderland";
+        _tuneTestSetBox.Width = 170;
+        _tuneTestSetBox.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_tuneTestSetBox);
+
+        row.Controls.Add(MakeLabel("Partition:"));
+        _tuneTestPartitionCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+        _tuneTestPartitionCombo.Items.AddRange(["random", "1", "2", "3", "4", "5", "6"]);
+        _tuneTestPartitionCombo.SelectedIndex = 0;
+        _tuneTestPartitionCombo.Width = 70;
+        _tuneTestPartitionCombo.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_tuneTestPartitionCombo);
+
+        row.Controls.Add(MakeLabel("Main stat:"));
+        _tuneTestMainStatBox.Text = "crit_";
+        _tuneTestMainStatBox.PlaceholderText = "empty = random (4-6)";
+        _tuneTestMainStatBox.Width = 100;
+        _tuneTestMainStatBox.Margin = new Padding(1, 3, 8, 3);
+        _tuneTestMainStatBox.TextChanged += (_, _) => UpdateTuneTestInputs();
+        row.Controls.Add(_tuneTestMainStatBox);
+
+        row.Controls.Add(MakeLabel("Count:"));
+        _tuneTestCountCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+        _tuneTestCountCombo.Items.AddRange(["1 (x01)", "10 (x10)"]);
+        _tuneTestCountCombo.SelectedIndex = 0;
+        _tuneTestCountCombo.Width = 80;
+        _tuneTestCountCombo.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_tuneTestCountCombo);
+
+        row.Controls.Add(MakeLabel("After:"));
+        _tuneTestAfterCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+        _tuneTestAfterCombo.Items.AddRange(["return", "again"]);
+        _tuneTestAfterCombo.SelectedIndex = 0;
+        _tuneTestAfterCombo.Width = 70;
+        _tuneTestAfterCombo.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_tuneTestAfterCombo);
+
+        _tuneTestDryRunCheck.Text = "Dry run (print plan only, no game input)";
+        _tuneTestDryRunCheck.AutoSize = true;
+        _tuneTestDryRunCheck.Margin = new Padding(3, 6, 8, 3);
+        row.Controls.Add(_tuneTestDryRunCheck);
+
+        _tuneTestButton.Text = "Test tune";
+        _tuneTestButton.AutoSize = true;
+        _tuneTestButton.Padding = new Padding(6, 2, 6, 2);
+        _tuneTestButton.Margin = new Padding(3, 1, 8, 1);
+        _tuneTestButton.Click += (_, _) => _ = RunTuneTestAsync();
+        row.Controls.Add(_tuneTestButton);
+
+        _tuneTestStatusLabel.AutoSize = true;
+        _tuneTestStatusLabel.ForeColor = Color.DimGray;
+        _tuneTestStatusLabel.Margin = new Padding(3, 6, 3, 3);
+        _tuneTestStatusLabel.Text = "Enter set and run the test.";
+        row.Controls.Add(_tuneTestStatusLabel);
+        layout.Controls.Add(row, 0, 0);
+
+        var hint = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.DimGray,
+            Margin = new Padding(3, 4, 3, 0),
+            Text = "Live test opens Drive Disc Customization, selects the set, partition and main stat (no substat " +
+                "is selected on the Stats Selection screen), presses Tune x01/x10, clicks Confirm if the main stat " +
+                "confirmation prompt appears, clicks Skip, verifies Tuning Results and presses Return or Tune Again. " +
+                "A live test creates a disc. Dry run prints the plan only and sends no game input. Leave Main stat " +
+                "empty for a random main stat (partitions 4-6); Tune x10 is available only then. Partitions 1-3 have " +
+                "a fixed main stat. The game must be at 1920x1080 English with an agent equipment slot list reachable."
+        };
+        layout.Controls.Add(hint, 0, 1);
+
+        group.Controls.Add(layout);
+        UpdateTuneTestInputs();
+        return group;
+    }
+
+    private void UpdateTuneTestInputs()
+    {
+        if (_tuneTestMainStatBox.IsDisposed || _tuneTestCountCombo.IsDisposed)
+        {
+            return;
+        }
+
+        var hasMainStat = _tuneTestMainStatBox.Text.Trim().Length > 0;
+        if (hasMainStat && _tuneTestCountCombo.SelectedIndex != 0)
+        {
+            _tuneTestCountCombo.SelectedIndex = 0;
+        }
+
+        _tuneTestCountCombo.Enabled = !_tuneTestRunning && !hasMainStat;
+    }
+
+    private async Task RunTuneTestAsync()
+    {
+        if (_tuneTestRunning || _filterTestRunning || _verifyScanRunning || _jobEngine.IsBusy)
+        {
+            return;
+        }
+
+        var setKey = _tuneTestSetBox.Text.Trim();
+        var slotText = _tuneTestPartitionCombo.SelectedIndex <= 0
+            ? string.Empty
+            : _tuneTestPartitionCombo.SelectedItem as string ?? string.Empty;
+        var mainStat = _tuneTestMainStatBox.Text.Trim();
+        var count = mainStat.Length == 0 && _tuneTestCountCombo.SelectedIndex == 1 ? 10 : 1;
+        var after = _tuneTestAfterCombo.SelectedIndex == 1 ? "again" : "return";
+        var dryRun = _tuneTestDryRunCheck.Checked;
+        var request = new TuneRequest
+        {
+            Tune =
+            [
+                new TuneInstruction
+                {
+                    Id = "gui-tune-test",
+                    SetKey = setKey,
+                    SlotKey = slotText,
+                    MainStatKey = mainStat,
+                    Substats = [],
+                    Count = count,
+                    After = after,
+                },
+            ],
+        };
+        var errors = JobValidation.ValidateTune(request, _catalogs);
+        if (errors.Count > 0)
+        {
+            _tuneTestStatusLabel.ForeColor = Color.Firebrick;
+            _tuneTestStatusLabel.Text = "Invalid input: " + errors[0];
+            AppendManagerLog($"Tune test: invalid input: {string.Join("; ", errors)}");
+            AppendTestResponse($"Tune test input errors:\n{string.Join("\n", errors.Select(error => "  " + error))}\n");
+            return;
+        }
+
+        var disc = new DiscDto
+        {
+            Id = "gui-tune-test",
+            SetKey = setKey,
+            SlotKey = slotText,
+            MainStatKey = mainStat,
+            Substats = [],
+            Location = string.Empty,
+        };
+        var instruction = new JobInstruction("gui-tune-test", JobAction.Tune, disc, string.Empty, count, after);
+        var partitionText = slotText.Length == 0 ? "random" : slotText;
+        var description = $"set={setKey} partition={partitionText} mainStat={(mainStat.Length == 0 ? "default" : mainStat)} substats=none count={count} after={after}";
+        if (!dryRun)
+        {
+            var preflight = OcrModelPreflight.Check(loadSession: false);
+            if (!preflight.Ok)
+            {
+                _tuneTestStatusLabel.ForeColor = Color.Firebrick;
+                _tuneTestStatusLabel.Text = "OCR model is not ready.";
+                AppendManagerLog($"Tune test: OCR model not ready: {preflight.Summary} {preflight.Detail}".Trim());
+                AppendTestResponse($"{preflight.Summary}: {preflight.Detail}\n");
+                return;
+            }
+        }
+
+        _tuneTestRunning = true;
+        _tuneTestStatusLabel.ForeColor = Color.DimGray;
+        _tuneTestStatusLabel.Text = dryRun ? "Dry run: printing plan…" : "Tune test running…";
+        RefreshManagerStatus();
+        try
+        {
+            var result = await Task.Run(() => _tuneExecutor.ExecuteAsync(
+                    instruction,
+                    new InstructionExecutionContext("gui-tune-test", 0, 1, dryRun),
+                    CancellationToken.None))
+                .ConfigureAwait(true);
+            var ok = result.Outcome is InstructionOutcome.Success or InstructionOutcome.AlreadyCorrect;
+            _tuneTestStatusLabel.ForeColor = ok ? Color.FromArgb(0, 110, 60) : Color.Firebrick;
+            _tuneTestStatusLabel.Text = dryRun
+                ? "Dry run: plan printed (no game input)."
+                : ok ? "Passed." : "Failed: " + result.Message;
+            AppendManagerLog($"Tune test {(dryRun ? "dry run " : string.Empty)}finished: {description} outcome={result.Outcome.ToString().ToLowerInvariant()} message={result.Message ?? string.Empty}");
+            AppendTestResponse(
+                "type=tune-test\n" +
+                $"{description.Replace(" ", "\n")}\n" +
+                $"dryRun={dryRun.ToString().ToLowerInvariant()}\n" +
+                $"outcome={result.Outcome.ToString().ToLowerInvariant()}\n" +
+                $"message={result.Message ?? string.Empty}\n" +
+                $"ok={ok.ToString().ToLowerInvariant()}\n");
+        }
+        catch (Exception ex)
+        {
+            _tuneTestStatusLabel.ForeColor = Color.Firebrick;
+            _tuneTestStatusLabel.Text = "Failed: " + ex.Message;
+            AppendManagerLog($"Tune test failed: {ex.GetType().Name}: {ex.Message}");
+            AppendTestResponse($"Tune test failed: {ex.Message}\n");
+        }
+        finally
+        {
+            _tuneTestRunning = false;
+            RefreshManagerStatus();
+        }
     }
 
     private void UpdateFilterTestInputs()
@@ -2536,7 +2781,7 @@ public sealed class MainForm : Form
             _serverFiltersCheck.Checked = _managerSettings.UseInGameFilters;
             _originsBox.Text = string.Join(Environment.NewLine, _managerSettings.AllowedOrigins);
             _testEndpointCombo.Items.Clear();
-            _testEndpointCombo.Items.AddRange(["POST /lock", "POST /dismantle", "POST /equip"]);
+            _testEndpointCombo.Items.AddRange(["POST /lock", "POST /dismantle", "POST /equip", "POST /tune"]);
             _testEndpointCombo.SelectedIndex = 0;
             LoadTestExample();
         }
@@ -2659,18 +2904,25 @@ public sealed class MainForm : Form
         _serverToggleButton.Text = running ? "Stop server" : "Start server";
         _serverPortSpin.Enabled = !running && !_populatingManager;
         _testCancelButton.Enabled = _jobEngine.IsBusy;
-        _testSendButton.Enabled = running && !_jobEngine.IsBusy && !_testJobRunning;
-        _scanVerifyButton.Enabled = !_verifyScanRunning && !_filterTestRunning && !_jobEngine.IsBusy;
-        _filterTestButton.Enabled = !_filterTestRunning && !_verifyScanRunning && !_jobEngine.IsBusy;
+        _testSendButton.Enabled = running && !_jobEngine.IsBusy && !_testJobRunning && !_tuneTestRunning;
+        _scanVerifyButton.Enabled = !_verifyScanRunning && !_filterTestRunning && !_tuneTestRunning && !_jobEngine.IsBusy;
+        _filterTestButton.Enabled = !_filterTestRunning && !_verifyScanRunning && !_tuneTestRunning && !_jobEngine.IsBusy;
         _filterContextCombo.Enabled = !_filterTestRunning;
         _filterAllSetsCheck.Enabled = !_filterTestRunning;
         _filterSetsBox.Enabled = !_filterTestRunning && !_filterAllSetsCheck.Checked;
         _filterTestDryRunCheck.Enabled = !_filterTestRunning;
+        _tuneTestButton.Enabled = !_tuneTestRunning && !_filterTestRunning && !_verifyScanRunning && !_jobEngine.IsBusy;
+        _tuneTestSetBox.Enabled = !_tuneTestRunning;
+        _tuneTestPartitionCombo.Enabled = !_tuneTestRunning;
+        _tuneTestMainStatBox.Enabled = !_tuneTestRunning;
+        _tuneTestCountCombo.Enabled = !_tuneTestRunning && _tuneTestMainStatBox.Text.Trim().Length == 0;
+        _tuneTestAfterCombo.Enabled = !_tuneTestRunning;
+        _tuneTestDryRunCheck.Enabled = !_tuneTestRunning;
     }
 
     private async Task RunFilterTestAsync()
     {
-        if (_filterTestRunning || _verifyScanRunning || _jobEngine.IsBusy)
+        if (_filterTestRunning || _verifyScanRunning || _tuneTestRunning || _jobEngine.IsBusy)
         {
             return;
         }
@@ -2801,7 +3053,7 @@ public sealed class MainForm : Form
 
     private async Task RunVerifyScanAsync()
     {
-        if (_verifyScanRunning || _filterTestRunning || _jobEngine.IsBusy)
+        if (_verifyScanRunning || _filterTestRunning || _tuneTestRunning || _jobEngine.IsBusy)
         {
             return;
         }
@@ -2918,6 +3170,21 @@ public sealed class MainForm : Form
                   ]
                 }
                 """,
+            3 => """
+                {
+                  "tune": [
+                    {
+                      "id": "demo-1",
+                      "setKey": "BunnyInWonderland",
+                      "slotKey": "4",
+                      "mainStatKey": "crit_",
+                      "substats": [],
+                      "count": 1,
+                      "after": "return"
+                    }
+                  ]
+                }
+                """,
             _ => """
                 {
                   "lock": [
@@ -2967,6 +3234,7 @@ public sealed class MainForm : Form
         {
             1 => "/dismantle",
             2 => "/equip",
+            3 => "/tune",
             _ => "/lock",
         };
 
@@ -3269,6 +3537,8 @@ public sealed class MainForm : Form
         _actionSource.Dispose();
         _equipmentExecutor.Dispose();
         _equipmentSource.Dispose();
+        _tuneExecutor.Dispose();
+        _tuneSource.Dispose();
         _serverHttp.Dispose();
         _managerTimer.Dispose();
 

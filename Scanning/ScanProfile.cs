@@ -91,6 +91,9 @@ public sealed class ScanProfile
     /// </summary>
     public DriveDiscFilterLayout? Filter { get; set; }
 
+    /// <summary>In-game Drive Disc Customization (tuning) screens: main, Track Settings dialog, stats selection and results.</summary>
+    public TuneLayout? Tune { get; set; }
+
     public PointF Point(string key)
     {
         var point = Points[key];
@@ -281,6 +284,123 @@ public sealed class FilterSetDialogLayout
 
     /// <summary>Yellow of the selected-set check mark on a tile (A,R,G,B).</summary>
     public int[] SelectedMarkColor { get; set; } = [255, 254, 222, 0];
+}
+
+/// <summary>
+/// Layout of the in-game Drive Disc Customization (tuning) flow in 1920x1080 client coordinates:
+/// the top-bar entry button on the agent Equipment slot list, the customization main screen,
+/// the Track Settings dialog, the Stats Selection screen and the Tuning Results / animation screens.
+/// </summary>
+public sealed class TuneLayout
+{
+    /// <summary>Click point of the top-bar "Drive Disc Customization" button on the agent slot list.</summary>
+    public int[] CustomizationButton { get; set; } = [];
+
+    /// <summary>OCR rectangle of the customization title ("Press the number to select a Drive Disc partition").</summary>
+    public int[] MainTitle { get; set; } = [];
+
+    /// <summary>OCR rectangle of the partition description line (contains "random" while random is selected).</summary>
+    public int[] PartitionDescription { get; set; } = [];
+
+    /// <summary>OCR rectangle of the current orientation set name card on the main screen.</summary>
+    public int[] SetName { get; set; } = [];
+
+    public int[] OrientationButton { get; set; } = [];
+    public int[] TrackSettingsButton { get; set; } = [];
+    public int[] TuneButton01 { get; set; } = [];
+    public int[] TuneButton10 { get; set; } = [];
+
+    /// <summary>Click points of partition slots 1..6 on the wheel.</summary>
+    public List<int[]> SlotPoints { get; set; } = new();
+
+    public TuneTrackDialogLayout TrackDialog { get; set; } = new();
+    public TuneStatsLayout Stats { get; set; } = new();
+    public TuneResultsLayout Results { get; set; } = new();
+    public TuneConfirmLayout Confirm { get; set; } = new();
+}
+
+public sealed class TuneTrackDialogLayout
+{
+    public int[] Title { get; set; } = [];
+    public int[] ClosePoint { get; set; } = [];
+
+    /// <summary>Bottom button label rectangle: reads "Cancel" or "Replace". Its center is the click point.</summary>
+    public int[] ConfirmRect { get; set; } = [];
+
+    public int[] GridRect { get; set; } = [];
+    public int[] GridCenter { get; set; } = [];
+    public int[] FirstCellCenter { get; set; } = [];
+    public int Columns { get; set; } = 4;
+    public int VisibleRows { get; set; } = 2;
+    public int CellWidth { get; set; } = 162;
+    public int CellHeight { get; set; } = 152;
+    public int ColumnPitch { get; set; } = 177;
+    public int RowPitch { get; set; } = 170;
+
+    /// <summary>Set-name OCR rectangle relative to the tile's top-left corner.</summary>
+    public int[] NameRectOffset { get; set; } = [];
+}
+
+public sealed class TuneStatsLayout
+{
+    public int[] Title { get; set; } = [];
+    public int[] CurrentSet { get; set; } = [];
+
+    /// <summary>Top-left cell center of the 2-column main-stat button grid.</summary>
+    public int[] MainFirstCellCenter { get; set; } = [];
+    public int MainColumns { get; set; } = 2;
+    public int MainRows { get; set; } = 5;
+    public int MainCellWidth { get; set; } = 274;
+    public int MainCellHeight { get; set; } = 54;
+    public int MainColumnPitch { get; set; } = 298;
+    public int MainRowPitch { get; set; } = 82;
+
+    /// <summary>Top-left cell center of the 2-column sub-stat button grid.</summary>
+    public int[] SubFirstCellCenter { get; set; } = [];
+    public int SubColumns { get; set; } = 2;
+    public int SubRows { get; set; } = 5;
+    public int SubCellWidth { get; set; } = 270;
+    public int SubCellHeight { get; set; } = 52;
+    public int SubColumnPitch { get; set; } = 297;
+    public int SubRowPitch { get; set; } = 82;
+
+    public int[] SubstatCountRect { get; set; } = [];
+    public int[] ConfirmRect { get; set; } = [];
+    public int[] ConfirmPoint { get; set; } = [];
+    public int[] CancelPoint { get; set; } = [];
+}
+
+/// <summary>
+/// Confirmation prompt shown when Tune is pressed with an oriented main stat ("Main Stat
+/// Oriented: CRIT Rate" / "Consume the above materials ..." / Cancel + Confirm).
+/// </summary>
+public sealed class TuneConfirmLayout
+{
+    /// <summary>OCR rectangle of the "Main Stat Oriented: ..." title line.</summary>
+    public int[] Title { get; set; } = [];
+
+    /// <summary>Confirm button rectangle; its center is clicked.</summary>
+    public int[] ConfirmButtonRect { get; set; } = [];
+
+    /// <summary>Cancel button rectangle; its center is clicked when leaving the prompt.</summary>
+    public int[] CancelButtonRect { get; set; } = [];
+}
+
+public sealed class TuneResultsLayout
+{
+    public int[] Title { get; set; } = [];
+
+    /// <summary>OCR rectangle of the "Skip" button on the tuning animation screen; its center is clicked.</summary>
+    public int[] SkipRect { get; set; } = [];
+
+    /// <summary>Bottom-left repeat-tune button rectangle ("Tune Partition N x 01").</summary>
+    public int[] RepeatButtonRect { get; set; } = [];
+
+    /// <summary>Bottom-right Return button rectangle when the Tune Again button is present (selected partition result).</summary>
+    public int[] ReturnButtonRect { get; set; } = [];
+
+    /// <summary>Centered Return button rectangle when no Tune Again button is shown (random partition / Tune x10 result).</summary>
+    public int[] ReturnCenteredButtonRect { get; set; } = [];
 }
 
 public sealed class VisualProbeOptions

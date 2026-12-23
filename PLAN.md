@@ -1,6 +1,6 @@
 # ZZZ Manager — Implementation Plan
 
-Status: M0-M5 are implemented and live-validated; M6 (hardening, packaging, docs and live validation against the deployed site) remains. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
+Status: M0-M5 are implemented and live-validated; Drive Disc Customization (`POST /tune`) is implemented and live-validated for the Return flow (`after: "again"` is not live-confirmed yet); M6 (hardening, packaging, docs and live validation against the deployed site) remains. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
 
 ## 1. Goal
 
@@ -19,14 +19,21 @@ The existing `D:\AI\projects\zzz_ocr\ZZZManager` is **out of scope** and is not 
 
 In scope:
 
-- Website HTTP API v1: `GET /health`, `GET /status`, `GET /result`, `POST /lock`, `POST /dismantle`,
-  `POST /equip` (including equip, which needs agent-name scanning and the agent equipment screen).
+- Website HTTP API: `GET /health`, `GET /status`, `GET /result`, `POST /lock`, `POST /dismantle`,
+  `POST /equip` (including equip, which needs agent-name scanning and the agent equipment screen),
+  and `POST /tune` (create a disc through Drive Disc Customization).
 - English app UI and English game-UI recognition.
 - 1920×1080 English layout profile first; other resolutions later.
 - Warehouse (Drive Disc storage) scanning: lock, unlock, mark as discarded.
 - Agent equipment mode for `/equip`: open character screen, OCR the agent name, find the target agent,
   open Equipment, select the slot, locate and verify the disc, Equip/Replace, handle the
   owner-switch prompt, verify the slot.
+- Drive Disc Customization for `/tune`: open the customization screen from the Equipment slot list,
+  pick the set (Track Settings), partition (1-6 or random), main stat (partitions 4-6: one of the
+  options or random; partitions 1-3: fixed HP / ATK / DEF) and 0-2 sub-stats (Orientation / Stats
+  Selection), press Tune x01 (or x10 only when the main stat is random), click Confirm on the main
+  stat confirmation prompt and Skip on the animation, verify the Tuning Results screen and press
+  Return or Tune Again.
 - In-app controls: server on/off, port, allowed origins, enabled/pause, dry-run, cancellation, job
   log, calibration mode, and a test panel that exercises the real HTTP endpoints.
 - Optional live ZOD feed client for in-app context (test picker, cross-checks); never used in place
@@ -36,7 +43,8 @@ Out of scope:
 
 - Exporting disc data in any format.
 - The optimizer website code itself (no website changes required).
-- Dismantling/removing discs, upgrading discs, or any other game action.
+- Dismantling/removing discs, upgrading/enhancing discs (other than creating discs through Drive Disc
+  Customization), or any other game action.
 - Arena/Shiyu/other game modes.
 - GUI automation of anything except the disc actions listed above.
 - Reusing the old `zzz_ocr\ZZZManager` code.
@@ -106,6 +114,7 @@ Default port `8765` (configurable in the app and in the site's triage settings).
 | `POST /lock` | `{"lock":[DiscDto],"unlock":[DiscDto]}` | `202 {"jobId":...,"total":n}` |
 | `POST /dismantle` | `{"dismantle":[DiscDto]}` | `202 {"jobId":...,"total":n}` |
 | `POST /equip` | `{"equip":[{"disc":DiscDto,"location":agentKey}]}` | `202 {"jobId":...,"total":n}` |
+| `POST /tune` | `{"tune":[TuneInstruction]}` | `202 {"jobId":...,"total":n}` |
 
 ### DTOs
 
@@ -127,6 +136,18 @@ type DiscDto = {
   are sent. The app derives `upgrades` from OCR'd display values; `value` (±0.15 tolerance) is
   accepted but the app will not require it.
 - `EquipInstruction.location`: target agent key (website `characterKey`), or `""` to unequip.
+
+```ts
+type TuneInstruction = {
+  id: string                    // correlation id, unique per job, echoed in results
+  setKey: string                // catalog set key, e.g. "BunnyInWonderland"
+  slotKey?: string              // "1".."6"; empty or "random" = random partition
+  mainStatKey?: string          // optional; empty = random main stat (4-6) or fixed main stat (1-3)
+  substats?: string[]           // 0-2 substat keys, e.g. ["hp", "pen"]
+  count?: 1 | 10                // Tune x01 (default) or x10; x10 only with a random main stat
+  after?: 'return' | 'again'    // button on the Tuning Results screen (default "return")
+}
+```
 
 ### Results and summaries
 
@@ -154,6 +175,14 @@ type DiscDto = {
   game (`ui_error`, no key press) because the site unlocks first in a preceding `/lock` job.
   The site never sends `unmark`; optionally accept an `unmark` list for clearing the mark.
 - `/equip`: `location` must resolve to a known agent key; empty means unequip.
+- `/tune`: at least one instruction; unique `id`; known set key; `slotKey` `1`-`6`, empty or `random`;
+  optional `mainStatKey`: for partitions 4-6 empty means a random main stat, otherwise it must be an
+  option for that partition (for a random partition it must be an option of partitions 4-6);
+  partitions 1-3 have only one fixed main stat each (1 `hp`, 2 `atk`, 3 `def`), so `mainStatKey`
+  must be empty or exactly that key; 0-2 distinct known substat keys, none equal to the (fixed or
+  selected) main stat; `count` is `1` or `10`, and `count` must be `1` when a selectable main stat
+  is set (the game has only Tune x01 with a main stat selected; Tune x10 requires a random main
+  stat); `after` is `return` or `again`.
 
 ### Matching rule
 
@@ -172,7 +201,9 @@ disc already locked for `/lock`, already marked for `/dismantle`, already in the
 ## 6. Game flows
 
 All flows fail closed: no verified match → no input; re-read after every action; stop the instruction
-on mismatch. Default configurable pace/timing via the calibration profile.
+on mismatch. Default configurable pace/timing via the calibration profile. Tune clicks move the
+cursor first, wait 120 ms for hover, then click with a 140 ms hold; the Track Settings
+`Replace`/`Cancel` button is retried once if the dialog stays open.
 
 ### 6.1 `/lock`
 
@@ -201,6 +232,36 @@ pressed (`ui_error`). Only marks the disc; never opens the dismantle screen or r
 4. Act: `Equip`/`Replace`, handle the "currently equipped by …" switch prompt when shown; for
    `location: ""` unequip. Verify the slot afterwards.
 5. Not owned/no slot list → `ui_error`; disc not found → `not_found`; unreadable → `ocr_error`.
+
+### 6.5 `/tune` (Drive Disc Customization)
+
+1. Reach the Drive Disc Customization main screen from any known screen: leave storage with `ESC`,
+   press `C` in the in-game screen, click `Base`, open the `Equipment` tab, open a slot list
+   (`discSlot1`) and click the top-bar `Drive Disc Customization` button. Known sub-screens
+   (Tuning Results, animation, Stats Selection, Track Settings) are left with their Return / Skip /
+   Cancel / Close controls. Unknown screens fail closed with `ui_error` and no input.
+2. Set the orientation set: skip if the main screen card already shows the requested set; otherwise
+   open `Track Settings`, page through the set grid by OCR name, click the tile, verify the bottom
+   button changed from `Cancel` to `Replace`, click it, and verify the main card shows the set.
+3. Set the partition: click the slot point (`1`-`6`); clicking a selected slot clears it back to
+   random. Verify with the description line (`random` present = random partition). Clicking the
+   same slot twice always lands on the selected slot; slot 1 clicked twice always lands on random.
+4. Stats (only when a selectable `mainStatKey` or `substats` are sent): open `Orientation` ->
+   `Stats Selection`, OCR the 2x5 main-stat and 2x5 sub-stat grids, click the requested cells, verify
+   the selected blue highlight for the main stat and the `n/2` counter (plus highlight state when
+   clearing existing sub-stats) for sub-stats, then click `Confirm` and verify the customization
+   main screen returned. The main stat can be chosen only for partitions 4-6 (the main-stat grid
+   is absent on 1-3, whose main stat is fixed); with an empty `mainStatKey` on 4-6 the main-stat
+   selection is left untouched (random main stat). Selecting sub-stats alone works on every
+   partition.
+5. Press `Tune x01`, or `Tune x10` only when the main stat is random. With a main stat selected
+   the game shows a confirmation prompt (`Main Stat Oriented: <stat>`, materials, `Cancel` /
+   `Confirm`): click `Confirm`. During the animation click `Skip`; verify the `Tuning Results:`
+   screen appears. Wait about 2 seconds for the result animation to finish (the `Return` and
+   `Tune Again` buttons are inactive until then). Then press `Tune Again` (`after: "again"`) or
+   `Return` (`after: "return"`), and verify the screen transition. `Return` is bottom-right when `Tune Again` is shown; a random
+   partition / 10-disc result shows only a centered `Return` (no `Tune Again`, so `after: "again"`
+   fails closed there). Dry run sends no input at all.
 
 ### 6.4 Hotkeys (hardcoded)
 
@@ -235,8 +296,10 @@ after each key.
 - Status: game alive, feed connected, server state, current job/progress.
 - Job log with per-instruction results; Cancel job button (+ `Ctrl+Alt+Q`).
 - Calibration mode and screenshot capture tool.
-- Test panel: post real `/lock`, `/dismantle`, `/equip` jobs via a JSON box or pick discs from the live
+- Test panel: post real `/lock`, `/dismantle`, `/equip`, `/tune` jobs via a JSON box or pick discs from the live
   ZOD feed; shows the same statuses the website would receive.
+- Manager tab test groups: in-game Drive Disc filter test and Drive Disc Customization (tune) test
+  (set, partition, main stat, count, after, dry run/live; selects no substats on Stats Selection).
 - Dry run performs scanning and verification but presses no keys.
 
 ## 9. Milestones

@@ -235,3 +235,92 @@ game text in English). These drive the layout profile and the later scan/executo
   `AnomaiyProtlclency` resolves to `anomProf`; trailing stray punctuation after an upgrade counter
   (`CRIT DMG +2 .`) is ignored when stripping the counter. Roll-total errors that mention an
   unknown/missing substat are downstream of that row being skipped, not a roll-table mismatch.
+
+## Drive Disc Customization (tuning) screens
+
+Captured at 1920×1080 English on 2026-12-22 (`customization_main`, `stats_selection` slots 4/5/6,
+`track_settings_cancel`/`replace`, `tuning_skip`, `tuning_results`). Geometry lives in
+`Data/scan_profiles.json` under `agent-en-1920x1080.tune`.
+- Customization main: two-line white title at standard rect `[1280,118,1780,185]` (lines at
+y≈124-143 and 153-177; the `03 LEVEL` badge at x≈1790-1850 must stay outside the rect). The
+partition description is grey text at `[1195,858,1740,915]` (lines y≈866-882 and 889-909; text is
+dim, so thresholding at >170 misses it). Both are OCR'd line by line; reading them whole
+single-line merges the lines. The set name card (`[965,944,1135,988]`, lines y≈952-966 and
+968-979) is white, not grey, so the grey-text line finder alone reads only fragments; bright-line
+bands (luminance ≥170) are needed as the first pass. The `Track Settings` button text sits at
+x≈981-1096, y≈1012-1024 (rect `[940,985,1150,1045]`), lower than the Tune buttons (`Tune x01`
+≈x1200-1500, `Tune x10` ≈x1527-1822, y≈958-1020).
+- Stats Selection: title `Stats Selection` at `[790,209,1100,268]`; main-stat grid 2 cols × 5 rows
+at centers `(699,330)` and `(998,330)` pitch 298/82; sub-stat grid centers `(1355,330)` and
+`(1652,330)`; sub-stat counter `0/2` at `[1725,235,1800,285]` (bright text x≈1738-1783,
+y≈249-270). Wrapped cell labels (`Anomaly Proficiency` split over two lines) fail single-line OCR;
+per-cell bright-line splitting resolves them. Selected main stat cell is blue (blue fraction
+≈0.87 vs ≈0.0 for unselected). Confirm pill center ≈(1331,945), Cancel ≈(1020,945).
+- Track Settings dialog: title `Track Settings`; 4-column tile grid, 2 fully visible rows, cells
+162×152, col pitch 177, row pitch 170, first cell center `(897,490)`; tile names OCR cleanly
+(`Bunny in Wonderland`, `Yunkui Tales`, `Bloodwing Nocturne`, `Monument of the Star`, `Thorned
+Rose`, `Feathered Fate`; an `EMPTY` tile is skipped). Bottom button reads `Cancel` when the
+selected tile is the current set and `Replace` when a different set is selected (confirm rect
+`[790,832,1120,902]`).
+- Tuning animation: top-right `Skip` button at `[1630,20,1870,90]` (text ≈x1635-1864, y≈26-83).
+  Tuning Results: title `Tuning Results:` at `[930,105,1200,170]`; `Return` bottom-right
+  (`[1450,960,1740,1030]`, reads `Return`); Tune Again pill bottom-left (`[1000,960,1425,1030]`,
+  OCR of the full pill includes the cost icon and garbles `Tune Partition 4 × 01` to
+  `6 Partitlong ×01`, but the click rect center is inside the pill).
+- Tuning Results has two layouts (confirmed 2026-12-23):
+  - Selected partition result (earlier capture): left repeat button (`Tune Partition 4 × 01`) and
+    bottom-right `Return` at `returnButtonRect` `[1450,960,1740,1030]` (center `(1595,995)`;
+    OCR text `Return` at x≈1542–1652, y≈987–1008).
+  - Random partition / 10-disc result (new live capture): no Tune Again button; one centered
+    `Return` pill at `returnCenteredButtonRect` `[1250,955,1530,1035]` (center `(1390,995)`;
+    OCR text `Return` at x≈1334–1444, y≈987–1008). The old bottom-right rect misses this button
+    completely (OCR of `[1450,960,1740,1030]` returned only `0`), which caused the failed Return
+    click. Title on this screen reads `Tuning Results:` at the existing `results.title` rect
+    (OCR gives `Tuning Resuts`, still accepted by `LooksLikeTuningResults`).
+  - The driver now OCRs both Return candidate rects and clicks the one that reads `Return`
+    (`ClickReturnButtonAsync`), and verifies the repeat button reads Tune/Partition/x01 before
+    clicking Tune Again; if only Return exists (random partition), `after: "again"` fails closed
+    with `ui_error`.
+- Partition wheel geometry (confirmed on 2026-12-23 live captures at 1920×1080): wheel center
+  `(1514, 524)`; the six slot button centers are slot 1 `(1398, 363)`, slot 2 `(1315, 524)`,
+  slot 3 `(1398, 685)`, slot 4 `(1631, 685)`, slot 5 `(1713, 524)`, slot 6 `(1631, 363)`
+  (highlighted slot 4 green ring bbox is x 1575–1686, y 630–740, center `(1630.5, 685)`).
+  The previous profile points were 25–73 px too high, so slot clicks missed the buttons. When a
+  slot is selected the wheel shows a green `+` on that slot and the left card header changes to
+  `Partition N` with its `Possible Main Stats`; the description under the wheel becomes
+  `Guaranteed S-Rank Drive Disc for the selected partition` (line 1 x 1207–1749, so the OCR rect
+  extends to x 1780), while the unselected state reads `for a random partition` (line 1 ends at
+  x 1730). The `Orientation` button pill spans x≈947–1135, y≈731–773 (center ≈ `(1041, 752)`),
+  lower than the earlier rect; `trackSettingsButton` center `(1045, 1015)` and the two Tune
+  button centers `(1355, 994)` / `(1685, 994)` were already inside their pills.
+- Main stat orientation rules (clarified 2026-12-23 with live captures): partitions 4-6 have a
+  selectable main stat (options above) or a random main stat when none is oriented; partitions 1-3
+  have one fixed main stat each (1 HP, 2 ATK, 3 DEF) and no selectable main stat. When a main stat
+  is oriented on partition 4-6 the left card shows `Main Stat Orientation: <stat>` and the bottom
+  area has one wide `Tune Partition N x 01` button (span x≈1285–1743, y≈958–1020; the existing
+  `tuneButton01` center `(1355,994)` is inside it); there is no Tune x10 button. With a random
+  main stat both Tune x01 and Tune x10 are shown.
+- Tune x01 with an oriented main stat opens a confirmation overlay before the animation:
+  title `Main Stat Oriented: CRIT Rate` at `[660,355,1270,435]` (text rows y≈382–406,
+  x≈696–1223), materials row and `Consume the above materials to obtain ... [4] x1?`, and the
+  bottom `Cancel` (text x≈773–881, y≈747–768) / `Confirm` (text x≈1066–1194, y≈747–768) buttons.
+  Profile rects: `confirm.title` `[660,355,1270,435]`, `confirm.confirmButtonRect`
+  `[1035,725,1225,790]` (center `(1130,757)`), `confirm.cancelButtonRect` `[745,725,910,790]`
+  (center `(827,757)`). OCR on the capture reads `Main Stat Oriented: CRIT Rate`, `Confirm` and
+  `Cancel`. The driver detects this screen (`TuneConfirm`), clicks `Confirm` to continue to the
+  animation/`Skip`, and uses `Cancel` if navigation needs to leave the prompt.
+- Click input on tune screens: the live run showed the cursor reach the Track Settings `Replace`
+  button but the click was not registered. Clicks are now sent by moving the cursor to the target,
+  waiting 120 ms for the game to process hover, then pressing/releasing with a 140 ms hold (plus
+  80 ms settle). The Track Settings tile click has an 700 ms settle before the button label is read;
+  the `Replace`/`Cancel` button is clicked up to twice (800 ms wait, screen detection, re-read the
+  button label) if the dialog is still open. The button pill is at x≈790–1135, y≈830–900
+  (click point `(955,867)` is inside).
+- Tuning Results button timing: after the results screen appears, the in-game result animation
+  keeps `Return` and `Tune Again` inactive for about 2 seconds; clicks during that time are ignored
+  (the cursor sits on the button and nothing happens). The driver now logs the results screen,
+  waits 2400 ms for the buttons to become active, and only then presses `Tune Again` or `Return`.
+- Live game validation of the `/tune` flow passed on 2026-12-23 for set replace, partition/main
+  stat selection, Tune x01/x10, Tuning Results and Return, including the 2400 ms result-button
+  wait and the hover-settle click fix. `Tune Again` (`after: "again"`) was not confirmed live;
+  the driver now checks that the results screen is left before accepting new results.

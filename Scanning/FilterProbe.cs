@@ -179,6 +179,85 @@ public static class FilterProbe
         return bands;
     }
 
+    /// <summary>
+    /// Finds bright (white) text line bands inside a standard-coordinate rectangle, used for the
+    /// customization screen's white two-line set name card and titles. Rows are grouped when at
+    /// least <paramref name="minimumRowPixels"/> pixels reach <paramref name="minimumLuminance"/>.
+    /// </summary>
+    public static IReadOnlyList<Rectangle> FindBrightTextLineBands(
+        Bitmap frame,
+        ScanProfile profile,
+        Rectangle standardRect,
+        int minimumLuminance = 170,
+        int minimumRowPixels = 8)
+    {
+        var scaled = ScaleRect(profile, frame.Size, standardRect);
+        if (scaled.Width <= 0 || scaled.Height <= 0)
+        {
+            return Array.Empty<Rectangle>();
+        }
+
+        var rowHasText = new bool[scaled.Height];
+        for (var y = 0; y < scaled.Height; y++)
+        {
+            var count = 0;
+            for (var x = 0; x < scaled.Width; x++)
+            {
+                var pixel = frame.GetPixel(scaled.Left + x, scaled.Top + y);
+                if (Luminance(pixel) >= minimumLuminance)
+                {
+                    count++;
+                }
+            }
+
+            rowHasText[y] = count >= minimumRowPixels;
+        }
+
+        var bands = new List<Rectangle>();
+        var start = -1;
+        var gap = 0;
+        for (var y = 0; y <= rowHasText.Length; y++)
+        {
+            var hit = y < rowHasText.Length && rowHasText[y];
+            if (hit)
+            {
+                if (start < 0)
+                {
+                    start = y;
+                }
+
+                gap = 0;
+                continue;
+            }
+
+            if (start < 0)
+            {
+                continue;
+            }
+
+            gap++;
+            if (y == rowHasText.Length || gap >= 2)
+            {
+                var end = y - gap;
+                if (end - start + 1 >= 6)
+                {
+                    var top = Math.Max(0, start - 2);
+                    var bottom = Math.Min(scaled.Height - 1, end + 2);
+                    bands.Add(new Rectangle(
+                        standardRect.Left,
+                        standardRect.Top + top,
+                        standardRect.Width,
+                        bottom - top + 1));
+                }
+
+                start = -1;
+                gap = 0;
+            }
+        }
+
+        return bands;
+    }
+
     public static Rectangle ScaleRect(ScanProfile profile, Size frameSize, Rectangle standardRect)
     {
         var sx = frameSize.Width / (double)profile.StandardScreen[0];

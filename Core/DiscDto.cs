@@ -63,6 +63,36 @@ public sealed class EquipRequest
     public List<EquipInstruction>? Equip { get; set; }
 }
 
+/// <summary>One Drive Disc Customization (tuning) instruction for <c>POST /tune</c>.</summary>
+public sealed class TuneInstruction
+{
+    /// <summary>Correlation id, unique per job, echoed back in <c>results[].id</c>.</summary>
+    public string? Id { get; set; }
+
+    /// <summary>Catalog set key, e.g. <c>BunnyInWonderland</c>.</summary>
+    public string SetKey { get; set; } = string.Empty;
+
+    /// <summary>Partition "1".."6", or empty / "random" for a random partition.</summary>
+    public string? SlotKey { get; set; }
+
+    /// <summary>Optional main stat key. Partitions 4-6: empty = random main stat; set = main stat orientation (Tune x01 only). Partitions 1-3: fixed single main stat (HP / ATK / DEF); empty or that key only.</summary>
+    public string MainStatKey { get; set; } = string.Empty;
+
+    /// <summary>Optional substat keys (0-2); the Stats Selection screen allows up to two.</summary>
+    public List<string>? Substats { get; set; }
+
+    /// <summary>Tune amount: 1 (Tune x01) or 10 (Tune x10). Default 1.</summary>
+    public int Count { get; set; } = 1;
+
+    /// <summary>Button to press on the Tuning Results screen: "return" (default) or "again".</summary>
+    public string? After { get; set; } = "return";
+}
+
+public sealed class TuneRequest
+{
+    public List<TuneInstruction>? Tune { get; set; }
+}
+
 public sealed class ErrorResponse
 {
     public string Error { get; set; } = string.Empty;

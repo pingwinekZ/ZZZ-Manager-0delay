@@ -9,7 +9,7 @@ namespace ZZZManager.Server;
 /// <summary>
 /// Small loopback HTTP/1.1 server implementing the website's local API contract:
 /// <c>GET /health</c>, <c>GET /status</c>, <c>GET /result?jobId=</c>, <c>POST /lock</c>,
-/// <c>POST /dismantle</c> and <c>POST /equip</c>. Uses a plain <see cref="TcpListener"/> on
+/// <c>POST /dismantle</c>, <c>POST /equip</c> and <c>POST /tune</c>. Uses a plain <see cref="TcpListener"/> on
 /// 127.0.0.1 so it needs no admin rights and no ASP.NET runtime. One request per connection
 /// (<c>Connection: close</c>).
 /// </summary>
@@ -398,14 +398,14 @@ public sealed class ManagerServer : IDisposable
                 }),
                 "/status" => Response.Json(200, _engine.GetStatus()),
                 "/result" => HandleResult(request.Query),
-                "/lock" or "/dismantle" or "/equip" => Response.Json(405, new ErrorResponse("Method not allowed")),
+                "/lock" or "/dismantle" or "/equip" or "/tune" => Response.Json(405, new ErrorResponse("Method not allowed")),
                 _ => Response.Json(404, new ErrorResponse("Not found")),
             };
         }
 
         if (request.Method == "POST")
         {
-            if (path is not ("/lock" or "/dismantle" or "/equip"))
+            if (path is not ("/lock" or "/dismantle" or "/equip" or "/tune"))
             {
                 return path is "/health" or "/status" or "/result"
                     ? Response.Json(405, new ErrorResponse("Method not allowed"))
@@ -435,6 +435,8 @@ public sealed class ManagerServer : IDisposable
                     Deserialize<DismantleRequest>(body))),
                 "/equip" => HandlePost(request.Body, body => _engine.AcceptEquip(
                     Deserialize<EquipRequest>(body))),
+                "/tune" => HandlePost(request.Body, body => _engine.AcceptTune(
+                    Deserialize<TuneRequest>(body))),
                 _ => Response.Json(404, new ErrorResponse("Not found")),
             };
         }

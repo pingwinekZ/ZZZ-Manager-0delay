@@ -30,10 +30,17 @@ public enum JobAction
     Dismantle,
     Unmark,
     Equip,
+    Tune,
 }
 
 /// <summary>One validated instruction executed by the job engine.</summary>
-public sealed record JobInstruction(string Id, JobAction Action, DiscDto Disc, string TargetLocation);
+public sealed record JobInstruction(
+    string Id,
+    JobAction Action,
+    DiscDto Disc,
+    string TargetLocation,
+    int TuneCount = 1,
+    string TuneAfter = "return");
 
 public enum InstructionOutcome
 {

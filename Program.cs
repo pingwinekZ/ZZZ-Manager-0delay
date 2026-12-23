@@ -47,6 +47,7 @@ internal static class Program
                 "--agent-cycle-test" => RunAgentCycleTest(args),
                 "--equip-recognize" => RunEquipRecognize(args),
                 "--equip-execute" => RunEquipExecute(args),
+                "--tune" => RunTune(args),
                 "--filter-test" => RunFilterTest(args),
                 "--scan-verify" => RunScanVerify(args),
                 _ => UnknownCommand(args[0])
@@ -92,6 +93,11 @@ internal static class Program
                                      Execute one /equip instruction: find the target disc in the agent's slot list, click
                                      Equip/Replace/Remove, confirm the owner-switch prompt, verify the action button.
                                      --dry-run verifies and prints the button but clicks nothing. --filter uses the in-game set filter.
+              ZZZManager.exe --tune --set <key> [--slot <1-6|random>] [--mainstat <key>] [--substats <key,key>]
+                              [--count <1|10>] [--after return|again] [--process <name>] [--dry-run]
+                                    Create one Drive Disc in Drive Disc Customization: select the set, partition,
+                                    main stat and sub-stats, press Tune x01/x10, skip the animation, verify the
+                                    Tuning Results screen and press Return or Tune Again.
               ZZZManager.exe --filter-test [--context warehouse|agent] [--sets <key,key> | --all-sets] [--partitions <n,n>]
                               [--profile <name>] [--process <name>] [--backend gdi|dxgi] [--no-front] [--dry-run]
                                     Exercise the in-game Drive Disc filter: apply the given sets/partitions, verify,
@@ -600,6 +606,95 @@ internal static class Program
         var result = Task.Run(() => executor.ExecuteAsync(
                 instruction,
                 new InstructionExecutionContext("cli-equip", 0, 1, dryRun),
+                CancellationToken.None))
+            .GetAwaiter().GetResult();
+
+        var ok = result.Outcome is InstructionOutcome.Success or InstructionOutcome.AlreadyCorrect;
+        Console.WriteLine($"ok={(ok ? "true" : "false")}");
+        Console.WriteLine($"outcome={result.Outcome}");
+        if (result.Message is { } message)
+        {
+            Console.WriteLine($"message={message}");
+        }
+
+        return ok ? 0 : 1;
+    }
+
+    private static int RunTune(string[] args)
+    {
+        var log = new Action<string>(message => Console.WriteLine($"log={message}"));
+        var setKey = (ReadOption(args, "--set") ?? string.Empty).Trim();
+        if (setKey.Length == 0)
+        {
+            Console.Error.WriteLine("error=--set <key> is required");
+            return 2;
+        }
+
+        var slotText = (ReadOption(args, "--slot") ?? string.Empty).Trim();
+        if (slotText.Length == 0 || string.Equals(slotText, "random", StringComparison.OrdinalIgnoreCase))
+        {
+            slotText = string.Empty;
+        }
+        else if (!int.TryParse(slotText, out var slot) || slot < 1 || slot > 6)
+        {
+            Console.Error.WriteLine("error=--slot must be 1-6 or random");
+            return 2;
+        }
+
+        var count = 1;
+        var countText = ReadOption(args, "--count");
+        if (countText is not null && (!int.TryParse(countText, out count) || count is not (1 or 10)))
+        {
+            Console.Error.WriteLine("error=--count must be 1 or 10");
+            return 2;
+        }
+
+        var after = (ReadOption(args, "--after") ?? "return").Trim().ToLowerInvariant();
+        var mainStat = (ReadOption(args, "--mainstat") ?? string.Empty).Trim();
+        var substats = SplitList(ReadOption(args, "--substats"));
+        var catalogs = GameCatalogs.LoadDefault();
+        var request = new TuneRequest
+        {
+            Tune =
+            [
+                new TuneInstruction
+                {
+                    Id = "cli-tune",
+                    SetKey = setKey,
+                    SlotKey = slotText,
+                    MainStatKey = mainStat,
+                    Substats = substats,
+                    Count = count,
+                    After = after,
+                },
+            ],
+        };
+        var errors = JobValidation.ValidateTune(request, catalogs);
+        if (errors.Count > 0)
+        {
+            Console.Error.WriteLine($"error={string.Join("; ", errors)}");
+            return 2;
+        }
+
+        var disc = new DiscDto
+        {
+            Id = "cli-tune",
+            SetKey = setKey,
+            SlotKey = slotText,
+            MainStatKey = mainStat,
+            Substats = substats.Select(key => new DiscSubstatDto { Key = key }).ToList(),
+            Location = string.Empty,
+        };
+        var dryRun = HasFlag(args, "--dry-run");
+        var instruction = new JobInstruction("cli-tune", JobAction.Tune, disc, string.Empty, count, after);
+        using var source = new GameTuneActionSource(
+            new ScanOptions { ProcessName = ReadOption(args, "--process") ?? "ZenlessZoneZero" },
+            catalogs,
+            log);
+        using var executor = new DriveDiscTuneExecutor(source) { Log = log };
+        var result = Task.Run(() => executor.ExecuteAsync(
+                instruction,
+                new InstructionExecutionContext("cli-tune", 0, 1, dryRun),
                 CancellationToken.None))
             .GetAwaiter().GetResult();
 

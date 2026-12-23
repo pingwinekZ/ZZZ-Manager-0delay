@@ -7,6 +7,7 @@ namespace ZZZManager.Core;
 public static class JobValidation
 {
     public const int MaxSubstats = 4;
+    public const int MaxTuneSubstats = 2;
 
     public static readonly IReadOnlyDictionary<string, int> MaxLevelByRarity = new Dictionary<string, int>(StringComparer.Ordinal)
     {
@@ -117,6 +118,174 @@ public static class JobValidation
         }
 
         return errors;
+    }
+
+    /// <summary>
+    /// Validates a Drive Disc Customization (tuning) request: known set, partition 1-6 or random,
+    /// optional main stat (fixed key or empty on partitions 1-3; selectable key or empty on
+    /// partitions 4-6), 0-2 distinct substat keys, Tune count 1 or 10 (Tune x10 only with a random
+    /// main stat) and an after action of "return" or "again".
+    /// </summary>
+    public static List<string> ValidateTune(TuneRequest? request, GameCatalogs catalogs)
+    {
+        var errors = new List<string>();
+        if (request is null)
+        {
+            errors.Add("request body must be a JSON object");
+            return errors;
+        }
+
+        var instructions = request.Tune ?? new List<TuneInstruction>();
+        if (instructions.Count == 0)
+        {
+            errors.Add("at least one tune instruction is required");
+            return errors;
+        }
+
+        ValidateBatchSize(errors, instructions.Count);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            var instruction = instructions[i];
+            var label = $"tune[{i}]";
+            if (instruction is null)
+            {
+                errors.Add($"{label}: instruction is required");
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(instruction.Id))
+            {
+                errors.Add($"{label}: id is required");
+            }
+            else if (!ids.Add(instruction.Id))
+            {
+                errors.Add($"{label}: duplicate instruction id '{instruction.Id}'");
+            }
+
+            if (string.IsNullOrWhiteSpace(instruction.SetKey))
+            {
+                errors.Add($"{label}: setKey is required");
+            }
+            else if (!catalogs.IsKnownDiscSet(instruction.SetKey.Trim()))
+            {
+                errors.Add($"{label}: unknown disc set key '{instruction.SetKey}'");
+            }
+
+            var slotText = (instruction.SlotKey ?? string.Empty).Trim();
+            var randomSlot = slotText.Length == 0 || string.Equals(slotText, "random", StringComparison.OrdinalIgnoreCase);
+            var slotNumber = 0;
+            if (!randomSlot && (!int.TryParse(slotText, out slotNumber) || slotNumber < 1 || slotNumber > 6))
+            {
+                errors.Add($"{label}: slotKey must be 1-6 or empty/random");
+                slotNumber = 0;
+            }
+
+            var mainStat = (instruction.MainStatKey ?? string.Empty).Trim();
+            var fixedSlotMainStat = slotNumber is >= 1 and <= 3
+                && catalogs.SlotMainStatKeys.TryGetValue(slotNumber.ToString(), out var fixedKeys)
+                ? fixedKeys.FirstOrDefault() ?? string.Empty
+                : string.Empty;
+            if (mainStat.Length > 0)
+            {
+                if (!catalogs.StatLabels.ContainsKey(mainStat))
+                {
+                    errors.Add($"{label}: unknown main stat key '{mainStat}'");
+                }
+                else if (slotNumber is >= 1 and <= 3)
+                {
+                    if (!string.Equals(mainStat, fixedSlotMainStat, StringComparison.Ordinal))
+                    {
+                        errors.Add($"{label}: partition {slotNumber} has only one main stat ('{fixedSlotMainStat}'); main stat can be chosen only for partitions 4-6");
+                    }
+                }
+                else if (!IsSelectableMainStatForSlot(catalogs, mainStat, slotNumber))
+                {
+                    errors.Add(slotNumber > 0
+                        ? $"{label}: main stat '{mainStat}' is not a main stat option for partition {slotNumber}"
+                        : $"{label}: main stat '{mainStat}' is not a main stat option for partitions 4-6");
+                }
+            }
+
+            // Partitions 1-3 have a fixed main stat (HP / ATK / DEF); treat it as the effective
+            // main stat for substat checks even when the request leaves mainStatKey empty.
+            var effectiveMainStat = mainStat.Length > 0 ? mainStat : fixedSlotMainStat;
+
+            var substats = instruction.Substats ?? new List<string>();
+            if (substats.Count > MaxTuneSubstats)
+            {
+                errors.Add($"{label}: at most {MaxTuneSubstats} tune substats are allowed (got {substats.Count})");
+            }
+
+            var seenSubstats = new HashSet<string>(StringComparer.Ordinal);
+            for (var s = 0; s < substats.Count; s++)
+            {
+                var key = (substats[s] ?? string.Empty).Trim();
+                if (key.Length == 0)
+                {
+                    errors.Add($"{label}: substats[{s}] is required");
+                    continue;
+                }
+
+                if (!catalogs.IsKnownSubStatKey(key))
+                {
+                    errors.Add($"{label}: unknown substat key '{key}'");
+                }
+
+                if (!seenSubstats.Add(key))
+                {
+                    errors.Add($"{label}: duplicate substat key '{key}'");
+                }
+
+                if (effectiveMainStat.Length > 0 && string.Equals(key, effectiveMainStat, StringComparison.Ordinal))
+                {
+                    errors.Add($"{label}: substat '{key}' equals the main stat");
+                }
+            }
+
+            if (instruction.Count is not (1 or 10))
+            {
+                errors.Add($"{label}: count must be 1 or 10 (got {instruction.Count})");
+            }
+            else if (instruction.Count == 10
+                && mainStat.Length > 0
+                && (slotNumber == 0 || slotNumber is >= 4 and <= 6))
+            {
+                errors.Add($"{label}: count must be 1 when a main stat is selected (Tune x10 is only available with a random main stat)");
+            }
+
+            var after = (instruction.After ?? string.Empty).Trim();
+            if (after.Length > 0
+                && !string.Equals(after, "return", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(after, "again", StringComparison.OrdinalIgnoreCase))
+            {
+                errors.Add($"{label}: after must be 'return' or 'again' (got '{after}')");
+            }
+        }
+
+        return errors;
+    }
+
+    /// <summary>
+    /// Main stats can be chosen only on partitions 4, 5 and 6. Partitions 1-3 have fixed main
+    /// stats (HP, ATK, DEF) and are not selectable. With a random partition (<paramref name="slotNumber"/> 0)
+    /// the key must be selectable on at least one of partitions 4-6.
+    /// </summary>
+    private static bool IsSelectableMainStatForSlot(GameCatalogs catalogs, string mainStatKey, int slotNumber)
+    {
+        if (slotNumber is >= 4 and <= 6)
+        {
+            return catalogs.SlotMainStatKeys.TryGetValue(slotNumber.ToString(), out var keys)
+                && keys.Contains(mainStatKey);
+        }
+
+        if (slotNumber == 0)
+        {
+            return new[] { "4", "5", "6" }.Any(slot =>
+                catalogs.SlotMainStatKeys.TryGetValue(slot, out var keys) && keys.Contains(mainStatKey));
+        }
+
+        return false;
     }
 
     private static void ValidateBatchSize(List<string> errors, int count)

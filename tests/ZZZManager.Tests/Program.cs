@@ -48,6 +48,10 @@ internal static class Program
         Run("settings: origin policy", TestOriginPolicy);
         Run("equip: UI text parsing, prompt probe and capture OCR", () => TestEquipUi(catalogs));
         await RunAsync("equip: executor equip, owner switch, unequip, dry run and failures", TestEquipExecutor);
+        Run("tune: UI text parsing, stat matching and profile layout", () => TestTuneUi(catalogs));
+        Run("tune: OCR on tuning screen captures", () => TestTuneCaptureOcr(catalogs));
+        await RunAsync("tune: executor flow, dry run and failures", TestTuneExecutor);
+        await RunAsync("server: tune flow and validation", TestTuneServer);
 
         await RunAsync("server: health, CORS, preflight, idle status", TestServerBasics);
         await RunAsync("server: lock job lifecycle and result summary", TestLockJobLifecycle);
@@ -3823,6 +3827,766 @@ internal static class Program
             gameAlive: () => throw new InvalidOperationException("probe failed"));
         var health = await GetJsonAsync(host2.Http, "/health");
         AssertEqual(false, health.GetProperty("gameAlive").GetBoolean(), "gameAlive false on probe failure");
+    }
+
+    private static void TestTuneUi(GameCatalogs catalogs)
+    {
+        AssertEqual(TrackDialogButton.Replace, TuneUiText.ParseTrackDialogButton("Replace"), "track Replace");
+        AssertEqual(TrackDialogButton.Cancel, TuneUiText.ParseTrackDialogButton("Cancel"), "track Cancel");
+        AssertEqual(TrackDialogButton.Unknown, TuneUiText.ParseTrackDialogButton("Tune x01"), "track unknown");
+        AssertTrue(TuneUiText.LooksLikeTrackSettings("Track Settings"), "track settings title");
+        AssertTrue(TuneUiText.LooksLikeStatsSelection("Stats Selection"), "stats selection title");
+        AssertTrue(TuneUiText.LooksLikeCustomizationMain("Press the number to select a Drive Disc partition"), "custom main title");
+        AssertTrue(TuneUiText.LooksLikeCustomizationMain("Guaranteed S-Rank Drive Disc for a random partition"), "custom main description");
+        AssertTrue(!TuneUiText.LooksLikeCustomizationMain("Base Skills Equipment"), "character menu is not custom main");
+        AssertTrue(TuneUiText.LooksLikeMainStatConfirm("Main Stat Oriented: CRIT Rate"), "main stat confirm title");
+        AssertTrue(TuneUiText.LooksLikeMainStatConfirm("Consume the above materials to obtain Bunny in Wonderland [4] x1?"), "main stat confirm materials");
+        AssertTrue(!TuneUiText.LooksLikeMainStatConfirm("Stats Selection"), "stats selection is not confirm prompt");
+        AssertTrue(TuneUiText.LooksLikeTuningResults("Tuning Results:"), "results title");
+        AssertTrue(TuneUiText.LooksLikeReturnButton("Return"), "return button text");
+        AssertTrue(TuneUiText.LooksLikeReturnButton("Retum"), "return button OCR slip");
+        AssertTrue(!TuneUiText.LooksLikeReturnButton("6 Partitlong x01"), "repeat button is not return");
+        AssertTrue(TuneUiText.LooksLikeRepeatButton("6 Partitlong x01"), "repeat button text");
+        AssertTrue(!TuneUiText.LooksLikeRepeatButton("Return"), "return is not repeat");
+        AssertTrue(!TuneUiText.LooksLikeTuningResults("Tune Partition 4 x 01"), "tune button is not results");
+        AssertTrue(TuneUiText.LooksLikeSkip("Skip"), "skip label");
+        AssertTrue(TuneUiText.IsRandomPartition("Guaranteed S-Rank Drive Disc for a random partition"), "random description");
+        AssertTrue(!TuneUiText.IsRandomPartition("Guaranteed S-Rank Drive Disc for a selected partition"), "selected description");
+        AssertTrue(TuneUiText.LooksLikePartitionDescription("Guaranteed S-Rank Drive Disc for a random partition"), "partition description");
+        AssertEqual(0, TuneUiText.ParseSubstatCount("0/2"), "substat count 0");
+        AssertEqual<int?>(2, TuneUiText.ParseSubstatCount("2 / 2"), "substat count 2");
+        AssertEqual<int?>(null, TuneUiText.ParseSubstatCount("nope"), "substat count unreadable");
+
+        AssertEqual("Percent ATK", TuneUiText.StatDisplayLabel(catalogs, "atk_"), "percent atk label");
+        AssertEqual("CRIT Rate", TuneUiText.StatDisplayLabel(catalogs, "crit_"), "crit rate label");
+        AssertEqual("atk_", TuneUiText.MatchStatKey(catalogs, "Percent ATK"), "match Percent ATK");
+        AssertEqual("atk", TuneUiText.MatchStatKey(catalogs, "ATK"), "match ATK");
+        AssertEqual("hp_", TuneUiText.MatchStatKey(catalogs, "Percent HP"), "match Percent HP");
+        AssertEqual("hp", TuneUiText.MatchStatKey(catalogs, "HP"), "match HP");
+        AssertEqual("def_", TuneUiText.MatchStatKey(catalogs, "Percent DEF"), "match Percent DEF");
+        AssertEqual("def", TuneUiText.MatchStatKey(catalogs, "DEF"), "match DEF");
+        AssertEqual("crit_", TuneUiText.MatchStatKey(catalogs, "CRIT Rate"), "match CRIT Rate");
+        AssertEqual("crit_dmg_", TuneUiText.MatchStatKey(catalogs, "CRIT DMG"), "match CRIT DMG");
+        AssertEqual("pen_", TuneUiText.MatchStatKey(catalogs, "PEN Ratio"), "match PEN Ratio");
+        AssertEqual("pen", TuneUiText.MatchStatKey(catalogs, "PEN"), "match PEN");
+        AssertEqual("anomProf", TuneUiText.MatchStatKey(catalogs, "Anomaly Proficiency"), "match Anomaly Proficiency");
+        AssertEqual("anomMas_", TuneUiText.MatchStatKey(catalogs, "Anomaly Mastery"), "match Anomaly Mastery");
+        AssertEqual("impact_", TuneUiText.MatchStatKey(catalogs, "Impact"), "match Impact");
+        AssertEqual("enerRegen_", TuneUiText.MatchStatKey(catalogs, "Energy Regen"), "match Energy Regen");
+        AssertEqual("physical_dmg_", TuneUiText.MatchStatKey(catalogs, "Physical DMG Bonus"), "match Physical DMG Bonus");
+        AssertEqual("electric_dmg_", TuneUiText.MatchStatKey(catalogs, "Electric DMG Bonus"), "match Electric DMG Bonus");
+        AssertEqual<string?>(null, TuneUiText.MatchStatKey(catalogs, "nonsense"), "unknown stat text");
+
+        var profile = ScanProfileFile.Load().ResolveRequired("agent-en-1920x1080");
+        AssertTrue(profile.Tune is not null, "agent profile has tune layout");
+        var tune = profile.Tune!;
+        AssertEqual(6, tune.SlotPoints.Count, "tune slot points");
+        AssertEqual(4, tune.TrackDialog.Columns, "track dialog columns");
+        AssertEqual(2, tune.Stats.MainColumns, "stats main columns");
+        AssertEqual(5, tune.Stats.MainRows, "stats main rows");
+        AssertEqual(2, tune.Stats.SubColumns, "stats sub columns");
+        AssertEqual(5, tune.Stats.SubRows, "stats sub rows");
+        AssertTrue(tune.Confirm.Title.Length >= 4, "tune confirm title rect");
+        AssertTrue(tune.Confirm.ConfirmButtonRect.Length >= 4, "tune confirm button rect");
+        AssertTrue(tune.Confirm.CancelButtonRect.Length >= 4, "tune confirm cancel rect");
+        AssertTrue(tune.Results.ReturnCenteredButtonRect.Length >= 4, "tune centered return rect");
+    }
+
+    private static void TestTuneCaptureOcr(GameCatalogs catalogs)
+    {
+        var captures = Path.Combine(AppPaths.FindProjectDirectory(), "calibration", "captures");
+        var profile = ScanProfileFile.Load().ResolveRequired("agent-en-1920x1080");
+        var tune = profile.Tune!;
+        var model = AppPaths.ModelFile;
+        var dict = AppPaths.CharacterDictFile;
+        var mainCapture = Path.Combine(captures, "20261222-190000-000-customization_main.png");
+        var statsCapture = Path.Combine(captures, "20261222-190000-001-stats_selection.png");
+        var trackCapture = Path.Combine(captures, "20261222-190000-004-track_settings_cancel.png");
+        var trackReplaceCapture = Path.Combine(captures, "20261222-190000-005-track_settings_replace.png");
+        var resultsCapture = Path.Combine(captures, "20261222-190000-007-tuning_results.png");
+        var skipCapture = Path.Combine(captures, "20261222-190000-006-tuning_skip.png");
+        if (!File.Exists(model) || !File.Exists(dict) || !File.Exists(mainCapture) || !File.Exists(statsCapture)
+            || !File.Exists(trackCapture) || !File.Exists(resultsCapture))
+        {
+            Console.WriteLine("      (skipped tune capture OCR: OCR model or captures missing)");
+            return;
+        }
+
+        using var recognizer = new ZZZManager.Ocr.PaddleOcrRecognizer(model, dict, intraOpThreads: 1);
+        string Ocr(Bitmap bitmap, int[] rect) => RecognizeStandardRect(bitmap, profile, rect, recognizer);
+        string OcrSetName(Bitmap bitmap, int[] rect)
+        {
+            var standard = Rectangle.FromLTRB(rect[0], rect[1], rect[2], rect[3]);
+            var brightLines = FilterProbe.FindBrightTextLineBands(bitmap, profile, standard, 170);
+            var lines = brightLines.Count > 0 ? brightLines : FilterProbe.FindTextLineBands(bitmap, profile, standard);
+            IReadOnlyList<Rectangle> regions = lines.Count > 0 ? lines : new[] { standard };
+            var pixelRects = regions.Select(r => FilterProbe.ScaleRect(profile, bitmap.Size, r)).ToArray();
+            var results = recognizer.Recognize(bitmap, pixelRects);
+            return string.Join(" ", results.Select(r => r.Text?.Trim() ?? string.Empty).Where(t => t.Length > 0));
+        }
+        string OcrGreyLines(Bitmap bitmap, int[] rect)
+        {
+            var standard = Rectangle.FromLTRB(rect[0], rect[1], rect[2], rect[3]);
+            var lines = FilterProbe.FindTextLineBands(bitmap, profile, standard);
+            IReadOnlyList<Rectangle> regions = lines.Count > 0 ? lines : new[] { standard };
+            var pixelRects = regions.Select(r => FilterProbe.ScaleRect(profile, bitmap.Size, r)).ToArray();
+            var results = recognizer.Recognize(bitmap, pixelRects);
+            return string.Join(" ", results.Select(r => r.Text?.Trim() ?? string.Empty).Where(t => t.Length > 0));
+        }
+
+        using (var main = new Bitmap(mainCapture))
+        {
+            var title = OcrSetName(main, tune.MainTitle);
+            Console.WriteLine($"      tune main title=\"{title}\"");
+            AssertTrue(TuneUiText.LooksLikeCustomizationMain(title), $"main title OCR '{title}'");
+            var desc = OcrGreyLines(main, tune.PartitionDescription);
+            Console.WriteLine($"      tune partition description=\"{desc}\"");
+            AssertTrue(TuneUiText.LooksLikePartitionDescription(desc), $"partition description OCR '{desc}'");
+            AssertTrue(TuneUiText.IsRandomPartition(desc), $"partition description OCR '{desc}' shows random");
+            var setName = OcrSetName(main, tune.SetName);
+            Console.WriteLine($"      tune main set name=\"{setName}\" -> {DriveDiscFilterMatcher.MatchSetName(catalogs, setName)}");
+            AssertEqual("BunnyInWonderland", DriveDiscFilterMatcher.MatchSetName(catalogs, setName), "main set name OCR");
+            var orientation = Ocr(main, tune.OrientationButton);
+            Console.WriteLine($"      tune orientation button=\"{orientation}\"");
+            var orientationLower = orientation.ToLowerInvariant();
+            AssertTrue(orientationLower.Contains("orient") || orientationLower.Contains("orent"), $"orientation button OCR '{orientation}'");
+            var track = Ocr(main, tune.TrackSettingsButton);
+            Console.WriteLine($"      tune track settings button=\"{track}\"");
+            AssertContains(track.ToLowerInvariant(), "track", "track settings button OCR");
+            var tune01 = Ocr(main, tune.TuneButton01);
+            var tune10 = Ocr(main, tune.TuneButton10);
+            Console.WriteLine($"      tune x01=\"{tune01}\" x10=\"{tune10}\"");
+            AssertContains(tune01.Replace(" ", "").ToLowerInvariant(), "01", "tune x01 OCR");
+            AssertContains(tune10.Replace(" ", "").ToLowerInvariant(), "10", "tune x10 OCR");
+        }
+
+        using (var stats = new Bitmap(statsCapture))
+        {
+            var title = Ocr(stats, tune.Stats.Title);
+            Console.WriteLine($"      stats title=\"{title}\"");
+            AssertTrue(TuneUiText.LooksLikeStatsSelection(title), $"stats title OCR '{title}'");
+            var currentSet = OcrSetName(stats, tune.Stats.CurrentSet);
+            Console.WriteLine($"      stats current set=\"{currentSet}\" -> {DriveDiscFilterMatcher.MatchSetName(catalogs, currentSet)}");
+            AssertEqual("BunnyInWonderland", DriveDiscFilterMatcher.MatchSetName(catalogs, currentSet), "stats current set OCR");
+            var count = Ocr(stats, tune.Stats.SubstatCountRect);
+            Console.WriteLine($"      stats substat count=\"{count}\"");
+            AssertEqual<int?>(0, TuneUiText.ParseSubstatCount(count), "stats substat count OCR");
+
+            var mainCells = BuildGridRects(
+                tune.Stats.MainFirstCellCenter, tune.Stats.MainColumns, tune.Stats.MainRows,
+                tune.Stats.MainCellWidth, tune.Stats.MainCellHeight, tune.Stats.MainColumnPitch, tune.Stats.MainRowPitch);
+            var mainTexts = OcrCells(stats, mainCells, profile, catalogs, recognizer);
+            Console.WriteLine($"      stats main OCR={string.Join(" | ", mainTexts)}");
+            AssertEqual("atk_", TuneUiText.MatchStatKey(catalogs, mainTexts[0]), $"main cell 0 '{mainTexts[0]}'");
+            AssertEqual("hp_", TuneUiText.MatchStatKey(catalogs, mainTexts[1]), $"main cell 1 '{mainTexts[1]}'");
+            AssertEqual("def_", TuneUiText.MatchStatKey(catalogs, mainTexts[2]), $"main cell 2 '{mainTexts[2]}'");
+            AssertEqual("crit_", TuneUiText.MatchStatKey(catalogs, mainTexts[3]), $"main cell 3 '{mainTexts[3]}'");
+            AssertEqual("crit_dmg_", TuneUiText.MatchStatKey(catalogs, mainTexts[4]), $"main cell 4 '{mainTexts[4]}'");
+            AssertEqual("anomProf", TuneUiText.MatchStatKey(catalogs, mainTexts[5]), $"main cell 5 '{mainTexts[5]}'");
+            AssertTrue(BlueFraction(stats, profile, mainCells[0]) >= 0.3, "main cell 0 selected highlight");
+            AssertTrue(BlueFraction(stats, profile, mainCells[2]) < 0.3, "main cell 2 not highlighted");
+
+            var subCells = BuildGridRects(
+                tune.Stats.SubFirstCellCenter, tune.Stats.SubColumns, tune.Stats.SubRows,
+                tune.Stats.SubCellWidth, tune.Stats.SubCellHeight, tune.Stats.SubColumnPitch, tune.Stats.SubRowPitch);
+            var subTexts = OcrCells(stats, subCells, profile, catalogs, recognizer);
+            Console.WriteLine($"      stats sub OCR={string.Join(" | ", subTexts)}");
+            var expectedSubs = new[] { "hp", "hp_", "atk", "atk_", "def", "def_", "pen", "crit_", "crit_dmg_", "anomProf" };
+            for (var i = 0; i < expectedSubs.Length; i++)
+            {
+                AssertEqual(expectedSubs[i], TuneUiText.MatchStatKey(catalogs, subTexts[i]), $"sub cell {i} '{subTexts[i]}'");
+            }
+
+            var confirm = Ocr(stats, tune.Stats.ConfirmRect);
+            Console.WriteLine($"      stats confirm button=\"{confirm}\"");
+            AssertContains(confirm.ToLowerInvariant(), "confirm", "stats confirm button OCR");
+        }
+
+        using (var track = new Bitmap(trackCapture))
+        {
+            var title = Ocr(track, tune.TrackDialog.Title);
+            Console.WriteLine($"      track title=\"{title}\"");
+            AssertTrue(TuneUiText.LooksLikeTrackSettings(title), $"track title OCR '{title}'");
+            var keys = ReadTrackTileKeys(track, profile, tune.TrackDialog, catalogs, recognizer);
+            Console.WriteLine($"      track tiles={string.Join(",", keys.Select(k => k ?? "?"))}");
+            foreach (var expected in new[] { "BunnyInWonderland", "YunkuiTales", "BloodwingNocturne", "MonumentOfTheStar", "ThornedRose", "FeatheredFate" })
+            {
+                AssertTrue(keys.Contains(expected), $"track tile {expected} OCR'd");
+            }
+
+            var cancel = Ocr(track, tune.TrackDialog.ConfirmRect);
+            Console.WriteLine($"      track button cancel capture=\"{cancel}\"");
+            AssertEqual(TrackDialogButton.Cancel, TuneUiText.ParseTrackDialogButton(cancel), "track Cancel OCR");
+        }
+
+        if (File.Exists(trackReplaceCapture))
+        {
+            using var replace = new Bitmap(trackReplaceCapture);
+            var replaceText = Ocr(replace, tune.TrackDialog.ConfirmRect);
+            Console.WriteLine($"      track button replace capture=\"{replaceText}\"");
+            AssertEqual(TrackDialogButton.Replace, TuneUiText.ParseTrackDialogButton(replaceText), "track Replace OCR");
+        }
+
+        using (var results = new Bitmap(resultsCapture))
+        {
+            var title = Ocr(results, tune.Results.Title);
+            Console.WriteLine($"      results title=\"{title}\"");
+            AssertTrue(TuneUiText.LooksLikeTuningResults(title), $"results title OCR '{title}'");
+            var returnText = Ocr(results, tune.Results.ReturnButtonRect);
+            var repeatText = Ocr(results, tune.Results.RepeatButtonRect);
+            Console.WriteLine($"      results return=\"{returnText}\" repeat=\"{repeatText}\"");
+            AssertContains(returnText.ToLowerInvariant(), "return", "results return OCR");
+            AssertContains(repeatText.ToLowerInvariant().Replace(" ", ""), "01", "results repeat OCR");
+        }
+
+        if (File.Exists(skipCapture))
+        {
+            using var skip = new Bitmap(skipCapture);
+            var skipText = Ocr(skip, tune.Results.SkipRect);
+            Console.WriteLine($"      skip button=\"{skipText}\"");
+            AssertTrue(TuneUiText.LooksLikeSkip(skipText), $"skip button OCR '{skipText}'");
+        }
+
+        // Newer 1920x1080 captures from the live game: random main screen and partition 4 selected.
+        var randomCapture = Path.Combine(captures, "20261223-000000-000-customization_main_random.png");
+        var selectedCapture = Path.Combine(captures, "20261223-000000-001-customization_main_slot4_selected.png");
+        if (File.Exists(randomCapture))
+        {
+            using var randomMain = new Bitmap(randomCapture);
+            var randomDesc = OcrGreyLines(randomMain, tune.PartitionDescription);
+            Console.WriteLine($"      new main random description=\"{randomDesc}\"");
+            AssertTrue(TuneUiText.IsRandomPartition(randomDesc), $"new main random description OCR '{randomDesc}'");
+            var orientation = Ocr(randomMain, tune.OrientationButton);
+            Console.WriteLine($"      new orientation button=\"{orientation}\"");
+            var orientationLower = orientation.ToLowerInvariant();
+            AssertTrue(orientationLower.Contains("orient") || orientationLower.Contains("orent"), $"new orientation button OCR '{orientation}'");
+        }
+
+        if (File.Exists(selectedCapture))
+        {
+            using var selectedMain = new Bitmap(selectedCapture);
+            var selectedDesc = OcrGreyLines(selectedMain, tune.PartitionDescription);
+            Console.WriteLine($"      new main slot 4 description=\"{selectedDesc}\"");
+            AssertTrue(TuneUiText.LooksLikePartitionDescription(selectedDesc), $"new main slot 4 description OCR '{selectedDesc}'");
+            AssertTrue(!TuneUiText.IsRandomPartition(selectedDesc), $"new main slot 4 description OCR '{selectedDesc}' is not random");
+        }
+
+        var centeredResultsCapture = Path.Combine(captures, "20261223-000002-000-tuning_results_centered.png");
+        if (File.Exists(centeredResultsCapture))
+        {
+            using var centered = new Bitmap(centeredResultsCapture);
+            var title = Ocr(centered, tune.Results.Title);
+            Console.WriteLine($"      centered results title=\"{title}\"");
+            AssertTrue(TuneUiText.LooksLikeTuningResults(title), $"centered results title OCR '{title}'");
+            var rightText = Ocr(centered, tune.Results.ReturnButtonRect);
+            Console.WriteLine($"      centered results right-return rect text=\"{rightText}\"");
+            AssertTrue(!TuneUiText.LooksLikeReturnButton(rightText), $"right return rect misses on centered layout '{rightText}'");
+            var centeredText = Ocr(centered, tune.Results.ReturnCenteredButtonRect);
+            Console.WriteLine($"      centered results return=\"{centeredText}\"");
+            AssertTrue(TuneUiText.LooksLikeReturnButton(centeredText), $"centered results return OCR '{centeredText}'");
+        }
+
+        var confirmCapture = Path.Combine(captures, "20261223-000001-000-tune_confirm_mainstat.png");
+        if (File.Exists(confirmCapture))
+        {
+            using var confirm = new Bitmap(confirmCapture);
+            var confirmTitle = Ocr(confirm, tune.Confirm.Title);
+            Console.WriteLine($"      tune confirm title=\"{confirmTitle}\"");
+            AssertTrue(TuneUiText.LooksLikeMainStatConfirm(confirmTitle), $"tune confirm title OCR '{confirmTitle}'");
+            var confirmButton = Ocr(confirm, tune.Confirm.ConfirmButtonRect);
+            Console.WriteLine($"      tune confirm button=\"{confirmButton}\"");
+            AssertContains(confirmButton.ToLowerInvariant(), "confirm", "tune confirm button OCR");
+            var cancelButton = Ocr(confirm, tune.Confirm.CancelButtonRect);
+            Console.WriteLine($"      tune confirm cancel=\"{cancelButton}\"");
+            AssertContains(cancelButton.ToLowerInvariant(), "cancel", "tune confirm cancel OCR");
+        }
+    }
+
+    private static List<int[]> BuildGridRects(int[] firstCenter, int columns, int rows, int cellWidth, int cellHeight, int columnPitch, int rowPitch)
+    {
+        var cells = new List<int[]>();
+        for (var row = 0; row < rows; row++)
+        {
+            for (var column = 0; column < columns; column++)
+            {
+                var cx = firstCenter[0] + (column * columnPitch);
+                var cy = firstCenter[1] + (row * rowPitch);
+                cells.Add([cx - (cellWidth / 2), cy - (cellHeight / 2), cx + (cellWidth / 2), cy + (cellHeight / 2)]);
+            }
+        }
+
+        return cells;
+    }
+
+    private static string RecognizeStandardRect(Bitmap bitmap, ScanProfile profile, int[] rect, ZZZManager.Ocr.PaddleOcrRecognizer recognizer)
+    {
+        var standard = Rectangle.FromLTRB(rect[0], rect[1], rect[2], rect[3]);
+        var pixel = FilterProbe.ScaleRect(profile, bitmap.Size, standard);
+        var results = recognizer.Recognize(bitmap, new[] { pixel });
+        return string.Join(" ", results.Select(r => r.Text?.Trim() ?? string.Empty).Where(t => t.Length > 0));
+    }
+
+    private static List<string> OcrCells(
+        Bitmap bitmap,
+        IReadOnlyList<int[]> cells,
+        ScanProfile profile,
+        GameCatalogs catalogs,
+        ZZZManager.Ocr.PaddleOcrRecognizer recognizer)
+    {
+        var pixelRects = cells.Select(rect => FilterProbe.ScaleRect(profile, bitmap.Size, Rectangle.FromLTRB(rect[0], rect[1], rect[2], rect[3]))).ToArray();
+        var initial = recognizer.Recognize(bitmap, pixelRects).Select(result => result.Text?.Trim() ?? string.Empty).ToList();
+        for (var i = 0; i < cells.Count; i++)
+        {
+            if (TuneUiText.MatchStatKey(catalogs, initial[i]) is null)
+            {
+                var standard = Rectangle.FromLTRB(cells[i][0], cells[i][1], cells[i][2], cells[i][3]);
+                var lines = FilterProbe.FindBrightTextLineBands(bitmap, profile, standard, 170);
+                if (lines.Count > 1)
+                {
+                    var lineRects = lines.Select(r => FilterProbe.ScaleRect(profile, bitmap.Size, r)).ToArray();
+                    var joined = string.Join(" ", recognizer.Recognize(bitmap, lineRects).Select(r => r.Text?.Trim() ?? string.Empty).Where(t => t.Length > 0));
+                    if (joined.Length > 0)
+                    {
+                        initial[i] = joined;
+                    }
+                }
+            }
+        }
+
+        return initial;
+    }
+
+    private static double BlueFraction(Bitmap frame, ScanProfile profile, int[] rect)
+    {
+        var scaled = FilterProbe.ScaleRect(profile, frame.Size, Rectangle.FromLTRB(rect[0], rect[1], rect[2], rect[3]));
+        var bounds = Rectangle.Intersect(scaled, new Rectangle(Point.Empty, frame.Size));
+        var matched = 0;
+        var total = 0;
+        for (var y = bounds.Top; y < bounds.Bottom; y++)
+        {
+            for (var x = bounds.Left; x < bounds.Right; x++)
+            {
+                var pixel = frame.GetPixel(x, y);
+                total++;
+                if (pixel.B >= 120 && pixel.B - pixel.R >= 30 && pixel.B - pixel.G >= 10 && pixel.R < 180)
+                {
+                    matched++;
+                }
+            }
+        }
+
+        return total == 0 ? 0 : matched / (double)total;
+    }
+
+    private static List<string?> ReadTrackTileKeys(
+        Bitmap bitmap,
+        ScanProfile profile,
+        TuneTrackDialogLayout dialog,
+        GameCatalogs catalogs,
+        ZZZManager.Ocr.PaddleOcrRecognizer recognizer)
+    {
+        var keys = new List<string?>();
+        for (var row = 0; row < dialog.VisibleRows; row++)
+        {
+            for (var column = 0; column < dialog.Columns; column++)
+            {
+                var topLeftX = dialog.FirstCellCenter[0] - (dialog.CellWidth / 2) + (column * dialog.ColumnPitch);
+                var topLeftY = dialog.FirstCellCenter[1] - (dialog.CellHeight / 2) + (row * dialog.RowPitch);
+                var nameRect = Rectangle.FromLTRB(
+                    topLeftX + dialog.NameRectOffset[0],
+                    topLeftY + dialog.NameRectOffset[1],
+                    topLeftX + dialog.NameRectOffset[2],
+                    topLeftY + dialog.NameRectOffset[3]);
+                var lines = FilterProbe.FindTextLineBands(bitmap, profile, nameRect);
+                IReadOnlyList<Rectangle> regions = lines.Count > 0 ? lines : new[] { nameRect };
+                var pixelRects = regions.Select(r => FilterProbe.ScaleRect(profile, bitmap.Size, r)).ToArray();
+                var results = recognizer.Recognize(bitmap, pixelRects);
+                var raw = string.Join(" ", results.Select(r => r.Text?.Trim() ?? string.Empty).Where(t => t.Length > 0));
+                var key = DriveDiscFilterMatcher.MatchSetName(catalogs, raw);
+                if (key is not null)
+                {
+                    keys.Add(key);
+                }
+                else if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    Console.WriteLine($"        tile row {row} col {column} raw='{raw}'");
+                }
+            }
+        }
+
+        return keys;
+    }
+
+    private sealed class FakeTuneSource : ITuneActionSource
+    {
+        public string? CurrentSet { get; set; } = "WoodpeckerElectro";
+        public TuneStepResult EnsureResult { get; set; } = TuneStepResult.Success();
+        public TuneStepResult SelectSetResult { get; set; } = TuneStepResult.Success();
+        public TuneStepResult PartitionResult { get; set; } = TuneStepResult.Success();
+        public TuneStepResult OpenStatsResult { get; set; } = TuneStepResult.Success();
+        public TuneStepResult MainStatResult { get; set; } = TuneStepResult.Success();
+        public TuneStepResult SubstatsResult { get; set; } = TuneStepResult.Success();
+        public TuneStepResult ConfirmStatsResult { get; set; } = TuneStepResult.Success();
+        public TuneStepResult PressTuneResult { get; set; } = TuneStepResult.Success();
+        public TuneStepResult AfterResult { get; set; } = TuneStepResult.Success();
+        public List<string> Calls { get; } = new();
+        public int SelectSetCalls { get; private set; }
+        public int PartitionSlot { get; private set; } = -1;
+        public int TuneCount { get; private set; } = -1;
+        public string? After { get; private set; }
+        public string? MainStat { get; private set; }
+        public List<string> Substats { get; private set; } = new();
+
+        public Task<TuneScreenKind> DetectScreenAsync(CancellationToken cancellationToken) => Task.FromResult(TuneScreenKind.CustomizationMain);
+
+        public Task<TuneStepResult> EnsureCustomizationMainAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("ensure");
+            return Task.FromResult(EnsureResult);
+        }
+
+        public Task<string?> ReadCurrentSetAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("readset");
+            return Task.FromResult(CurrentSet);
+        }
+
+        public Task<TuneStepResult> SelectPartitionAsync(int slotNumber, CancellationToken cancellationToken)
+        {
+            Calls.Add("partition");
+            PartitionSlot = slotNumber;
+            return Task.FromResult(PartitionResult);
+        }
+
+        public Task<TuneStepResult> SelectSetAsync(string setKey, CancellationToken cancellationToken)
+        {
+            Calls.Add("setset");
+            SelectSetCalls++;
+            return Task.FromResult(SelectSetResult);
+        }
+
+        public Task<TuneStepResult> OpenStatsSelectionAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("openstats");
+            return Task.FromResult(OpenStatsResult);
+        }
+
+        public Task<TuneStepResult> SelectMainStatAsync(string mainStatKey, CancellationToken cancellationToken)
+        {
+            Calls.Add("mainstat");
+            MainStat = mainStatKey;
+            return Task.FromResult(MainStatResult);
+        }
+
+        public Task<TuneStepResult> SetSubstatsAsync(IReadOnlyList<string> substatKeys, CancellationToken cancellationToken)
+        {
+            Calls.Add("substats");
+            Substats = substatKeys.ToList();
+            return Task.FromResult(SubstatsResult);
+        }
+
+        public Task<TuneStepResult> ConfirmStatsAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("confirmstats");
+            return Task.FromResult(ConfirmStatsResult);
+        }
+
+        public Task<TuneStepResult> PressTuneAsync(int count, CancellationToken cancellationToken)
+        {
+            Calls.Add("presstune");
+            TuneCount = count;
+            return Task.FromResult(PressTuneResult);
+        }
+
+        public Task<TuneStepResult> ChooseAfterAsync(string after, CancellationToken cancellationToken)
+        {
+            Calls.Add("after");
+            After = after;
+            return Task.FromResult(AfterResult);
+        }
+    }
+
+    private static async Task TestTuneExecutor()
+    {
+        DiscDto MakeTuneDisc(string slotKey = "4", string mainStat = "crit_", IEnumerable<string>? substats = null) => new()
+        {
+            Id = "t1",
+            SetKey = "BunnyInWonderland",
+            SlotKey = slotKey,
+            MainStatKey = mainStat,
+            Substats = (substats ?? new[] { "hp", "pen" }).Select(key => new DiscSubstatDto { Key = key }).ToList(),
+            Location = "",
+        };
+
+        async Task<InstructionExecutionResult> Run(DriveDiscTuneExecutor executor, JobInstruction instruction, bool dryRun = false)
+        {
+            return await executor.ExecuteAsync(
+                instruction,
+                new InstructionExecutionContext("job-tune", 0, 1, dryRun),
+                CancellationToken.None).ConfigureAwait(false);
+        }
+
+        // 1. Full flow: selects set, partition, main stat, substats, confirms, tunes, presses Return.
+        var source = new FakeTuneSource();
+        using (var executor = new DriveDiscTuneExecutor(source))
+        {
+            var instruction = new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(), "", 1, "return");
+            var result = await Run(executor, instruction);
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "tune happy path");
+            AssertEqual("ensure,readset,setset,partition,openstats,mainstat,substats,confirmstats,presstune,after", string.Join(",", source.Calls), "tune call order");
+            AssertEqual(1, source.SelectSetCalls, "set selected when current differs");
+            AssertEqual(4, source.PartitionSlot, "partition passed");
+            AssertEqual("crit_", source.MainStat, "main stat passed");
+            AssertEqual("hp,pen", string.Join(",", source.Substats), "substats passed");
+            AssertEqual(1, source.TuneCount, "tune count passed");
+            AssertEqual("return", source.After, "after passed");
+            AssertContains(result.Message ?? "", "Tuning Results verified", "tune success message");
+        }
+
+        // 1b. Partitions 1-3 have a fixed main stat: accepted, but no main-stat cell is clicked.
+        var fixedMain = new FakeTuneSource();
+        using (var executor = new DriveDiscTuneExecutor(fixedMain))
+        {
+            var instruction = new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(slotKey: "1", mainStat: "hp", substats: new[] { "crit_" }), "", 1, "return");
+            var result = await Run(executor, instruction);
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "fixed partition main stat accepted");
+            AssertTrue(!fixedMain.Calls.Contains("mainstat"), "no main stat cell clicked on fixed partitions");
+            AssertTrue(fixedMain.Calls.Contains("openstats") && fixedMain.Calls.Contains("substats"), "substats still selected on fixed partitions");
+        }
+
+        // 1c. Tune x10 with a selectable main stat fails closed before any game input.
+        var x10Main = new FakeTuneSource();
+        using (var executor = new DriveDiscTuneExecutor(x10Main))
+        {
+            var instruction = new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(), "", 10, "return");
+            var result = await Run(executor, instruction);
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "x10 with main stat is ui_error");
+            AssertEqual(0, x10Main.Calls.Count, "x10 with main stat makes no source calls");
+        }
+
+        // 2. Current set already selected -> set selection skipped; random slot -> slot 0.
+        var skipSet = new FakeTuneSource { CurrentSet = "BunnyInWonderland" };
+        using (var executor = new DriveDiscTuneExecutor(skipSet))
+        {
+            var instruction = new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(slotKey: "random", mainStat: "", substats: Array.Empty<string>()), "", 10, "again");
+            var result = await Run(executor, instruction);
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "tune skip set");
+            AssertEqual(0, skipSet.SelectSetCalls, "same set skipped");
+            AssertEqual(0, skipSet.PartitionSlot, "random slot passed as 0");
+            AssertEqual(10, skipSet.TuneCount, "x10 count passed");
+            AssertEqual("again", skipSet.After, "again passed");
+            AssertTrue(!skipSet.Calls.Contains("openstats"), "no stats screen when no stats requested");
+        }
+
+        // 3. Dry run sends no game input at all.
+        var dry = new FakeTuneSource();
+        using (var executor = new DriveDiscTuneExecutor(dry))
+        {
+            var result = await Run(executor, new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(), "", 1, "return"), dryRun: true);
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "tune dry run");
+            AssertEqual(0, dry.Calls.Count, "dry run makes no source calls");
+            AssertContains(result.Message ?? "", "dry-run", "dry run message");
+        }
+
+        // 4. Failure at set selection stops before partition/tune.
+        var setFail = new FakeTuneSource { SelectSetResult = TuneStepResult.UiError("set did not apply") };
+        using (var executor = new DriveDiscTuneExecutor(setFail))
+        {
+            var result = await Run(executor, new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(), "", 1, "return"));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "set failure is ui_error");
+            AssertTrue(!setFail.Calls.Contains("partition"), "no partition click after set failure");
+            AssertTrue(!setFail.Calls.Contains("presstune"), "no tune after set failure");
+        }
+
+        // 5. OCR failure at substats maps to ocr_error and stops before Confirm/Tune.
+        var subFail = new FakeTuneSource { SubstatsResult = TuneStepResult.OcrError("substats unreadable") };
+        using (var executor = new DriveDiscTuneExecutor(subFail))
+        {
+            var result = await Run(executor, new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(), "", 1, "return"));
+            AssertEqual(InstructionOutcome.OcrError, result.Outcome, "substat OCR failure is ocr_error");
+            AssertTrue(!subFail.Calls.Contains("confirmstats"), "no Confirm after substat failure");
+            AssertTrue(!subFail.Calls.Contains("presstune"), "no tune after substat failure");
+        }
+
+        // 6. Tune results failure stops before after action.
+        var tuneFail = new FakeTuneSource { PressTuneResult = TuneStepResult.UiError("results did not appear") };
+        using (var executor = new DriveDiscTuneExecutor(tuneFail))
+        {
+            var result = await Run(executor, new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(), "", 1, "return"));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "results failure is ui_error");
+            AssertTrue(!tuneFail.Calls.Contains("after"), "no after click after results failure");
+        }
+
+        // 7. Wrong action fails closed without input.
+        var wrong = new FakeTuneSource();
+        using (var executor = new DriveDiscTuneExecutor(wrong))
+        {
+            var result = await Run(executor, new JobInstruction("t1", JobAction.Lock, MakeTuneDisc(), ""));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "wrong action is ui_error");
+            AssertEqual(0, wrong.Calls.Count, "wrong action makes no source calls");
+        }
+
+        // 8. Composite executor routes Tune to the tune executor.
+        var warehouseStub = new StubInstructionExecutor();
+        var equipmentStub = new StubInstructionExecutor();
+        var tuneStub = new StubInstructionExecutor();
+        var composite = new ManagerInstructionExecutor(warehouseStub, equipmentStub, tuneStub);
+        await composite.ExecuteAsync(
+            new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(), ""),
+            new InstructionExecutionContext("job-c", 0, 1, false),
+            CancellationToken.None).ConfigureAwait(false);
+        AssertEqual(1, tuneStub.Calls, "Tune routed to the tune executor");
+        AssertEqual(0, equipmentStub.Calls, "Tune not routed to the equipment executor");
+        AssertEqual(0, warehouseStub.Calls, "Tune not routed to the warehouse executor");
+    }
+
+    private static async Task TestTuneServer()
+    {
+        var instructions = new List<JobInstruction>();
+        using var host = TestHost.Start((instruction, context, ct) =>
+        {
+            lock (instructions)
+            {
+                instructions.Add(instruction);
+            }
+
+            return Task.FromResult(InstructionExecutionResult.Success());
+        });
+
+        var request = new TuneRequest
+        {
+            Tune = new()
+            {
+                new TuneInstruction
+                {
+                    Id = "tune-1",
+                    SetKey = "BunnyInWonderland",
+                    SlotKey = "4",
+                    MainStatKey = "crit_",
+                    Substats = new() { "hp", "pen" },
+                    Count = 1,
+                    After = "again",
+                },
+                new TuneInstruction
+                {
+                    Id = "tune-2",
+                    SetKey = "WoodpeckerElectro",
+                    SlotKey = "random",
+                    MainStatKey = "",
+                    Substats = new(),
+                    Count = 10,
+                    After = "",
+                },
+            },
+        };
+        var post = await SendAsync(host.Http, HttpMethod.Post, "/tune", JsonSerializer.Serialize(request));
+        AssertEqual(202, post.Status, $"tune accepted ({post.Body})");
+        using var accepted = JsonDocument.Parse(post.Body);
+        AssertEqual(2, accepted.RootElement.GetProperty("total").GetInt32(), "tune total");
+        await WaitForCompletedAsync(host.Http, accepted.RootElement.GetProperty("jobId").GetString()!);
+        AssertEqual(2, instructions.Count, "tune instruction count");
+        AssertEqual(JobAction.Tune, instructions[0].Action, "tune action");
+        AssertEqual("BunnyInWonderland", instructions[0].Disc.SetKey, "tune set");
+        AssertEqual("4", instructions[0].Disc.SlotKey, "tune slot");
+        AssertEqual("crit_", instructions[0].Disc.MainStatKey, "tune main stat");
+        AssertEqual("hp,pen", string.Join(",", instructions[0].Disc.Substats!.Select(s => s.Key)), "tune substats");
+        AssertEqual(1, instructions[0].TuneCount, "tune x01 with main stat");
+        AssertEqual("again", instructions[0].TuneAfter, "tune after again");
+        AssertEqual("", instructions[1].Disc.SlotKey, "random slot normalized to empty");
+        AssertEqual(10, instructions[1].TuneCount, "tune x10 with random main stat");
+        AssertEqual("return", instructions[1].TuneAfter, "empty after normalized to return");
+
+        // Validation errors -> 400.
+        var badSet = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "NoSuchSet", SlotKey = "4" } } }));
+        AssertEqual(400, badSet.Status, "unknown set 400");
+        AssertContains(badSet.Body, "unknown disc set key", "unknown set message");
+
+        var badSlot = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "7" } } }));
+        AssertEqual(400, badSlot.Status, "bad slot 400");
+        AssertContains(badSlot.Body, "slotKey must be 1-6", "bad slot message");
+
+        var badMain = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "4", MainStatKey = "electric_dmg_" } } }));
+        AssertEqual(400, badMain.Status, "main stat not valid for slot 400");
+        AssertContains(badMain.Body, "not a main stat option for partition 4", "bad main stat message");
+
+        // Partitions 1-3 have one fixed main stat each; another main stat is rejected.
+        var fixedMainWrong = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "1", MainStatKey = "crit_" } } }));
+        AssertEqual(400, fixedMainWrong.Status, "wrong main stat on partition 1 rejected");
+        AssertContains(fixedMainWrong.Body, "partition 1 has only one main stat", "fixed partition main stat message");
+
+        var fixedSubstat = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "1", Substats = new() { "hp" } } } }));
+        AssertEqual(400, fixedSubstat.Status, "substat equal to fixed partition main stat rejected");
+        AssertContains(fixedSubstat.Body, "equals the main stat", "fixed partition substat message");
+
+        var randomFlatMain = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "random", MainStatKey = "hp" } } }));
+        AssertEqual(400, randomFlatMain.Status, "flat main stat on random rejected");
+        AssertContains(randomFlatMain.Body, "not a main stat option for partitions 4-6", "random flat main stat message");
+
+        var selectableMains = new TuneRequest
+        {
+            Tune = new()
+            {
+                new TuneInstruction { Id = "m4", SetKey = "BunnyInWonderland", SlotKey = "4", MainStatKey = "anomProf" },
+                new TuneInstruction { Id = "m5", SetKey = "BunnyInWonderland", SlotKey = "5", MainStatKey = "pen_" },
+                new TuneInstruction { Id = "m5e", SetKey = "BunnyInWonderland", SlotKey = "5", MainStatKey = "electric_dmg_" },
+                new TuneInstruction { Id = "m6", SetKey = "BunnyInWonderland", SlotKey = "6", MainStatKey = "enerRegen_" },
+                new TuneInstruction { Id = "mr", SetKey = "BunnyInWonderland", SlotKey = "random", MainStatKey = "crit_" },
+                new TuneInstruction { Id = "m13", SetKey = "BunnyInWonderland", SlotKey = "2", Substats = new() { "hp" } },
+                new TuneInstruction { Id = "m1", SetKey = "BunnyInWonderland", SlotKey = "1", MainStatKey = "hp" },
+                new TuneInstruction { Id = "m2", SetKey = "BunnyInWonderland", SlotKey = "2", MainStatKey = "atk" },
+                new TuneInstruction { Id = "m3", SetKey = "BunnyInWonderland", SlotKey = "3", MainStatKey = "def" },
+                new TuneInstruction { Id = "m10", SetKey = "BunnyInWonderland", SlotKey = "4", MainStatKey = "", Count = 10 },
+            },
+        };
+        AssertEqual(0, JobValidation.ValidateTune(selectableMains, GameCatalogs.LoadDefault()).Count, "valid tune main stats accepted");
+
+        var countMain = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "4", MainStatKey = "crit_", Count = 10 } } }));
+        AssertEqual(400, countMain.Status, "tune x10 with main stat rejected");
+        AssertContains(countMain.Body, "count must be 1 when a main stat is selected", "tune x10 with main stat message");
+
+        var slot4Main = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "4", MainStatKey = "atk" } } }));
+        AssertEqual(400, slot4Main.Status, "flat ATK main stat rejected for slot 4");
+        AssertContains(slot4Main.Body, "not a main stat option for partition 4", "flat main stat on slot message");
+
+        var badSubstats = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "4", MainStatKey = "crit_", Substats = new() { "hp", "pen", "def" } } } }));
+        AssertEqual(400, badSubstats.Status, "three substats 400");
+        AssertContains(badSubstats.Body, "at most 2 tune substats", "too many substats message");
+
+        var sameStat = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "4", MainStatKey = "crit_", Substats = new() { "crit_" } } } }));
+        AssertEqual(400, sameStat.Status, "substat equals main stat 400");
+        AssertContains(sameStat.Body, "equals the main stat", "substat equals main stat message");
+
+        var badCount = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "4", Count = 5 } } }));
+        AssertEqual(400, badCount.Status, "bad count 400");
+        AssertContains(badCount.Body, "count must be 1 or 10", "bad count message");
+
+        var badAfter = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "4", After = "nope" } } }));
+        AssertEqual(400, badAfter.Status, "bad after 400");
+        AssertContains(badAfter.Body, "after must be 'return' or 'again'", "bad after message");
+
+        var unknownSub = await SendAsync(host.Http, HttpMethod.Post, "/tune",
+            JsonSerializer.Serialize(new TuneRequest { Tune = new() { new TuneInstruction { Id = "a", SetKey = "BunnyInWonderland", SlotKey = "4", Substats = new() { "nope" } } } }));
+        AssertEqual(400, unknownSub.Status, "unknown substat 400");
+        AssertContains(unknownSub.Body, "unknown substat key", "unknown substat message");
+
+        var empty = await SendAsync(host.Http, HttpMethod.Post, "/tune", "{}");
+        AssertEqual(400, empty.Status, "empty tune 400");
+        AssertContains(empty.Body, "at least one tune instruction", "empty tune message");
+
+        var getTune = await SendAsync(host.Http, HttpMethod.Get, "/tune");
+        AssertEqual(405, getTune.Status, "GET /tune 405");
     }
 
     private static async Task TestPlaceholderExecutor()

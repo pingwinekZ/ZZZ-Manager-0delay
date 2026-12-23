@@ -150,6 +150,50 @@ public sealed class JobEngine : IDisposable
         }
     }
 
+    public JobAcceptResult AcceptTune(TuneRequest? request)
+    {
+        lock (_gate)
+        {
+            var gate = CheckCanAccept();
+            if (gate is not null)
+            {
+                return gate;
+            }
+
+            var errors = JobValidation.ValidateTune(request, _catalogs);
+            if (errors.Count > 0)
+            {
+                return new JobAcceptResult(false, null, 400, string.Join("; ", errors));
+            }
+
+            var instructions = new List<JobInstruction>();
+            foreach (var entry in request!.Tune!)
+            {
+                var slotText = (entry.SlotKey ?? string.Empty).Trim();
+                var slotKey = slotText.Length == 0 || string.Equals(slotText, "random", StringComparison.OrdinalIgnoreCase)
+                    ? string.Empty
+                    : slotText;
+                var disc = new DiscDto
+                {
+                    Id = entry.Id,
+                    SetKey = entry.SetKey.Trim(),
+                    SlotKey = slotKey,
+                    MainStatKey = (entry.MainStatKey ?? string.Empty).Trim(),
+                    Substats = (entry.Substats ?? new List<string>())
+                        .Where(key => !string.IsNullOrWhiteSpace(key))
+                        .Select(key => new DiscSubstatDto { Key = key.Trim() })
+                        .ToList(),
+                    Location = string.Empty,
+                };
+                var after = (entry.After ?? string.Empty).Trim();
+                after = after.Length == 0 ? "return" : after.ToLowerInvariant();
+                instructions.Add(new JobInstruction(entry.Id!, JobAction.Tune, disc, string.Empty, entry.Count, after));
+            }
+
+            return AcceptUnderLock("tune", instructions);
+        }
+    }
+
     /// <summary>Requests cancellation of the running job; remaining instructions become aborted.</summary>
     public bool CancelCurrent()
     {

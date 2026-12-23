@@ -26,8 +26,8 @@ scan are in place:
 - English data: `Data/scan_profiles.json` (calibrated `warehouse-en-1920x1080` and
   `agent-en-1920x1080` profiles) and `Data/catalogs/` (English disc set names, agent names, stat
   labels).
-- **Local manager HTTP API (v1)** on `127.0.0.1:8765` (configurable): `GET /health`,
-  `GET /status`, `GET /result?jobId=`, `POST /lock`, `POST /dismantle`, `POST /equip`, with
+- **Local manager HTTP API** on `127.0.0.1:8765` (configurable): `GET /health`,
+  `GET /status`, `GET /result?jobId=`, `POST /lock`, `POST /dismantle`, `POST /equip`, `POST /tune`, with
   loopback + configurable CORS origins, `Access-Control-Allow-Private-Network` preflight, 5 MB body
   limit, validation errors (`400`), busy (`409`), paused (`503`) and unknown job (`404`).
 - **Job engine**: one job at a time, sequential execution, progress, per-instruction results with
@@ -37,7 +37,7 @@ scan are in place:
   within ±0.15), duplicate tie-breaking by on-screen lock/location state, substat roll inference
   from display values and main-stat expected-value checks.
 - **In-app Manager tab**: server start/stop, port, enabled/paused, dry-run, additional allowed
-  origins, status, job log, and a test client that posts real `/lock` / `/dismantle` / `/equip`
+  origins, status, job log, and a test client that posts real `/lock` / `/dismantle` / `/equip` / `/tune`
   requests and shows the same `/status` and `/result` payloads the website receives.
 - **English warehouse scan (M2)**: `Scanning/WarehouseScanner.cs` walks the open Drive Disc
   storage (tile clicks + two-row wheel scrolling verified against the list scrollbar thumb), reads each
@@ -75,8 +75,22 @@ scan are in place:
   owner (missing owner -> `ui_error`); already equipped / not equipped slots return
   `already_correct`. Dry runs verify the target and print the would-click button without
   clicking or filtering. The in-game set filter stays active through the click and is reset
-  afterwards. CLI: `--equip-execute` (`--dry-run`, `--filter`). Live game validation of M5 is
-  still pending.
+  afterwards. CLI: `--equip-execute` (`--dry-run`, `--filter`). Live game validation of M5
+  (Equip in Game from the website) passed on 2026-12-23.
+- **Drive Disc Customization (tuning)**: `POST /tune` instructions route to `DriveDiscTuneExecutor`
+  through `ManagerInstructionExecutor`. The live driver opens Drive Disc Customization from the
+  Equipment slot list, selects the set in `Track Settings` (OCR tile names with scrolling), the
+  partition (1-6 or random), the main stat and 0-2 sub-stats on the `Stats Selection` screen
+  (`Orientation`). Partitions 4-6 allow a chosen or random main stat; partitions 1-3 have one fixed
+  main stat (HP / ATK / DEF) and only substats can be selected. With a main stat selected the game
+  offers only `Tune x01` and shows a confirmation prompt (`Main Stat Oriented: ...`), which the
+  driver clicks `Confirm` on; with a random main stat `Tune x01` or `Tune x10` can be used. It then
+  clicks `Skip` on the animation, verifies the `Tuning Results:` screen, then presses `Tune Again`
+  (`after: "again"`) or `Return` (`after: "return"`). Every step is re-read and verified; unknown
+  screens fail closed. Dry run sends no input. The website contract is documented in `PLAN.md`
+  section 5. CLI: `--tune`. Live game validation of `/tune` passed on 2026-12-23 for set replace,
+  partition/main stat selection, Tune x01/x10, Tuning Results and Return; `after: "again"` is not
+  live-confirmed yet.
 - **In-game Drive Disc filters**: `Scanning/DriveDiscFilterController.cs` is the only code
   that clicks filter controls. Warehouse jobs group instructions into contiguous batches (up to 4
   sets, union of partitions/sets), reset and verify the drawer, select partitions, then select
@@ -90,7 +104,11 @@ scan are in place:
   Test the filter with `--filter-test` (or `--all-sets`) and `--scan-verify --filter-set`. The Manager
   tab has an **In-game Drive Disc filter test** group with the same test (context, sets,
   partitions, dry run, live). Live filter apply/reset is verified for warehouse and agent;
-  filtered scans and filtered agent recognition are not live-verified yet.
+  filtered scans and filtered agent recognition are not live-verified yet. The tab also has a
+  **Drive Disc Customization (tune) test** group (set, partition, main stat, count, after,
+  dry run/live) that selects only the main stat and no substats on the Stats Selection screen.
+  Leave Main stat empty for a random main stat (partitions 4-6); the Count selector is locked to
+  `x01` while a main stat is filled in.
 - **ZOD live feed client (M2)**: connects to `ws://127.0.0.1:23313/ws`, reconnects every 5 s and
   keeps the latest snapshot as in-app context (Manager status line; never used instead of
   on-screen verification).
@@ -134,7 +152,8 @@ dotnet run --project tests\ZZZManager.Tests\ZZZManager.Tests.csproj -c Debug
    requested state returns `already_correct`; a disc that needs T/R is acted on and re-read to
    verify the new lock/discard state (success); no readable match returns `not_found` / `ocr_error`;
    `/equip` runs the M5 equip executor (equip, equip with replace, owner-switch confirm, unequip,
-   slot verification). Live game validation of `/equip` is still pending.
+   slot verification). `/tune` runs the Drive Disc Customization executor (set, partition, main
+   stat/sub-stats, Tune x01/x10, Skip, Tuning Results, Tune Again or Return).
 5. Click **Scan warehouse (verify only)** (from the in-game screen or with Drive Disc storage open)
    to print the scanned discs, their state and any unreadable panels. The status line also shows the ZOD live
    feed state and disc count when the packet-capture app is running.
@@ -206,6 +225,11 @@ ZZZManager.exe --equip-execute (--target <agentKey> | --unequip --agent <ownerKe
                                                         Run one /equip instruction end to end.
                                                         --dry-run verifies and prints the button but
                                                         clicks nothing; --filter uses the in-game set filter.
+ZZZManager.exe --tune --set <key> [--slot <1-6|random>] [--mainstat <key>] [--substats key,key]
+               [--count <1|10>] [--after return|again] [--process name] [--dry-run]
+                                                        Create one disc in Drive Disc Customization:
+                                                        select set/partition/stats, press Tune x01 or
+                                                        x10, Skip, verify results, press After button.
 ```
 
 ## Project layout
@@ -219,7 +243,7 @@ ZZZManager.exe --equip-execute (--target <agentKey> | --unequip --agent <ownerKe
 | `Server/` | Loopback HTTP server (`ManagerServer.cs`) and job queue/state machine (`JobEngine.cs`). |
 | `Interop/NativeMethods.cs` | Win32 P/Invoke (window metrics, input, DPI, hotkeys, elevation check). |
 | `Ocr/` | PP-OCRv5 recognizer wrapper (`PaddleOcrRecognizer`), model preflight, diagnostics. |
-| `Scanning/` | Game window, GDI/DXGI capture sources, click/wheel/drag/key input, selection-anchor scrolling, scan profile, visual probe and warehouse preflight evaluators; the M3 action executor and its live action source. |
+| `Scanning/` | Game window, GDI/DXGI capture sources, click/wheel/drag/key input, selection-anchor scrolling, scan profile, visual probe and warehouse preflight evaluators; the M3/M5 action executors, the tune executor and their live action sources. |
 | `Data/scan_profiles.json` | English 1920×1080 layout profiles (coordinates, colours, OCR rectangles, preflight policy). |
 | `Data/catalogs/` | English disc set names, agent names and stat labels (see its README). |
 | `tests/ZZZManager.Tests/` | Dependency-free console test runner for the Core + Server layers. |
