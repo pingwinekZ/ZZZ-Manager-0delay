@@ -40,6 +40,15 @@ public sealed class LockRequest
 {
     public List<DiscDto>? Lock { get; set; }
     public List<DiscDto>? Unlock { get; set; }
+
+    /// <summary>
+    /// Optional merged triage list: discs to mark as discarded in the same job and scan as the
+    /// lock/unlock instructions. A disc that is locked in game is unlocked first, then marked.
+    /// </summary>
+    public List<DiscDto>? Dismantle { get; set; }
+
+    /// <summary>Optional extra list: clear the discard mark in the same job and scan.</summary>
+    public List<DiscDto>? Unmark { get; set; }
 }
 
 public sealed class DismantleRequest

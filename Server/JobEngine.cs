@@ -97,6 +97,16 @@ public sealed class JobEngine : IDisposable
                 instructions.Add(new JobInstruction(disc.Id!, JobAction.Unlock, disc, string.Empty));
             }
 
+            foreach (var disc in request.Dismantle ?? new List<DiscDto>())
+            {
+                instructions.Add(new JobInstruction(disc.Id!, JobAction.Dismantle, disc, string.Empty));
+            }
+
+            foreach (var disc in request.Unmark ?? new List<DiscDto>())
+            {
+                instructions.Add(new JobInstruction(disc.Id!, JobAction.Unmark, disc, string.Empty));
+            }
+
             return AcceptUnderLock("lock", instructions);
         }
     }

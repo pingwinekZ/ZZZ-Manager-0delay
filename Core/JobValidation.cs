@@ -25,10 +25,13 @@ public static class JobValidation
             return errors;
         }
 
-        var count = (request.Lock?.Count ?? 0) + (request.Unlock?.Count ?? 0);
+        var count = (request.Lock?.Count ?? 0)
+            + (request.Unlock?.Count ?? 0)
+            + (request.Dismantle?.Count ?? 0)
+            + (request.Unmark?.Count ?? 0);
         if (count == 0)
         {
-            errors.Add("at least one lock or unlock instruction is required");
+            errors.Add("at least one lock, unlock or dismantle instruction is required");
             return errors;
         }
 
@@ -36,6 +39,19 @@ public static class JobValidation
         var ids = new HashSet<string>(StringComparer.Ordinal);
         ValidateDiscList(errors, ids, "lock", request.Lock, catalogs);
         ValidateDiscList(errors, ids, "unlock", request.Unlock, catalogs);
+        ValidateDiscList(errors, ids, "dismantle", request.Dismantle, catalogs);
+        ValidateDiscList(errors, ids, "unmark", request.Unmark, catalogs);
+        if (request.Dismantle is not null)
+        {
+            for (var i = 0; i < request.Dismantle.Count; i++)
+            {
+                if (request.Dismantle[i]?.Lock == true)
+                {
+                    errors.Add($"dismantle[{i}]: locked discs cannot be marked as discarded; unlock first");
+                }
+            }
+        }
+
         return errors;
     }
 

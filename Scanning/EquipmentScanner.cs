@@ -37,6 +37,8 @@ public sealed record EquipListScanResult(EquipRecognitionReport Report, bool Fil
 public sealed class EquipmentScanner
 {
     private const int MaxPages = 100;
+    private const int MaxFilterApplyAttempts = 5;
+    private const int MaxOpenAttempts = 4;
 
     private readonly GameWindow _window;
     private readonly ScanProfile _profile;
@@ -101,13 +103,23 @@ public sealed class EquipmentScanner
             return new EquipRecognitionReport(EquipRecognitionResult.UiError,
                 "profile is missing equipmentTab point", null);
         }
-        _log?.Invoke("equip-recognize: clicking Equipment tab");
-        var tabChanged = await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
-            _window, _profile, ToScreenPoint(tabPoint), UiPanelWaits.EquipmentTabProbe, cancellationToken);
+        var tabChanged = false;
+        for (var attempt = 0; attempt < MaxOpenAttempts && !tabChanged; attempt++)
+        {
+            if (attempt > 0)
+            {
+                _log?.Invoke($"equip-recognize: Equipment tab did not open, retrying click ({attempt + 1}/{MaxOpenAttempts})");
+                await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+            }
+
+            _log?.Invoke("equip-recognize: clicking Equipment tab");
+            tabChanged = await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
+                _window, _profile, ToScreenPoint(tabPoint), UiPanelWaits.EquipmentTabProbe, cancellationToken);
+        }
         if (!tabChanged)
         {
             return new EquipRecognitionReport(EquipRecognitionResult.UiError,
-                "Equipment tab did not open (panel did not change)", null);
+                $"Equipment tab did not open after {MaxOpenAttempts} attempts (panel did not change)", null);
         }
 
         // 3. Select the target slot. Entering the Equipment tab does not show the disc list by
@@ -125,11 +137,11 @@ public sealed class EquipmentScanner
         }
         var gridProbe = Rectangle.FromLTRB(gridCoords[0], gridCoords[1], gridCoords[2], gridCoords[3]);
         var listOpened = false;
-        for (var attempt = 0; attempt < 2 && !listOpened; attempt++)
+        for (var attempt = 0; attempt < MaxOpenAttempts && !listOpened; attempt++)
         {
             if (attempt > 0)
             {
-                _log?.Invoke($"equip-recognize: slot {slotNumber} disc list still closed, retrying slot click");
+                _log?.Invoke($"equip-recognize: slot {slotNumber} disc list still closed, retrying slot click ({attempt + 1}/{MaxOpenAttempts})");
                 await Task.Delay(300, cancellationToken).ConfigureAwait(false);
             }
 
@@ -140,7 +152,7 @@ public sealed class EquipmentScanner
         if (!listOpened)
         {
             return new EquipRecognitionReport(EquipRecognitionResult.UiError,
-                $"slot {slotNumber} disc list did not open", null);
+                $"slot {slotNumber} disc list did not open after {MaxOpenAttempts} attempts", null);
         }
         _log?.Invoke($"equip-recognize: slot {slotNumber} disc list opened");
 
@@ -175,40 +187,31 @@ public sealed class EquipmentScanner
             if (applyFilter && _filter is not null)
             {
                 var request = DriveDiscFilterPlanner.ForAgentSet(target.SetKey);
-                var applied = await _filter.ApplyAsync(FilterContext.Agent, request.Sets, request.Partitions, cancellationToken)
-                    .ConfigureAwait(false);
-                if (!applied.Applied)
+                FilterApplyResult applied = FilterApplyResult.Failed("not attempted", false);
+                for (var attempt = 1; attempt <= MaxFilterApplyAttempts; attempt++)
                 {
-                    if (!applied.EmptyFilterVerified)
+                    applied = await _filter.ApplyAsync(FilterContext.Agent, request.Sets, request.Partitions, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (applied.Applied)
                     {
-                        return new EquipListScanResult(
-                            new EquipRecognitionReport(EquipRecognitionResult.UiError,
-                                $"set filter could not be applied and the empty filter state could not be verified: {applied.Message}", null),
-                            false);
+                        filterActive = true;
+                        break;
                     }
 
-                    _log?.Invoke($"equip-recognize: set filter apply failed ({applied.Message}); continuing with the unfiltered list after verified reset");
-                }
-                else
-                {
-                    filterActive = true;
-                }
-            }
-
-            if (filterActive)
-            {
-                // Scroll the filtered list to the top and page the smaller list.
-                var wheelArea = _profile.Points.GetValueOrDefault("listWheelArea", [330, 540]);
-                var wheelScreen = ToScreenPoint(wheelArea);
-                _window.MoveCursor(wheelScreen);
-                var notches = Math.Clamp(_profile.ResetToTopWheelTicks, 8, 60);
-                for (var i = 0; i < notches; i++)
-                {
-                    _window.MouseWheel(-_profile.ScrollWheelDelta);
-                    await Task.Delay(Math.Max(6, _profile.ResetToTopWheelDelayMs), cancellationToken).ConfigureAwait(false);
+                    if (attempt < MaxFilterApplyAttempts)
+                    {
+                        _log?.Invoke($"equip-recognize: set filter apply failed ({applied.Message}); retrying ({attempt}/{MaxFilterApplyAttempts})");
+                    }
                 }
 
-                await Task.Delay(Math.Max(150, _profile.WheelDelayMs), cancellationToken).ConfigureAwait(false);
+                if (!filterActive)
+                {
+                    // Never scan the full unfiltered slot list as a fallback.
+                    return new EquipListScanResult(
+                        new EquipRecognitionReport(EquipRecognitionResult.UiError,
+                            $"set filter could not be applied after {MaxFilterApplyAttempts} attempt(s): {applied.Message}", null),
+                        false);
+                }
             }
 
             var report = await ScanDiscPagesAsync(target, slotNumber, cancellationToken).ConfigureAwait(false);
@@ -252,8 +255,7 @@ public sealed class EquipmentScanner
 
             // OCR every visible disc tile in the grid: click each tile center, read its detail
             // panel, and match against the target fingerprint.
-            var gridRect = ScaleRectangle(_profile.Rectangle("discGridRect"), bitmap.Size);
-            var found = await ScanTilesOnPageAsync(gridRect, bitmap, target, slotNumber, cancellationToken).ConfigureAwait(false);
+            var found = await ScanTilesOnPageAsync(bitmap, target, slotNumber, cancellationToken).ConfigureAwait(false);
             if (found is { } disc)
             {
                 return new EquipRecognitionReport(EquipRecognitionResult.Found,
@@ -281,17 +283,13 @@ public sealed class EquipmentScanner
     }
 
     private async Task<ObservedDisc?> ScanTilesOnPageAsync(
-        Rectangle gridRect,
         Bitmap pageFrame,
         DiscDto target,
         int slotNumber,
         CancellationToken cancellationToken)
     {
-        var captureSize = pageFrame.Size;
         var columns = Math.Max(1, _profile.VisibleColumns);
         var rows = Math.Max(1, _profile.VisibleRows);
-        var cellW = gridRect.Width / columns;
-        var cellH = gridRect.Height / rows;
 
         for (var row = 0; row < rows; row++)
         {
@@ -307,32 +305,68 @@ public sealed class EquipmentScanner
                     continue;
                 }
 
-                var tileCenter = new Point(
-                    gridRect.Left + col * cellW + cellW / 2,
-                    gridRect.Top + row * cellH + cellH / 2);
-                var screenTile = new Point(
-                    _window.ClientScreenRect.X + (int)Math.Round(tileCenter.X * _window.ClientScreenRect.Width / (double)captureSize.Width),
-                    _window.ClientScreenRect.Y + (int)Math.Round(tileCenter.Y * _window.ClientScreenRect.Height / (double)captureSize.Height));
-
-                await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
-                    _window, _profile, screenTile, UiPanelWaits.DetailPanelProbe, cancellationToken).ConfigureAwait(false);
-
-                using var detailFrame = _window.CaptureFrame(_window.ClientScreenRect);
-                using var detailBitmap = detailFrame.ToBitmap();
-                var readings = CaptureInspector.RecognizeProfileRois(
-                    detailBitmap, _profile, _recognizer,
-                    new[] { "name", "level", "mainStat", "mainStatValue",
-                        "subStat1", "subStatValue1", "subStat2", "subStatValue2",
-                        "subStat3", "subStatValue3", "subStat4", "subStatValue4" });
-                var texts = readings.ToDictionary(r => r.Key, r => r.Text, StringComparer.Ordinal);
-                var state = DiscStateProbe.Read(detailBitmap, _profile);
-                var panel = DiscPanelText.ParsePanel(key => texts.GetValueOrDefault(key));
-                var interpretation = DiscPanelInterpreter.Interpret(_catalogs, panel, state.Rarity, slotNumber);
-
-                if (interpretation.Disc is { } observed
-                    && DiscMatcher.Matches(target, observed))
+                // Use the calibrated cell centers (same geometry as the occupancy probe) rather
+                // than dividing the grid bounding box: the row gap/level label makes the box
+                // divisions drift toward the bottom edge of each tile.
+                var screenTile = ToScreenPoint(FilterProbe.CellCenter(_profile, row, col));
+                var changed = false;
+                for (var clickAttempt = 1; clickAttempt <= MaxOpenAttempts; clickAttempt++)
                 {
-                    return observed;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    changed = await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
+                        _window, _profile, screenTile, UiPanelWaits.DetailPanelProbe, cancellationToken).ConfigureAwait(false);
+                    if (changed)
+                    {
+                        break;
+                    }
+
+                    if (clickAttempt < MaxOpenAttempts)
+                    {
+                        _log?.Invoke($"equip-recognize: tile row {row} col {col} click did not change the detail panel; retrying ({clickAttempt + 1}/{MaxOpenAttempts})");
+                        await Task.Delay(Math.Max(60, _profile.ClickDelayMs), cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                if (!changed)
+                {
+                    // The tile may already be the selected one (the panel is then current), or the
+                    // click was dropped twice. Read the panel anyway so an already-selected target
+                    // is still recognized.
+                    _log?.Invoke($"equip-recognize: tile row {row} col {col} detail panel unchanged after retry; reading it");
+                }
+
+                // The panel can still be mid-refresh after its first stable frame; retry the OCR
+                // when the reading did not parse into a disc.
+                for (var readAttempt = 1; readAttempt <= 4; readAttempt++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (readAttempt > 1)
+                    {
+                        await Task.Delay(80, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    using var detailFrame = _window.CaptureFrame(_window.ClientScreenRect);
+                    using var detailBitmap = detailFrame.ToBitmap();
+                    var readings = CaptureInspector.RecognizeProfileRois(
+                        detailBitmap, _profile, _recognizer,
+                        new[] { "name", "level", "mainStat", "mainStatValue",
+                            "subStat1", "subStatValue1", "subStat2", "subStatValue2",
+                            "subStat3", "subStatValue3", "subStat4", "subStatValue4" });
+                    var texts = readings.ToDictionary(r => r.Key, r => r.Text, StringComparer.Ordinal);
+                    var state = DiscStateProbe.Read(detailBitmap, _profile);
+                    var panel = DiscPanelText.ParsePanel(key => texts.GetValueOrDefault(key));
+                    var interpretation = DiscPanelInterpreter.Interpret(_catalogs, panel, state.Rarity, slotNumber);
+                    if (interpretation.Disc is not { } observed)
+                    {
+                        continue;
+                    }
+
+                    if (DiscMatcher.Matches(target, observed))
+                    {
+                        return observed;
+                    }
+
+                    break;
                 }
             }
         }
@@ -342,11 +376,12 @@ public sealed class EquipmentScanner
 
     private Point ToScreenPoint(int[] profilePoint)
     {
-        var x = (int)Math.Round(profilePoint[0] * _window.ClientScreenRect.Width / (double)_profile.StandardScreen[0]);
-        var y = (int)Math.Round(profilePoint[1] * _window.ClientScreenRect.Height / (double)_profile.StandardScreen[1]);
+        var client = _window.ClientScreenRect;
+        var x = (int)Math.Round(profilePoint[0] * client.Width / (double)_profile.StandardScreen[0]);
+        var y = (int)Math.Round(profilePoint[1] * client.Height / (double)_profile.StandardScreen[1]);
         return new Point(
-            Math.Clamp(x, _window.ClientScreenRect.X, _window.ClientScreenRect.Right - 1),
-            Math.Clamp(y, _window.ClientScreenRect.Y, _window.ClientScreenRect.Bottom - 1));
+            Math.Clamp(client.X + x, client.X, client.Right - 1),
+            Math.Clamp(client.Y + y, client.Y, client.Bottom - 1));
     }
 
     private static Rectangle ScaleRectangle(RectangleF normalized, Size imageSize)

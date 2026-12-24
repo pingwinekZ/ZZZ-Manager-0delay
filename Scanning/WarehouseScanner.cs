@@ -86,6 +86,25 @@ public sealed class WarehouseScanner
     private const int ScrollSettleMaxPolls = 8;
     private const int DefaultMaxDiscs = 4000;
 
+    // Only the detail-panel text ROIs belong to a disc read. OrderedRoiKeys() also includes
+    // layout rectangles (grid, header, probe areas); OCR'ing those huge regions on every cell
+    // makes one disc scan take seconds instead of a few hundred milliseconds.
+    private static readonly string[] DetailRoiKeys =
+    [
+        "name",
+        "level",
+        "mainStat",
+        "mainStatValue",
+        "subStat1",
+        "subStatValue1",
+        "subStat2",
+        "subStatValue2",
+        "subStat3",
+        "subStatValue3",
+        "subStat4",
+        "subStatValue4",
+    ];
+
     private readonly GameWindow _window;
     private readonly ScanProfile _profile;
     private readonly GameCatalogs _catalogs;
@@ -96,6 +115,7 @@ public sealed class WarehouseScanner
     private int? _lastTotalRows;
     private int _lastColumns = 9;
     private int _lastVisibleRows = 4;
+    private int _lastFirstRowIndex = -1;
     private bool _filteredMode;
 
     private enum FilteredTopResult
@@ -124,12 +144,13 @@ public sealed class WarehouseScanner
     public async Task<WarehouseScanReport> ScanAsync(
         CancellationToken cancellationToken,
         Func<ScannedDisc, bool>? shouldStop = null,
-        bool filtered = false)
+        bool filtered = false,
+        Func<ScannedDisc, CancellationToken, Task<bool>>? onScanned = null)
     {
         _filteredMode = filtered;
         if (filtered)
         {
-            return await ScanFilteredAsync(cancellationToken, shouldStop).ConfigureAwait(false);
+            return await ScanFilteredAsync(cancellationToken, shouldStop, onScanned).ConfigureAwait(false);
         }
 
         var discs = new List<ScannedDisc>();
@@ -152,6 +173,7 @@ public sealed class WarehouseScanner
 
             inventoryCount = count;
             capacity = cap;
+            _lastFirstRowIndex = -1;
             Log($"Warehouse scan start: header OK, inventory {inventoryCount?.ToString() ?? "unknown"}/{capacity?.ToString() ?? "?"}.");
 
             var columns = Math.Max(1, _profile.VisibleColumns);
@@ -184,6 +206,7 @@ public sealed class WarehouseScanner
                     "Could not confirm the top of the Drive Disc Storage list; scan stopped without clicking a tile.");
             }
 
+            _lastFirstRowIndex = 0;
             frame = Capture();
             var firstRowIndex = 0;
             var nextRowIndex = 0;
@@ -243,18 +266,31 @@ public sealed class WarehouseScanner
 
                         discs.Add(scanned.Disc);
                         scannedCells++;
-                        if (shouldStop is not null && shouldStop(scanned.Disc))
-                        {
-                            lastFrame.Dispose();
-                            Log($"Warehouse scan stopped early at tile #{globalIndex + 1}.");
-                            return new WarehouseScanReport(WarehouseScanFailure.None, null, inventoryCount, capacity, discs);
-                        }
                         totalPanelWaitMs += scanned.Timing.PanelWaitMs;
                         maxPanelWaitMs = Math.Max(maxPanelWaitMs, scanned.Timing.PanelWaitMs);
                         totalOcrMs += scanned.Timing.OcrMs;
                         if (scanned.Timing.PanelTimedOut)
                         {
                             panelTimeouts++;
+                        }
+
+                        // On-the-go actions run while the disc is still the selected tile, before
+                        // the scan decides whether every batch target is already resolved.
+                        var acted = onScanned is not null
+                            && await onScanned(scanned.Disc, cancellationToken).ConfigureAwait(false);
+                        if (shouldStop is not null && shouldStop(scanned.Disc))
+                        {
+                            lastFrame.Dispose();
+                            Log($"Warehouse scan stopped early at tile #{globalIndex + 1}.");
+                            return new WarehouseScanReport(WarehouseScanFailure.None, null, inventoryCount, capacity, discs);
+                        }
+
+                        if (acted)
+                        {
+                            // A key press changed the detail panel; the old frame is not a valid
+                            // baseline for the next panel-change wait.
+                            lastFrame.Dispose();
+                            lastFrame = Capture();
                         }
 
                         if (scanned.Timing.PanelTimedOut || scanned.Timing.PanelWaitMs >= 300)
@@ -359,6 +395,7 @@ public sealed class WarehouseScanner
 
                     firstRowIndex = nextFirstRow;
                     bottomReached = scroll.Outcome.BottomReached;
+                    _lastFirstRowIndex = firstRowIndex;
                     Log($"Warehouse page: scrolled {scroll.Outcome.ShiftRows} row(s), next row index {firstRowIndex}, {discs.Count} tile(s) read.");
                     continue;
                 }
@@ -391,7 +428,8 @@ public sealed class WarehouseScanner
     /// </summary>
     private async Task<WarehouseScanReport> ScanFilteredAsync(
         CancellationToken cancellationToken,
-        Func<ScannedDisc, bool>? shouldStop)
+        Func<ScannedDisc, bool>? shouldStop,
+        Func<ScannedDisc, CancellationToken, Task<bool>>? onScanned)
     {
         var discs = new List<ScannedDisc>();
         var scanWatch = Stopwatch.StartNew();
@@ -414,10 +452,10 @@ public sealed class WarehouseScanner
 
             var columns = Math.Max(1, _profile.VisibleColumns);
             var visibleRows = Math.Max(1, _profile.VisibleRows);
-            _lastColumns = columns;
-            _lastVisibleRows = visibleRows;
-            _lastTotalRows = null;
-            _lastInventoryCount = null;
+            // The header count is the full filtered list size. It is stored here so a later early
+            // stop never replaces the full-list metadata with the number of tiles scanned.
+            _lastFirstRowIndex = -1;
+            FinishFilteredState(headerCount, columns, visibleRows);
 
             var top = await PrepareFilteredTopAsync(cancellationToken).ConfigureAwait(false);
             if (top == FilteredTopResult.Failed)
@@ -427,6 +465,7 @@ public sealed class WarehouseScanner
                     "Could not confirm the top of the filtered Drive Disc Storage list; scan stopped without clicking a tile.");
             }
 
+            _lastFirstRowIndex = 0;
             if (top == FilteredTopResult.OnePage)
             {
                 using var pageFrame = Capture();
@@ -453,17 +492,24 @@ public sealed class WarehouseScanner
                         panelTimeouts++;
                     }
 
+                    var acted = onScanned is not null
+                        && await onScanned(scanned.Disc, cancellationToken).ConfigureAwait(false);
                     if (shouldStop is not null && shouldStop(scanned.Disc))
                     {
                         frameForCells.Dispose();
-                        FinishFilteredState(discs.Count, columns, visibleRows);
                         Log($"Filtered warehouse scan stopped early at filtered tile #{cell.FilteredIndex + 1}.");
                         return new WarehouseScanReport(WarehouseScanFailure.None, null, discs.Count, capacity, discs);
+                    }
+
+                    if (acted)
+                    {
+                        frameForCells.Dispose();
+                        frameForCells = Capture();
                     }
                 }
 
                 frameForCells.Dispose();
-                FinishFilteredState(discs.Count, columns, visibleRows);
+                FinishFilteredState(headerCount ?? discs.Count, columns, visibleRows);
                 if (!FilteredWalkPlan.CoversFilteredList(discs.Select(disc => disc.Index).ToList()))
                 {
                     return WarehouseScanReport.Failed(
@@ -515,12 +561,19 @@ public sealed class WarehouseScanner
                         panelTimeouts++;
                     }
 
+                    var acted = onScanned is not null
+                        && await onScanned(scanned.Disc, cancellationToken).ConfigureAwait(false);
                     if (shouldStop is not null && shouldStop(scanned.Disc))
                     {
                         lastFrame.Dispose();
-                        FinishFilteredState(discs.Count, columns, visibleRows);
                         Log($"Filtered warehouse scan stopped early at filtered tile #{cell.FilteredIndex + 1}.");
                         return new WarehouseScanReport(WarehouseScanFailure.None, null, discs.Count, capacity, discs);
+                    }
+
+                    if (acted)
+                    {
+                        lastFrame.Dispose();
+                        lastFrame = Capture();
                     }
                 }
 
@@ -543,7 +596,7 @@ public sealed class WarehouseScanner
                             discs);
                     }
 
-                    FinishFilteredState(discs.Count, columns, visibleRows);
+                    FinishFilteredState(headerCount ?? discs.Count, columns, visibleRows);
                     Log($"Filtered warehouse scan reached the end of the list after {discs.Count} tile(s).");
                     return new WarehouseScanReport(WarehouseScanFailure.None, null, discs.Count, capacity, discs);
                 }
@@ -576,6 +629,7 @@ public sealed class WarehouseScanner
                 {
                     firstRowIndex += scroll.Outcome.ShiftRows;
                     bottomReached = scroll.Outcome.BottomReached;
+                    _lastFirstRowIndex = firstRowIndex;
                     Log($"Filtered warehouse page: scrolled {scroll.Outcome.ShiftRows} row(s), next row index {firstRowIndex}, {discs.Count} tile(s) read.");
                     continue;
                 }
@@ -688,12 +742,15 @@ public sealed class WarehouseScanner
         return occupancy;
     }
 
-    private void FinishFilteredState(int count, int columns, int visibleRows)
+    private void FinishFilteredState(int? totalCount, int columns, int visibleRows)
     {
         _lastColumns = columns;
         _lastVisibleRows = visibleRows;
-        _lastInventoryCount = count;
-        _lastTotalRows = WarehouseWalkPlan.TotalRows(count, columns);
+        if (totalCount is { } count)
+        {
+            _lastInventoryCount = count;
+            _lastTotalRows = WarehouseWalkPlan.TotalRows(count, columns);
+        }
     }
 
     private static string? CoverageProblem(IReadOnlyList<ScannedDisc> discs, int? inventoryCount)
@@ -939,7 +996,7 @@ public sealed class WarehouseScanner
     private async Task<(ScannedDisc Disc, long OcrMs)> ReadCellFrameAsync(Bitmap frame, int index, int row, int column)
     {
         var ocrWatch = Stopwatch.StartNew();
-        var texts = Recognize(frame, _profile.OrderedRoiKeys(), out _);
+        var texts = Recognize(frame, DetailRoiKeys, out _);
         var panel = DiscPanelText.ParsePanel(key => texts.GetValueOrDefault(key));
         var state = DiscStateProbe.Read(frame, _profile);
         var interpretation = DiscPanelInterpreter.Interpret(_catalogs, panel, state.Rarity);
@@ -961,7 +1018,7 @@ public sealed class WarehouseScanner
             observation = disc with { Locked = locked, Discarded = discarded };
         }
 
-        var rawPanel = string.Join(" | ", _profile.OrderedRoiKeys().Select(key => $"{key}={texts.GetValueOrDefault(key, string.Empty)}"));
+        var rawPanel = string.Join(" | ", DetailRoiKeys.Select(key => $"{key}={texts.GetValueOrDefault(key, string.Empty)}"));
         var result = new ScannedDisc(
             index,
             row,
@@ -976,27 +1033,46 @@ public sealed class WarehouseScanner
         return (result, ocrWatch.ElapsedMilliseconds);
     }
 
-    public async Task<ScannedDisc?> SelectTileByIndexAsync(int index, CancellationToken cancellationToken)
+    /// <summary>
+    /// Resolves the row/column geometry of a list index using the list state stored by the last
+    /// scan (full inventory for an unfiltered walk, the header filtered count for a filtered walk).
+    /// Fails when no complete list metadata is known or the index is outside the list.
+    /// </summary>
+    private bool TryResolveTarget(int index, out int targetRow, out int column, out int desiredFirstRow, out int visibleRow)
     {
+        targetRow = 0;
+        column = 0;
+        desiredFirstRow = 0;
+        visibleRow = 0;
         if (_lastInventoryCount is not { } inventory || _lastTotalRows is not { } totalRows)
         {
-            Log("Warehouse action: no completed scan with a known inventory; refusing to re-select a tile.");
-            return null;
+            return false;
         }
 
         var columns = Math.Max(1, _lastColumns);
         var visibleRows = Math.Max(1, _lastVisibleRows);
         if (index < 0 || index >= inventory)
         {
+            return false;
+        }
+
+        targetRow = index / columns;
+        column = index % columns;
+        var maxFirstRow = Math.Max(0, totalRows - visibleRows);
+        desiredFirstRow = targetRow == 0 ? 0 : targetRow >= totalRows - 1 ? maxFirstRow : Math.Min(targetRow - 1, maxFirstRow);
+        visibleRow = targetRow - desiredFirstRow;
+        return visibleRow >= 0 && visibleRow < visibleRows;
+    }
+
+    public async Task<ScannedDisc?> SelectTileByIndexAsync(int index, CancellationToken cancellationToken)
+    {
+        if (!TryResolveTarget(index, out _, out var column, out var desiredFirstRow, out var visibleRow))
+        {
+            Log($"Warehouse action: tile #{index + 1} cannot be positioned with the known list state; refusing to re-select a tile.");
             return null;
         }
 
-        var targetRow = index / columns;
-        var column = index % columns;
-        var maxFirstRow = Math.Max(0, totalRows - visibleRows);
-        var desiredFirstRow = targetRow == 0 ? 0 : targetRow >= totalRows - 1 ? maxFirstRow : targetRow - 1;
-
-        if (!await ScrollToFirstRowAsync(desiredFirstRow, totalRows, visibleRows, cancellationToken).ConfigureAwait(false))
+        if (!await ScrollToFirstRowAsync(desiredFirstRow, _lastTotalRows!.Value, Math.Max(1, _lastVisibleRows), cancellationToken).ConfigureAwait(false))
         {
             return null;
         }
@@ -1004,11 +1080,11 @@ public sealed class WarehouseScanner
         var before = Capture();
         var baseline = PanelProbeSignature(before);
         before.Dispose();
-        ClickCell(targetRow - desiredFirstRow, column);
+        ClickCell(visibleRow, column);
         var frame = await WaitForPanelAfterClickAsync(baseline, cancellationToken).ConfigureAwait(false);
         try
         {
-            var (disc, _) = await ReadCellFrameAsync(frame, index, targetRow - desiredFirstRow, column).ConfigureAwait(false);
+            var (disc, _) = await ReadCellFrameAsync(frame, index, visibleRow, column).ConfigureAwait(false);
             return disc;
         }
         finally
@@ -1019,29 +1095,44 @@ public sealed class WarehouseScanner
 
     public async Task<ScannedDisc?> PressKeyAsync(char key, int index, CancellationToken cancellationToken)
     {
-        if (_lastInventoryCount is not { } inventory || _lastTotalRows is not { } totalRows)
+        if (!TryResolveTarget(index, out var targetRow, out var column, out var desiredFirstRow, out _))
         {
+            Log($"Warehouse action: tile #{index + 1} cannot be positioned before pressing {key}; no key was sent.");
             return null;
         }
-
-        var columns = Math.Max(1, _lastColumns);
-        var visibleRows = Math.Max(1, _lastVisibleRows);
-        if (index < 0 || index >= inventory)
-        {
-            return null;
-        }
-
-        var visibleRow = index / columns;
-        var column = index % columns;
 
         try
         {
+            // The key acts on the selected tile. During the on-the-go scan the target row is
+            // already in the current view (the scan just clicked it), so the list is left
+            // untouched. Only a target outside the view is scrolled into view first.
+            var visibleRows = Math.Max(1, _lastVisibleRows);
+            var firstRow = _lastFirstRowIndex >= 0 ? _lastFirstRowIndex : desiredFirstRow;
+            var row = targetRow - firstRow;
+            if (row < 0 || row >= visibleRows)
+            {
+                if (!await ScrollToFirstRowAsync(desiredFirstRow, _lastTotalRows!.Value, visibleRows, cancellationToken).ConfigureAwait(false))
+                {
+                    Log($"Warehouse action: could not bring tile #{index + 1} into view before pressing {key}; no key was sent.");
+                    return null;
+                }
+
+                firstRow = _lastFirstRowIndex >= 0 ? _lastFirstRowIndex : desiredFirstRow;
+                row = targetRow - firstRow;
+            }
+
+            if (row < 0 || row >= visibleRows)
+            {
+                Log($"Warehouse action: tile #{index + 1} is not in view before pressing {key}; no key was sent.");
+                return null;
+            }
+
             _window.PressKey(key);
             await Task.Delay(Math.Max(0, _profile.PostKeyPressDelayMs), cancellationToken).ConfigureAwait(false);
             var frame = Capture();
             try
             {
-                var (disc, _) = await ReadCellFrameAsync(frame, index, visibleRow, column).ConfigureAwait(false);
+                var (disc, _) = await ReadCellFrameAsync(frame, index, row, column).ConfigureAwait(false);
                 return disc;
             }
             finally
@@ -1056,6 +1147,42 @@ public sealed class WarehouseScanner
         catch (Exception ex)
         {
             Log($"Warehouse action: could not press {key} on tile #{index + 1}: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Presses a key on the tile that is selected right now (the disc the scan just clicked) and
+    /// re-reads the detail panel. No list metadata is needed, so it also works when the filtered
+    /// header count is unreadable.
+    /// </summary>
+    public async Task<ScannedDisc?> PressKeyOnSelectionAsync(char key, int index, CancellationToken cancellationToken)
+    {
+        var columns = Math.Max(1, _lastColumns);
+        var targetRow = index / columns;
+        var visibleRow = _lastFirstRowIndex >= 0 ? Math.Max(0, targetRow - _lastFirstRowIndex) : targetRow;
+        try
+        {
+            _window.PressKey(key);
+            await Task.Delay(Math.Max(0, _profile.PostKeyPressDelayMs), cancellationToken).ConfigureAwait(false);
+            var frame = Capture();
+            try
+            {
+                var (disc, _) = await ReadCellFrameAsync(frame, index, visibleRow, index % columns).ConfigureAwait(false);
+                return disc;
+            }
+            finally
+            {
+                frame.Dispose();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log($"Warehouse action: could not press {key} on selected tile #{index + 1}: {ex.Message}");
             return null;
         }
     }
@@ -1075,6 +1202,7 @@ public sealed class WarehouseScanner
                     && reading.Error.Contains("not detected", StringComparison.OrdinalIgnoreCase))
                 {
                     // No scrollbar thumb: the (filtered) list fits its viewport, so row 0 is visible.
+                    _lastFirstRowIndex = 0;
                     return true;
                 }
 
@@ -1082,11 +1210,22 @@ public sealed class WarehouseScanner
                 return false;
             }
 
-            var frame = Capture();
-            var current = EstimateFirstRow(frame, reading.Thumb.Value, totalRows, visibleRows);
-            frame.Dispose();
+            // Use the row position tracked by the scan and by earlier positioning steps. The
+            // scrollbar estimate is only a fallback when no position is known.
+            int current;
+            if (_lastFirstRowIndex >= 0)
+            {
+                current = Math.Clamp(_lastFirstRowIndex, 0, maxFirstRow);
+            }
+            else
+            {
+                using var frame = Capture();
+                current = EstimateFirstRow(frame, reading.Thumb.Value, totalRows, visibleRows);
+            }
+
             if (current == desiredFirstRow)
             {
+                _lastFirstRowIndex = current;
                 return true;
             }
 
@@ -1094,6 +1233,7 @@ public sealed class WarehouseScanner
             {
                 var notches = Math.Min(2, desiredFirstRow - current);
                 var scroll = await ScrollDownNotchesAsync(notches, reading.Thumb.Value, visibleRows, cancellationToken).ConfigureAwait(false);
+                scroll.Frame?.Dispose();
                 if (scroll.Decision.Kind == RowShiftKind.Ambiguous)
                 {
                     Log($"Warehouse action: ambiguous down scroll while positioning ({scroll.Decision.Reason}); aborting.");
@@ -1106,11 +1246,13 @@ public sealed class WarehouseScanner
                     return false;
                 }
 
+                _lastFirstRowIndex = Math.Clamp(current + (scroll.Decision.AcceptedRows ?? 0), 0, maxFirstRow);
                 continue;
             }
 
             var upNotches = Math.Min(2, current - desiredFirstRow);
             var up = await ScrollUpNotchesAsync(upNotches, reading.Thumb.Value, visibleRows, cancellationToken).ConfigureAwait(false);
+            up.Frame?.Dispose();
             if (up.Decision.Kind == RowShiftKind.Ambiguous)
             {
                 Log($"Warehouse action: ambiguous up scroll while positioning ({up.Decision.Reason}); aborting.");
@@ -1122,6 +1264,8 @@ public sealed class WarehouseScanner
                 Log($"Warehouse action: list did not move up toward row {desiredFirstRow} (at row {current}); aborting.");
                 return false;
             }
+
+            _lastFirstRowIndex = Math.Clamp(current - (up.Decision.AcceptedRows ?? 0), 0, maxFirstRow);
         }
 
         Log("Warehouse action: gave up positioning the list; aborting.");

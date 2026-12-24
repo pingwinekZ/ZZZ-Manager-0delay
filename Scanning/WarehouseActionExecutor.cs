@@ -4,14 +4,26 @@ namespace ZZZManager.Scanning;
 
 public interface IWarehouseActionSource
 {
+    /// <summary>
+    /// Walks the list. <paramref name="onScanned"/> is called for every disc while its tile is
+    /// still selected; returning true means the screen changed (a key press) so the walk must
+    /// take a fresh frame before it waits for the next panel change.
+    /// </summary>
     Task<WarehouseScanReport> ScanAsync(
         CancellationToken cancellationToken,
         Func<ScannedDisc, bool>? shouldStop = null,
-        bool filtered = false);
+        bool filtered = false,
+        Func<ScannedDisc, CancellationToken, Task<bool>>? onScanned = null);
 
     Task<ScannedDisc?> SelectTileAsync(int index, CancellationToken cancellationToken);
 
     Task<ScannedDisc?> PressKeyAsync(char key, int index, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Presses a key on the tile that is selected right now (used for on-the-go acting while the
+    /// scan reads the matching disc). It does not scroll or re-select; the scan just clicked it.
+    /// </summary>
+    Task<ScannedDisc?> PressSelectedKeyAsync(char key, int index, CancellationToken cancellationToken);
 }
 
 /// <summary>Optional filter capability of a warehouse action source.</summary>
@@ -33,6 +45,8 @@ public interface IJobCleanupExecutor
 
 public sealed class WarehouseActionExecutor : IInstructionExecutor, IJobCleanupExecutor, IDisposable
 {
+    private const int MaxFilterApplyAttempts = 5;
+
     private sealed class JobPlanState
     {
         public string JobId { get; init; } = "";
@@ -44,6 +58,15 @@ public sealed class WarehouseActionExecutor : IInstructionExecutor, IJobCleanupE
         public WarehouseScanReport? BatchReport { get; set; }
         public string? BatchError { get; set; }
         public bool BatchFilterActive { get; set; }
+
+        /// <summary>Results resolved on the spot while the batch scan reads the matching disc, keyed by instruction id.</summary>
+        public Dictionary<string, InstructionExecutionResult> OnTheGoResults { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Which instruction has claimed each scanned tile index. One physical disc serves only one
+        /// instruction, so duplicate instructions (identical fingerprints) act on separate tiles.
+        /// </summary>
+        public Dictionary<int, string> TileOwners { get; } = new();
     }
 
     private readonly IWarehouseActionSource _source;
@@ -109,7 +132,13 @@ public sealed class WarehouseActionExecutor : IInstructionExecutor, IJobCleanupE
                 return InstructionExecutionResult.UiError(state.BatchError);
             }
 
-            return await ExecuteAsync(state.BatchReport!, instruction, context.DryRun, cancellationToken)
+            // A matching disc was already acted on (or verified) while the batch scan read it.
+            if (state.OnTheGoResults.TryGetValue(instruction.Id, out var onTheGo))
+            {
+                return onTheGo;
+            }
+
+            return await ExecuteAsync(state.BatchReport!, instruction, context.DryRun, cancellationToken, state.TileOwners)
                 .ConfigureAwait(false);
         }
         finally
@@ -158,13 +187,18 @@ public sealed class WarehouseActionExecutor : IInstructionExecutor, IJobCleanupE
         WarehouseScanReport report,
         JobInstruction instruction,
         bool dryRun,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IDictionary<int, string>? tileOwners = null)
     {
         ArgumentNullException.ThrowIfNull(report);
         ArgumentNullException.ThrowIfNull(instruction);
 
         var intent = WarehouseVerifier.IntentFor(instruction.Action);
-        var match = WarehouseVerifier.FindCandidate(report, instruction.Disc, intent, instruction.TargetLocation);
+        Func<int, bool>? allowIndex = tileOwners is null
+            ? null
+            : index => !tileOwners.TryGetValue(index, out var owner)
+                || string.Equals(owner, instruction.Id, StringComparison.Ordinal);
+        var match = WarehouseVerifier.FindCandidate(report, instruction.Disc, intent, instruction.TargetLocation, allowIndex);
         if (match is null)
         {
             if (report.Failure != WarehouseScanFailure.None)
@@ -188,67 +222,85 @@ public sealed class WarehouseActionExecutor : IInstructionExecutor, IJobCleanupE
                 $"No matching disc found in Drive Disc storage ({report.ReadableCount} disc(s) scanned).");
         }
 
+        tileOwners?[match.Index] = instruction.Id;
         var observed = match.Observation!;
         var label = WarehouseVerifier.Describe(match, observed);
-        if (intent == DiscActionIntent.Dismantle && observed.Locked)
-        {
-            return InstructionExecutionResult.UiError(
-                $"{label} matched at #{match.Index + 1} but is locked in game; refusing to mark it as discarded (unlock it first).");
-        }
-
-        if (!DiscMatcher.NeedsAction(observed, intent, instruction.TargetLocation))
+        if (IsAlreadyInState(observed, intent, instruction.TargetLocation))
         {
             return InstructionExecutionResult.AlreadyCorrect(
                 $"{label} at #{match.Index + 1}: {WarehouseVerifier.AlreadyStateText(intent, observed)}.");
         }
 
         var key = intent is DiscActionIntent.Lock or DiscActionIntent.Unlock ? 'T' : 'R';
+        var needsUnlock = intent == DiscActionIntent.Dismantle && observed.Locked;
         if (dryRun)
         {
+            var keysHint = needsUnlock ? "T then R" : key.ToString();
             return InstructionExecutionResult.UiError(
                 $"Dry run (verify-only): {label} at #{match.Index + 1} (locked={observed.Locked}, discarded={observed.Discarded}) " +
-                $"— would press {key} to {ActionVerb(intent)}; no key was sent.");
+                $"— would press {keysHint} to {ActionVerb(intent)}; no key was sent.");
         }
 
+        string? reReadError = null;
+        var failedKey = key;
         for (var attempt = 1; attempt <= 2; attempt++)
         {
             var selected = await _source.SelectTileAsync(match.Index, cancellationToken).ConfigureAwait(false);
             if (selected?.Observation is not { } fresh)
             {
-                return InstructionExecutionResult.OcrError(
-                    $"Could not re-read {label} at #{match.Index + 1} before acting (attempt {attempt}).");
+                reReadError = $"Could not re-read {label} at #{match.Index + 1} before acting (attempt {attempt} of 2).";
+                continue;
             }
 
             if (!DiscMatcher.Matches(instruction.Disc, fresh))
             {
-                return InstructionExecutionResult.UiError(
-                    $"The panel at #{match.Index + 1} no longer matches the instruction; aborting without pressing a key.");
+                reReadError = $"The panel at #{match.Index + 1} no longer matches the instruction (attempt {attempt} of 2); not pressing a key.";
+                continue;
             }
 
-            if (intent == DiscActionIntent.Dismantle && fresh.Locked)
-            {
-                return InstructionExecutionResult.UiError(
-                    $"{label} at #{match.Index + 1} is locked in game; refusing to mark it as discarded (unlock it first).");
-            }
-
-            if (!DiscMatcher.NeedsAction(fresh, intent, instruction.TargetLocation))
+            if (IsAlreadyInState(fresh, intent, instruction.TargetLocation))
             {
                 return InstructionExecutionResult.AlreadyCorrect(
                     $"{label} at #{match.Index + 1}: {WarehouseVerifier.AlreadyStateText(intent, fresh)}.");
             }
 
+            var pressedKeys = new List<char>();
+            if (intent == DiscActionIntent.Dismantle && fresh.Locked)
+            {
+                // Never press R on a locked disc: unlock it with T and verify first.
+                failedKey = 'T';
+                var unlocked = await _source.PressKeyAsync('T', match.Index, cancellationToken).ConfigureAwait(false);
+                if (unlocked?.Observation is not { } unlockedState
+                    || !DiscMatcher.Matches(instruction.Disc, unlockedState)
+                    || unlockedState.Locked)
+                {
+                    reReadError = null;
+                    continue;
+                }
+
+                fresh = unlockedState;
+                pressedKeys.Add('T');
+            }
+
+            failedKey = key;
             var pressed = await _source.PressKeyAsync(key, match.Index, cancellationToken).ConfigureAwait(false);
             if (pressed?.Observation is { } after
                 && DiscMatcher.Matches(instruction.Disc, after)
                 && DesiredStateReached(after, intent))
             {
+                pressedKeys.Add(key);
                 return InstructionExecutionResult.Success(
-                    $"{label} at #{match.Index + 1}: {DescribeState(after)} (pressed {key}).");
+                    $"{label} at #{match.Index + 1}: {DescribeState(after)} (pressed {string.Join(" then ", pressedKeys)}).");
             }
         }
 
+        if (reReadError is not null)
+        {
+            return InstructionExecutionResult.OcrError(reReadError);
+        }
+
         return InstructionExecutionResult.UiError(
-            $"{label} at #{match.Index + 1}: could not verify {key} after 2 attempts; no further key was sent.");
+            $"{label} at #{match.Index + 1}: could not verify {failedKey} after 2 attempts; no further key was sent.");
     }
 
     private JobPlanState GetOrCreateState(
@@ -337,23 +389,33 @@ public sealed class WarehouseActionExecutor : IInstructionExecutor, IJobCleanupE
         state.BatchReport = null;
         state.BatchError = null;
         state.BatchFilterActive = false;
+        state.OnTheGoResults.Clear();
+        state.TileOwners.Clear();
 
         var filterUsed = false;
         if (UseInGameFilters && !dryRun && batch.HasFilter && _source is IWarehouseFilterSource filterSource)
         {
-            FilterApplyResult applied;
-            try
+            FilterApplyResult applied = FilterApplyResult.Failed("not attempted", false);
+            for (var attempt = 1; attempt <= MaxFilterApplyAttempts; attempt++)
             {
-                applied = await filterSource.ApplyFilterAsync(batch.Sets, batch.Partitions, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                applied = FilterApplyResult.Failed($"Filter apply threw {ex.GetType().Name}: {ex.Message}", false);
+                try
+                {
+                    applied = await filterSource.ApplyFilterAsync(batch.Sets, batch.Partitions, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    applied = FilterApplyResult.Failed($"Filter apply threw {ex.GetType().Name}: {ex.Message}", false);
+                }
+
+                if (applied.Applied)
+                {
+                    break;
+                }
             }
 
             if (applied.Applied)
@@ -361,24 +423,30 @@ public sealed class WarehouseActionExecutor : IInstructionExecutor, IJobCleanupE
                 state.BatchFilterActive = true;
                 filterUsed = true;
             }
-            else if (applied.EmptyFilterVerified)
-            {
-                // The controller reset and verified the empty filter, so the normal unfiltered scan is safe.
-                filterUsed = false;
-            }
             else
             {
-                state.BatchError =
-                    $"In-game filter could not be applied and the empty filter state could not be verified: {applied.Message}";
+                // Never silently drop the requested filter and scan the whole inventory.
+                state.BatchError = $"In-game filter could not be applied after {MaxFilterApplyAttempts} attempt(s): {applied.Message}";
                 return;
             }
         }
 
-        var shouldStop = BuildBatchStopPredicate(state.Instructions, batch);
+        var targetIndices = new List<int>();
+        for (var index = batch.StartIndex; index <= batch.EndIndex && index < state.Instructions.Count; index++)
+        {
+            if (state.Instructions[index].Action != JobAction.Equip)
+            {
+                targetIndices.Add(index);
+            }
+        }
+
+        var resolved = new HashSet<int>();
+        var shouldStop = BuildBatchStopPredicate(targetIndices, resolved);
+        var onScanned = BuildOnTheGoHandler(state, state.Instructions, targetIndices, resolved, dryRun);
         WarehouseScanReport report;
         try
         {
-            report = await _source.ScanAsync(cancellationToken, shouldStop, filterUsed).ConfigureAwait(false);
+            report = await _source.ScanAsync(cancellationToken, shouldStop, filterUsed, onScanned).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -397,36 +465,142 @@ public sealed class WarehouseActionExecutor : IInstructionExecutor, IJobCleanupE
         state.BatchReport = report;
     }
 
-    private static Func<ScannedDisc, bool> BuildBatchStopPredicate(
-        IReadOnlyList<JobInstruction> instructions,
-        WarehouseFilterBatch batch)
+    private static Func<ScannedDisc, bool> BuildBatchStopPredicate(IReadOnlyList<int> targetIndices, HashSet<int> resolved)
     {
-        var targetIndices = new List<int>();
-        for (var index = batch.StartIndex; index <= batch.EndIndex && index < instructions.Count; index++)
+        return _ => resolved.Count >= targetIndices.Count;
+    }
+
+    /// <summary>
+    /// Builds the on-the-go handler: when the scan reads a disc that matches an unresolved batch
+    /// instruction, the action is applied (or the already-correct/dry-run result recorded) while
+    /// the disc is still the selected tile. Only one instruction is resolved per scanned disc, so
+    /// duplicate instructions with the same fingerprint act on separate tiles. The instruction
+    /// index is then resolved so the scan stops as soon as every batch target is resolved.
+    /// Transient failures (a key press that could not be verified) still mark the disc as matched
+    /// but leave no on-the-go result; the normal post-scan path re-selects the tile and retries.
+    /// </summary>
+    private Func<ScannedDisc, CancellationToken, Task<bool>> BuildOnTheGoHandler(
+        JobPlanState state,
+        IReadOnlyList<JobInstruction> instructions,
+        IReadOnlyList<int> targetIndices,
+        HashSet<int> resolved,
+        bool dryRun)
+    {
+        return async (disc, ct) =>
         {
-            if (instructions[index].Action != JobAction.Equip)
+            if (!disc.IsReadable || disc.Observation is not { } observation)
             {
-                targetIndices.Add(index);
+                return false;
             }
+
+            var acted = false;
+            foreach (var index in targetIndices)
+            {
+                if (resolved.Contains(index))
+                {
+                    continue;
+                }
+
+                var instruction = instructions[index];
+                if (instruction.Action == JobAction.Equip || !DiscMatcher.Matches(instruction.Disc, observation))
+                {
+                    continue;
+                }
+
+                var outcome = await ExecuteOnScannedDiscAsync(instruction, disc, observation, dryRun, ct).ConfigureAwait(false);
+                acted |= outcome.Pressed;
+
+                resolved.Add(index);
+                state.TileOwners[disc.Index] = instruction.Id;
+                if (outcome.Result is { } result)
+                {
+                    state.OnTheGoResults[instruction.Id] = result;
+                }
+
+                // One physical disc satisfies only one instruction. Duplicate instructions
+                // (identical fingerprints) must act on separate tiles.
+                break;
+            }
+
+            return acted;
+        };
+    }
+
+    private readonly record struct OnTheGoOutcome(InstructionExecutionResult? Result, ObservedDisc? Observed, bool Pressed);
+
+    /// <summary>
+    /// Applies or verifies one instruction against the disc that is selected right now. Returns
+    /// a definitive result (success, already correct, dry run, locked-disc refusal) or null when
+    /// the key press could not be verified so the caller can retry after re-selecting.
+    /// </summary>
+    private async Task<OnTheGoOutcome> ExecuteOnScannedDiscAsync(
+        JobInstruction instruction,
+        ScannedDisc disc,
+        ObservedDisc observed,
+        bool dryRun,
+        CancellationToken cancellationToken)
+    {
+        var intent = WarehouseVerifier.IntentFor(instruction.Action);
+        if (intent == DiscActionIntent.Equip)
+        {
+            return new OnTheGoOutcome(null, observed, false);
         }
 
-        var resolved = new HashSet<int>();
-        return disc =>
+        var label = WarehouseVerifier.Describe(disc, observed);
+        if (IsAlreadyInState(observed, intent, instruction.TargetLocation))
         {
-            if (disc.IsReadable && disc.Observation is { } observation)
+            return new OnTheGoOutcome(
+                InstructionExecutionResult.AlreadyCorrect(
+                    $"{label} at #{disc.Index + 1}: {WarehouseVerifier.AlreadyStateText(intent, observed)}."),
+                observed,
+                false);
+        }
+
+        var key = intent is DiscActionIntent.Lock or DiscActionIntent.Unlock ? 'T' : 'R';
+        var needsUnlock = intent == DiscActionIntent.Dismantle && observed.Locked;
+        if (dryRun)
+        {
+            var keysHint = needsUnlock ? "T then R" : key.ToString();
+            return new OnTheGoOutcome(
+                InstructionExecutionResult.UiError(
+                    $"Dry run (verify-only): {label} at #{disc.Index + 1} (locked={observed.Locked}, discarded={observed.Discarded}) " +
+                    $"— would press {keysHint} to {ActionVerb(intent)}; no key was sent."),
+                observed,
+                false);
+        }
+
+        var current = observed;
+        var pressedKeys = new List<char>();
+        if (intent == DiscActionIntent.Dismantle && current.Locked)
+        {
+            // Never press R on a locked disc: unlock it with T and verify first.
+            var unlocked = await _source.PressSelectedKeyAsync('T', disc.Index, cancellationToken).ConfigureAwait(false);
+            if (unlocked?.Observation is not { } unlockedState
+                || !DiscMatcher.Matches(instruction.Disc, unlockedState)
+                || unlockedState.Locked)
             {
-                foreach (var index in targetIndices)
-                {
-                    if (!resolved.Contains(index)
-                        && DiscMatcher.Matches(instructions[index].Disc, observation))
-                    {
-                        resolved.Add(index);
-                    }
-                }
+                return new OnTheGoOutcome(null, unlocked?.Observation ?? observed, true);
             }
 
-            return resolved.Count >= targetIndices.Count;
-        };
+            current = unlockedState;
+            pressedKeys.Add('T');
+        }
+
+        var pressed = await _source.PressSelectedKeyAsync(key, disc.Index, cancellationToken).ConfigureAwait(false);
+        if (pressed?.Observation is { } after
+            && DiscMatcher.Matches(instruction.Disc, after)
+            && DesiredStateReached(after, intent))
+        {
+            pressedKeys.Add(key);
+            return new OnTheGoOutcome(
+                InstructionExecutionResult.Success(
+                    $"{label} at #{disc.Index + 1}: {DescribeState(after)} (pressed {string.Join(" then ", pressedKeys)})."),
+                after,
+                true);
+        }
+
+        // The press could not be verified: no definitive result so the normal path retries.
+        return new OnTheGoOutcome(null, pressed?.Observation ?? current, true);
     }
 
     private async Task ClearActiveBatchFilterAsync(JobPlanState state, CancellationToken cancellationToken)
@@ -450,6 +624,17 @@ public sealed class WarehouseActionExecutor : IInstructionExecutor, IJobCleanupE
         {
             // Cleanup is best-effort here; the filter controller already logs failures.
         }
+    }
+
+    /// <summary>
+    /// True when the disc already shows the requested end state. A locked disc that should be
+    /// discarded is not in that state: it is unlocked with T and then marked with R.
+    /// </summary>
+    private static bool IsAlreadyInState(ObservedDisc observed, DiscActionIntent intent, string targetLocation)
+    {
+        return intent == DiscActionIntent.Dismantle
+            ? observed.Discarded
+            : !DiscMatcher.NeedsAction(observed, intent, targetLocation);
     }
 
     private static bool DesiredStateReached(ObservedDisc observed, DiscActionIntent intent) => intent switch

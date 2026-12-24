@@ -55,6 +55,7 @@ public sealed class UserMainForm : Form
     private readonly GameTuneActionSource _tuneSource;
     private readonly ManagerInstructionExecutor _instructionExecutor;
     private readonly ManagerServer _managerServer;
+    private readonly WaitTelemetry _waitTelemetry = new();
     private readonly FailureDiagnostics _diagnostics = new();
     private readonly System.Windows.Forms.Timer _statusTimer = new() { Interval = 500 };
     private JobIndicatorOverlay? _jobIndicator;
@@ -69,6 +70,14 @@ public sealed class UserMainForm : Form
     private readonly Label _hintLabel = new();
     private readonly TextBox _originsBox = new();
     private readonly TextBox _logBox = new();
+    private readonly Label _updateLabel = new();
+    private readonly ThemedButton _updateButton = new();
+    private readonly CheckBox _autoUpdateCheck = new ThemedCheckBox();
+    private readonly GitHubUpdateClient _updateClient = new();
+    private CancellationTokenSource? _updateCts;
+    private UpdateRelease? _pendingUpdate;
+    private string? _pendingUpdateZip;
+    private bool _updateBusy;
 
     private volatile string _serverProcessName = DefaultProcessName;
     private bool _populating;
@@ -80,7 +89,7 @@ public sealed class UserMainForm : Form
         _managerSettings = ManagerSettings.Load();
         _catalogs = GameCatalogs.LoadDefault();
         var scanOptions = new ScanOptions();
-        _actionSource = new GameWarehouseActionSource(scanOptions, _catalogs, AppendLog);
+        _actionSource = new GameWarehouseActionSource(scanOptions, _catalogs, AppendLog, _waitTelemetry);
         _actionExecutor = new WarehouseActionExecutor(_actionSource)
         {
             MaxSelectedSets = ScanProfileFile.Load().ResolveRequired(ScanOptions.DefaultProfileName).Filter?.MaxSelectedSets
@@ -88,13 +97,13 @@ public sealed class UserMainForm : Form
             TotalCatalogSets = _catalogs.DiscSetNames.Count,
             UseInGameFilters = _managerSettings.UseInGameFilters,
         };
-        _equipmentSource = new GameEquipmentActionSource(scanOptions, _catalogs, AppendLog);
+        _equipmentSource = new GameEquipmentActionSource(scanOptions, _catalogs, AppendLog, _waitTelemetry);
         _equipmentExecutor = new EquipmentActionExecutor(_equipmentSource)
         {
             UseInGameFilters = _managerSettings.UseInGameFilters,
             Log = AppendLog,
         };
-        _tuneSource = new GameTuneActionSource(scanOptions, _catalogs, AppendLog);
+        _tuneSource = new GameTuneActionSource(scanOptions, _catalogs, AppendLog, _waitTelemetry);
         _tuneExecutor = new DriveDiscTuneExecutor(_tuneSource)
         {
             Log = AppendLog,
@@ -105,8 +114,21 @@ public sealed class UserMainForm : Form
         _jobEngine.Log += AppendLog;
         _managerServer.Log += AppendLog;
         _diagnostics.ProcessName = DefaultProcessName;
+        _diagnostics.WaitTelemetry = _waitTelemetry;
         _diagnostics.Log += AppendLog;
         _jobEngine.InstructionFailed += failure => _diagnostics.CaptureFailure(failure);
+
+        try
+        {
+            if (Icon.ExtractAssociatedIcon(AppInfo.ExecutablePath) is { } appIcon)
+            {
+                Icon = appIcon;
+            }
+        }
+        catch
+        {
+            // Keep the default window icon if the executable icon cannot be read.
+        }
 
         Text = $"ZZZ Manager {AppInfo.Version}";
         StartPosition = FormStartPosition.CenterScreen;
@@ -124,6 +146,13 @@ public sealed class UserMainForm : Form
         _statusTimer.Tick += (_, _) => RefreshStatus();
         _statusTimer.Start();
         RefreshStatus();
+        Shown += async (_, _) =>
+        {
+            if (_managerSettings.AutoUpdate)
+            {
+                await CheckForUpdatesAsync(manual: false);
+            }
+        };
 
         AppendLog($"ZZZ Manager {AppInfo.Version} ready.");
         var ocr = OcrModelPreflight.Check(loadSession: false);
@@ -500,7 +529,7 @@ public sealed class UserMainForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             ColumnCount = 1,
-            RowCount = 3,
+            RowCount = 4,
             BackColor = Palette.Mantle
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -578,13 +607,44 @@ public sealed class UserMainForm : Form
 
         layout.Controls.Add(row, 0, 0);
 
+        var updateRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            WrapContents = true,
+            Margin = new Padding(0, 8, 0, 0),
+            BackColor = Palette.Mantle
+        };
+        updateRow.Controls.Add(MakeLabel("Updates:"));
+        _updateLabel.AutoSize = true;
+        _updateLabel.MaximumSize = new Size(560, 0);
+        _updateLabel.BackColor = Palette.Mantle;
+        _updateLabel.ForeColor = Palette.Subtext0;
+        _updateLabel.Margin = new Padding(3, 6, 14, 3);
+        _updateLabel.Text = "not checked yet";
+        updateRow.Controls.Add(_updateLabel);
+        _updateButton.Text = "Check for updates";
+        _updateButton.AutoSize = true;
+        _updateButton.Padding = new Padding(8, 4, 8, 4);
+        _updateButton.Margin = new Padding(3, 0, 14, 0);
+        _updateButton.AccessibleName = "Check for updates";
+        _updateButton.SetColors(Palette.Surface1, Palette.Surface2, Palette.Overlay0, Palette.Text, Palette.Overlay0);
+        _updateButton.Click += async (_, _) => await OnUpdateButtonClickedAsync();
+        updateRow.Controls.Add(_updateButton);
+        _autoUpdateCheck.Text = "Check automatically";
+        _autoUpdateCheck.AccessibleName = "Check for updates automatically";
+        _autoUpdateCheck.Margin = new Padding(3, 5, 14, 3);
+        _autoUpdateCheck.CheckedChanged += (_, _) => OnSettingsChanged(save: true);
+        updateRow.Controls.Add(_autoUpdateCheck);
+        layout.Controls.Add(updateRow, 0, 1);
+
         _statusLabel.AutoSize = true;
         _statusLabel.MaximumSize = new Size(980, 0);
         _statusLabel.Font = new Font(Font, FontStyle.Bold);
         _statusLabel.BackColor = Palette.Mantle;
         _statusLabel.ForeColor = Palette.Subtext0;
         _statusLabel.Margin = new Padding(3, 10, 3, 3);
-        layout.Controls.Add(_statusLabel, 0, 1);
+        layout.Controls.Add(_statusLabel, 0, 2);
 
         _hintLabel.AutoSize = true;
         _hintLabel.MaximumSize = new Size(980, 0);
@@ -595,7 +655,7 @@ public sealed class UserMainForm : Form
             "Start the server, then use the website on this PC. Keep the game running in English at " +
             "1920x1080. If the game runs as administrator, run ZZZ Manager as administrator too. " +
             "If a job stops responding, press Cancel job.";
-        layout.Controls.Add(_hintLabel, 0, 2);
+        layout.Controls.Add(_hintLabel, 0, 3);
 
         group.Controls.Add(layout);
         return group;
@@ -748,6 +808,7 @@ public sealed class UserMainForm : Form
             _enabledCheck.Checked = _managerSettings.Enabled;
             _dryRunCheck.Checked = _managerSettings.DryRun;
             _filtersCheck.Checked = _managerSettings.UseInGameFilters;
+            _autoUpdateCheck.Checked = _managerSettings.AutoUpdate;
             _originsBox.Text = string.Join(Environment.NewLine, _managerSettings.AllowedOrigins);
         }
         finally
@@ -782,6 +843,7 @@ public sealed class UserMainForm : Form
         _managerSettings.Enabled = _enabledCheck.Checked;
         _managerSettings.DryRun = _dryRunCheck.Checked;
         _managerSettings.UseInGameFilters = _filtersCheck.Checked;
+        _managerSettings.AutoUpdate = _autoUpdateCheck.Checked;
         _actionExecutor.UseInGameFilters = _managerSettings.UseInGameFilters;
         _equipmentExecutor.UseInGameFilters = _managerSettings.UseInGameFilters;
 
@@ -915,6 +977,183 @@ public sealed class UserMainForm : Form
 
         SaveSettingsQuietly();
         RefreshStatus();
+    }
+
+    private async Task OnUpdateButtonClickedAsync()
+    {
+        if (_pendingUpdate is not null && _pendingUpdateZip is not null)
+        {
+            RestartForUpdate();
+            return;
+        }
+
+        await CheckForUpdatesAsync(manual: true);
+    }
+
+    private async Task CheckForUpdatesAsync(bool manual)
+    {
+        if (_updateBusy)
+        {
+            return;
+        }
+
+        _updateBusy = true;
+        _updateButton.Enabled = false;
+        SetUpdateLabel("Checking for updates…");
+        _updateCts?.Dispose();
+        _updateCts = new CancellationTokenSource();
+        var cancellationToken = _updateCts.Token;
+        try
+        {
+            var release = await _updateClient.GetLatestReleaseAsync(cancellationToken).ConfigureAwait(true);
+            if (release is null)
+            {
+                throw new InvalidOperationException(
+                    "The latest GitHub release has no ZZZManager win-x64 package.");
+            }
+
+            var current = AppUpdate.CurrentVersion;
+            if (!AppUpdate.IsNewerVersion(current, release.Version))
+            {
+                var text = $"You have the latest version (v{current}).";
+                SetUpdateLabel(text);
+                AppendLog($"Update check: {text}");
+                if (manual)
+                {
+                    MessageBox.Show(
+                        this,
+                        text,
+                        "Updates",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                }
+
+                return;
+            }
+
+            AppendLog($"Update v{release.Version} is available; downloading {release.AssetName}.");
+            SetUpdateLabel($"Update v{release.Version} available. Downloading…");
+            var zipPath = await AppUpdatePackage
+                .DownloadAndVerifyAsync(_updateClient, release, cancellationToken)
+                .ConfigureAwait(true);
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            _pendingUpdate = release;
+            _pendingUpdateZip = zipPath;
+            SetUpdateLabel($"Update v{release.Version} ready (checksum verified).");
+            AppendLog($"Update v{release.Version} downloaded and verified: {zipPath}");
+            _updateButton.Text = "Restart to update";
+            var answer = MessageBox.Show(
+                this,
+                $"ZZZ Manager {release.Version} is ready to install.\n\nRestart now to apply the update?",
+                "Update ready",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information);
+            if (answer == DialogResult.Yes)
+            {
+                RestartForUpdate();
+                return;
+            }
+
+            AppendLog("Update ready. Click Restart to update when no job is running.");
+        }
+        catch (OperationCanceledException)
+        {
+            SetUpdateLabel("Update check cancelled.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Update check failed: {ex.Message}");
+            SetUpdateLabel("Update check failed.");
+            if (manual)
+            {
+                MessageBox.Show(
+                    this,
+                    $"Could not check for updates.\n\n{ex.Message}",
+                    "Updates",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+        }
+        finally
+        {
+            _updateBusy = false;
+            if (!IsDisposed && !Disposing)
+            {
+                if (_pendingUpdate is null)
+                {
+                    _updateButton.Text = "Check for updates";
+                }
+
+                _updateButton.Enabled = true;
+            }
+        }
+    }
+
+    private void RestartForUpdate()
+    {
+        if (_pendingUpdate is null || _pendingUpdateZip is null)
+        {
+            return;
+        }
+
+        if (_jobEngine.IsBusy)
+        {
+            MessageBox.Show(
+                this,
+                "A job is still running. Wait for it to finish or cancel it before restarting.",
+                "Update",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        try
+        {
+            var installDirectory = AppPaths.BaseDirectory.TrimEnd(
+                Path.DirectorySeparatorChar,
+                Path.AltDirectorySeparatorChar);
+            AppUpdateInstaller.Launch(_pendingUpdateZip, installDirectory, Environment.ProcessId);
+            AppendLog($"Restarting to install update v{_pendingUpdate.Version}…");
+            Close();
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Cannot start the update helper: {ex.Message}");
+            MessageBox.Show(
+                this,
+                $"Could not start the update.\n\n{ex.Message}\n\n" +
+                $"You can download the new version from {_pendingUpdate.ReleaseUrl}",
+                "Update",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private void SetUpdateLabel(string text)
+    {
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(() => SetUpdateLabel(text));
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            return;
+        }
+
+        _updateLabel.Text = text;
     }
 
     private void CancelJob()
@@ -1154,6 +1393,10 @@ public sealed class UserMainForm : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         _statusTimer.Stop();
+        _updateCts?.Cancel();
+        _updateCts?.Dispose();
+        _updateCts = null;
+        _updateClient.Dispose();
         try
         {
             ApplySettingsFromControls();

@@ -35,36 +35,48 @@ public static class WarehouseScrollbarProbe
         out WarehouseScrollbarThumb thumb,
         out string error)
     {
+        ArgumentNullException.ThrowIfNull(frame);
+        return TryRead(ProbeFrame.Full(frame, profile), profile, out thumb, out error);
+    }
+
+    /// <summary>
+    /// Returns the client-pixel strip that covers the scrollbar track (and the sampling margin),
+    /// so callers can capture only that strip instead of the whole client.
+    /// </summary>
+    public static bool TryGetTrackPixelRect(ScanProfile profile, Size clientSize, out Rectangle pixelRect)
+    {
+        pixelRect = Rectangle.Empty;
+        if (!TryGetTrackWindow(profile, clientSize, out var centerX, out var halfWidth, out var startY, out var endY))
+        {
+            return false;
+        }
+
+        var left = Math.Clamp(centerX - halfWidth - 2, 0, Math.Max(0, clientSize.Width - 1));
+        var right = Math.Clamp(centerX + halfWidth + 3, left + 1, clientSize.Width);
+        var top = Math.Clamp(startY - 2, 0, Math.Max(0, clientSize.Height - 1));
+        var bottom = Math.Clamp(endY + 3, top + 1, clientSize.Height);
+        pixelRect = Rectangle.FromLTRB(left, top, right, bottom);
+        return pixelRect.Width > 0 && pixelRect.Height > 0;
+    }
+
+    /// <summary>
+    /// Reads the thumb from a (possibly cropped) probe frame. The returned thumb coordinates are
+    /// in client pixels, matching a full-client frame capture.
+    /// </summary>
+    public static bool TryRead(
+        ProbeFrame frame,
+        ScanProfile profile,
+        out WarehouseScrollbarThumb thumb,
+        out string error)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
         thumb = default;
-        if (!profile.Points.TryGetValue("scrollBarTop", out var topPoint) || topPoint.Length < 2
-            || !profile.Points.TryGetValue("scrollBarBottom", out var bottomPoint) || bottomPoint.Length < 2)
+        if (!TryGetTrackWindow(profile, frame.ClientSize, out var centerX, out var halfWidth, out var startY, out var endY, out error))
         {
-            error = "profile is missing scrollBarTop/scrollBarBottom points";
             return false;
         }
 
-        if (profile.StandardScreen.Length < 2
-            || profile.StandardScreen[0] <= 0
-            || profile.StandardScreen[1] <= 0)
-        {
-            error = "profile standard screen is invalid";
-            return false;
-        }
-
-        var sx = frame.Width / (double)profile.StandardScreen[0];
-        var sy = frame.Height / (double)profile.StandardScreen[1];
-        if (sx <= 0 || sy <= 0)
-        {
-            error = "frame size is invalid";
-            return false;
-        }
-
-        var centerX = (int)Math.Round(topPoint[0] * sx);
-        var topY = Math.Min(topPoint[1], bottomPoint[1]) * sy;
-        var bottomY = Math.Max(topPoint[1], bottomPoint[1]) * sy;
-        var margin = TrackMarginPixels * sy;
-        var startY = Math.Clamp((int)Math.Floor(topY - margin), 0, Math.Max(0, frame.Height - 1));
-        var endY = Math.Clamp((int)Math.Ceiling(bottomY + margin), 0, Math.Max(0, frame.Height - 1));
+        var sy = frame.ClientSize.Height / (double)profile.StandardScreen[1];
         if (endY - startY < MinimumThumbHeightPixels * sy)
         {
             error = "scrollbar track window is too small";
@@ -84,14 +96,28 @@ public static class WarehouseScrollbarProbe
         }
 
         var threshold = expectedLuminance * BrightnessFraction;
-        var halfWidth = Math.Max(1, (int)Math.Round(HorizontalHalfWidthPixels * sx));
+        var origin = frame.PixelBounds.Location;
+        var clientWidth = frame.ClientSize.Width;
         var luminance = new double[endY - startY + 1];
         for (var y = startY; y <= endY; y++)
         {
             var max = 0.0;
-            for (var x = Math.Max(0, centerX - halfWidth); x <= Math.Min(frame.Width - 1, centerX + halfWidth); x++)
+            var localY = y - origin.Y;
+            if (localY < 0 || localY >= frame.Height)
             {
-                var value = Luminance(frame.GetPixel(x, y));
+                luminance[y - startY] = 0;
+                continue;
+            }
+
+            for (var x = Math.Max(0, centerX - halfWidth); x <= Math.Min(clientWidth - 1, centerX + halfWidth); x++)
+            {
+                var localX = x - origin.X;
+                if (localX < 0 || localX >= frame.Width)
+                {
+                    continue;
+                }
+
+                var value = Luminance(frame.GetPixel(localX, localY));
                 if (value > max)
                 {
                     max = value;
@@ -166,6 +192,64 @@ public static class WarehouseScrollbarProbe
         thumb = new WarehouseScrollbarThumb(center - (height / 2.0), center + (height / 2.0));
         error = string.Empty;
         return true;
+    }
+
+    private static bool TryGetTrackWindow(
+        ScanProfile profile,
+        Size clientSize,
+        out int centerX,
+        out int halfWidth,
+        out int startY,
+        out int endY,
+        out string error)
+    {
+        centerX = 0;
+        halfWidth = 0;
+        startY = 0;
+        endY = 0;
+        error = string.Empty;
+        if (!profile.Points.TryGetValue("scrollBarTop", out var topPoint) || topPoint.Length < 2
+            || !profile.Points.TryGetValue("scrollBarBottom", out var bottomPoint) || bottomPoint.Length < 2)
+        {
+            error = "profile is missing scrollBarTop/scrollBarBottom points";
+            return false;
+        }
+
+        if (profile.StandardScreen.Length < 2
+            || profile.StandardScreen[0] <= 0
+            || profile.StandardScreen[1] <= 0)
+        {
+            error = "profile standard screen is invalid";
+            return false;
+        }
+
+        var sx = clientSize.Width / (double)profile.StandardScreen[0];
+        var sy = clientSize.Height / (double)profile.StandardScreen[1];
+        if (sx <= 0 || sy <= 0)
+        {
+            error = "frame size is invalid";
+            return false;
+        }
+
+        centerX = (int)Math.Round(topPoint[0] * sx);
+        var topY = Math.Min(topPoint[1], bottomPoint[1]) * sy;
+        var bottomY = Math.Max(topPoint[1], bottomPoint[1]) * sy;
+        var margin = TrackMarginPixels * sy;
+        startY = Math.Clamp((int)Math.Floor(topY - margin), 0, Math.Max(0, clientSize.Height - 1));
+        endY = Math.Clamp((int)Math.Ceiling(bottomY + margin), 0, Math.Max(0, clientSize.Height - 1));
+        halfWidth = Math.Max(1, (int)Math.Round(HorizontalHalfWidthPixels * sx));
+        return true;
+    }
+
+    private static bool TryGetTrackWindow(
+        ScanProfile profile,
+        Size clientSize,
+        out int centerX,
+        out int halfWidth,
+        out int startY,
+        out int endY)
+    {
+        return TryGetTrackWindow(profile, clientSize, out centerX, out halfWidth, out startY, out endY, out _);
     }
 
     private static double Luminance(Color color) =>

@@ -7,18 +7,17 @@ namespace ZZZManager.Scanning;
 /// Waits for UI transitions on the agent Details / Equipment screens. The change baseline is
 /// captured <em>before</em> the click: a fast tab switch can finish during the click hold, and a
 /// baseline taken afterwards would miss the change entirely. After a change is detected the
-/// helper waits a minimum settle period and then for the probe region to stop changing so the
-/// next click never lands while the previous animation is still running (for example, clicking a
-/// disc slot while the Equipment tab is still sliding in).
+/// helper polls the probe region until it stops changing so the next click never lands while the
+/// previous animation is still running (for example, clicking a disc slot while the Equipment tab
+/// is still sliding in). There is no fixed settle period: a fast transition returns as soon as the
+/// region is stable.
 /// </summary>
 internal static class UiPanelWaits
 {
-    /// <summary>Minimum wait after a change before the UI is considered clickable again.</summary>
-    public const int MinimumTransitionSettleMs = 400;
+    /// <summary>Upper bound for waiting until the probe region stops changing after a transition.</summary>
+    public const int StabilityWaitMs = 1000;
 
-    /// <summary>Upper bound for the extra "is the screen still animating?" poll.</summary>
-    public const int StabilityWaitMs = 600;
-
+    private const int StablePolls = 2;
     private const int ProbeStride = 4;
 
     // Probe rectangles in standard 1920x1080 profile coordinates.
@@ -110,7 +109,7 @@ internal static class UiPanelWaits
         for (var i = 0; i < count; i++)
         {
             var moved = false;
-            for (var attempt = 0; attempt < 2 && !moved; attempt++)
+            for (var attempt = 0; attempt < 3 && !moved; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -210,9 +209,17 @@ internal static class UiPanelWaits
 
     private static bool TryReadThumb(GameWindow window, ScanProfile profile, out WarehouseScrollbarThumb thumb)
     {
-        using var frame = window.CaptureFrame(window.ClientScreenRect);
-        using var bitmap = frame.ToBitmap();
-        return WarehouseScrollbarProbe.TryRead(bitmap, profile, out thumb, out _);
+        thumb = default;
+        var client = window.ClientScreenRect;
+        if (!WarehouseScrollbarProbe.TryGetTrackPixelRect(profile, client.Size, out var localRect))
+        {
+            return false;
+        }
+
+        var screenRect = new Rectangle(client.X + localRect.X, client.Y + localRect.Y, localRect.Width, localRect.Height);
+        using var bitmap = window.Capture(screenRect);
+        using var frame = new ProbeFrame(bitmap, localRect, client.Size, profile.StandardScreen, ownsBitmap: false);
+        return WarehouseScrollbarProbe.TryRead(frame, profile, out thumb, out _);
     }
 
     private static async Task WaitForThumbStableAsync(
@@ -292,12 +299,10 @@ internal static class UiPanelWaits
         Rectangle probeRect,
         CancellationToken cancellationToken)
     {
-        var minimumSettle = Math.Max(MinimumTransitionSettleMs, profile.PanelSettleDelayMs);
-        await Task.Delay(minimumSettle, cancellationToken).ConfigureAwait(false);
-
         var poll = Math.Max(30, profile.LoadPollMs);
         var watch = Stopwatch.StartNew();
         var previous = CaptureProbeSignature(window, probeRect);
+        var unchangedPolls = 0;
         while (watch.ElapsedMilliseconds < StabilityWaitMs)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -305,7 +310,15 @@ internal static class UiPanelWaits
             var current = CaptureProbeSignature(window, probeRect);
             if (!WarehousePanelChangeProbe.Compare(previous, current).Changed)
             {
-                return;
+                unchangedPolls++;
+                if (unchangedPolls >= StablePolls)
+                {
+                    return;
+                }
+            }
+            else
+            {
+                unchangedPolls = 0;
             }
 
             previous = current;
@@ -325,8 +338,8 @@ internal static class UiPanelWaits
 
     private static WarehousePanelSignature CaptureProbeSignature(GameWindow window, Rectangle probeRect)
     {
-        using var frame = window.CaptureFrame(window.ClientScreenRect);
+        using var frame = window.CaptureFrame(probeRect);
         using var bitmap = frame.ToBitmap();
-        return WarehousePanelChangeProbe.Capture(bitmap, probeRect, ProbeStride);
+        return WarehousePanelChangeProbe.Capture(bitmap, new Rectangle(Point.Empty, bitmap.Size), ProbeStride);
     }
 }

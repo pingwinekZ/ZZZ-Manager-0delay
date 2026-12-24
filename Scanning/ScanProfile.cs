@@ -252,7 +252,7 @@ public sealed class DriveDiscFilterDrawerLayout
     public int[] SelectedColor { get; set; } = [255, 0, 139, 255];
 
     /// <summary>Vertical pitch of stacked selected-set rows under Set / Select.</summary>
-    public int SelectedRowPitch { get; set; } = 47;
+    public int SelectedRowPitch { get; set; } = 58;
 }
 
 public sealed class FilterSetDialogLayout

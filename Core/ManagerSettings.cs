@@ -18,8 +18,12 @@ public sealed class ManagerSettings
     /// <summary>Use the in-game Drive Disc filter for scans and agent recognition. Default on.</summary>
     public bool UseInGameFilters { get; set; } = true;
 
+    /// <summary>Check GitHub Releases for a newer app version on startup. Default on.</summary>
+    public bool AutoUpdate { get; set; } = true;
+
     /// <summary>Additional origins beyond localhost/127.0.0.1/[::1] (for example the public site).</summary>
     public List<string> AllowedOrigins { get; set; } = new();
+
 
     public static string SettingsPath => Path.Combine(AppPaths.DataDirectory, "manager_settings.json");
 

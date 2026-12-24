@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using ZZZManager.Core;
 using ZZZManager.Ocr;
 
@@ -17,10 +19,22 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
     private const int DialogTimeoutMs = 2000;
     private const int DrawerTimeoutMs = 2000;
     private const int PollMs = 25;
-    private const int PostClickSettleMs = 600;
-    private const int TileClickSettleMs = 700;
-    private const int PostScrollSettleMs = 180;
-    private const int DialogScrollPollMs = 50;
+
+    /// <summary>Consecutive matching probes required before a state change is trusted.</summary>
+    private const int StableProbes = 2;
+
+    /// <summary>Maximum click bursts per selection (initial burst plus verify-and-repair retries).</summary>
+    private const int MaxSelectionAttempts = 4;
+
+    /// <summary>Maximum click attempts for one navigation/button action when the click is dropped.</summary>
+    private const int MaxClickAttempts = 4;
+
+    /// <summary>
+    /// How long an accepted click has to show its state change before the click is treated as dropped
+    /// and re-sent. Still well below <see cref="ActionTimeoutMs"/>-scale animations.
+    /// </summary>
+    private const int ClickResponseTimeoutMs = 2000;
+
     private const int DialogScrollTimeoutMs = 700;
     private const int MaxDialogScrollSteps = 80;
 
@@ -32,6 +46,7 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
     private readonly GameCatalogs _catalogs;
     private readonly Action<string>? _log;
     private readonly Func<int, CancellationToken, Task> _delay;
+    private readonly WaitTelemetry? _telemetry;
 
     public DriveDiscFilterController(
         IFilterDevice device,
@@ -39,7 +54,8 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
         ScanProfile agentProfile,
         GameCatalogs catalogs,
         Action<string>? log = null,
-        Func<int, CancellationToken, Task>? delay = null)
+        Func<int, CancellationToken, Task>? delay = null,
+        WaitTelemetry? telemetry = null)
     {
         _device = device;
         _warehouseProfile = warehouseProfile;
@@ -47,6 +63,7 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
         _catalogs = catalogs;
         _log = log;
         _delay = delay ?? Task.Delay;
+        _telemetry = telemetry;
     }
 
     /// <summary>
@@ -158,7 +175,7 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
         _ = steps;
 
         // 1. Open the drawer if it is not already open.
-        if (!await EnsureDrawerOpenAsync(profile, cancellationToken).ConfigureAwait(false))
+        if (!await EnsureDrawerOpenAsync(profile, guardAgentGuides: context == FilterContext.Agent, cancellationToken).ConfigureAwait(false))
         {
             return "Filter drawer did not open.";
         }
@@ -170,16 +187,10 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
         }
 
         // 3. Partitions are selected before sets: selected-set rows push the Partition section down.
-        foreach (var partition in requestedPartitions)
+        var partitionError = await SelectPartitionsAsync(profile, requestedPartitions, cancellationToken).ConfigureAwait(false);
+        if (partitionError is not null)
         {
-            var point = drawer.PartitionPoints[partition - 1];
-            _device.Click(point);
-            await _delay(PostClickSettleMs, cancellationToken).ConfigureAwait(false);
-            if (!await WaitUntilAsync(() => ProbeDrawer(profile, frame =>
-                    FilterProbe.IsButtonSelected(frame, profile, point)), profile, cancellationToken).ConfigureAwait(false))
-            {
-                return $"Partition {partition} button did not turn selected.";
-            }
+            return partitionError;
         }
 
         if (requestedPartitions.Length > 0)
@@ -189,7 +200,7 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
                 var partition = index + 1;
                 var shouldBeSelected = requestedPartitions.Contains(partition);
                 var point = drawer.PartitionPoints[index];
-                var state = ProbeDrawer(profile, frame => FilterProbe.IsButtonSelected(frame, profile, point));
+                var state = ProbePartitionSelected(profile, point);
                 if (state != shouldBeSelected)
                 {
                     return $"Partition {partition} state is {(state ? "selected" : "not selected")} but should be {(shouldBeSelected ? "selected" : "not selected")}.";
@@ -200,10 +211,12 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
         // 4. Filter Sets dialog: reset, select the requested sets by OCR name, confirm, verify.
         if (requestedSets.Length > 0)
         {
-            _device.Click(drawer.SetSelectPoint);
-            await _delay(PostClickSettleMs, cancellationToken).ConfigureAwait(false);
-            if (!await WaitUntilAsync(() => ProbeDialog(profile, frame =>
-                    FilterProbe.IsRedButton(frame, profile, dialog.ClosePoint)), profile, cancellationToken).ConfigureAwait(false))
+            if (!await ClickAndWaitAsync(
+                    "filter.dialog.open",
+                    () => _device.Click(drawer.SetSelectPoint),
+                    () => ProbeDialogOpen(profile) is true,
+                    profile,
+                    cancellationToken).ConfigureAwait(false))
             {
                 return "Filter Sets dialog did not open.";
             }
@@ -219,16 +232,17 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
                 return selectError;
             }
 
-            _device.Click(dialog.ConfirmPoint);
-            await _delay(PostClickSettleMs, cancellationToken).ConfigureAwait(false);
-            if (!await WaitUntilAsync(() => ProbeDialog(profile, frame =>
-                    !FilterProbe.IsRedButton(frame, profile, dialog.ClosePoint)), profile, cancellationToken).ConfigureAwait(false))
+            if (!await ClickAndWaitAsync(
+                    "filter.dialog.confirm",
+                    () => _device.Click(dialog.ConfirmPoint),
+                    () => ProbeDialogOpen(profile) is false,
+                    profile,
+                    cancellationToken).ConfigureAwait(false))
             {
                 return "Filter Sets dialog did not close after Confirm Filter.";
             }
 
-            await _delay(PostScrollSettleMs, cancellationToken).ConfigureAwait(false);
-            if (!ProbeDialog(profile, frame => FilterProbe.IsRedButton(frame, profile, drawer.ClosePoint)))
+            if (!await WaitUntilAsync("filter.drawer.reopen", () => ProbeDrawerOpen(profile) is true, profile, cancellationToken).ConfigureAwait(false))
             {
                 return "Filter drawer is not open after confirming the sets.";
             }
@@ -239,30 +253,118 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
             }
             else
             {
-                var verifyError = VerifySelectedSetRows(profile, requestedSets);
-                if (verifyError is not null)
+                // The drawer can become visible before the selected-set rows finish rendering.
+                // Poll with two stable matching probes instead of checking a single frame.
+                string? verifyError = null;
+                var verified = await WaitUntilAsync(
+                    "filter.sets.verify_rows",
+                    () => (verifyError = VerifySelectedSetRows(profile, requestedSets)) is null,
+                    profile,
+                    cancellationToken).ConfigureAwait(false);
+                if (!verified)
                 {
-                    return verifyError;
+                    return verifyError ?? "Selected set rows could not be verified in the filter drawer.";
                 }
             }
         }
 
         // 5. Close the drawer and wait for the list to settle, then verify the active indicator.
-        _device.Click(drawer.ClosePoint);
-        await _delay(PostClickSettleMs, cancellationToken).ConfigureAwait(false);
-        if (!await WaitUntilAsync(() => ProbeDrawer(profile, frame =>
-                !FilterProbe.IsRedButton(frame, profile, drawer.ClosePoint)), profile, cancellationToken).ConfigureAwait(false))
+        if (!await ClickAndWaitAsync(
+                "filter.drawer.close",
+                () => _device.Click(drawer.ClosePoint),
+                () => ProbeDrawerOpen(profile) is false,
+                profile,
+                cancellationToken).ConfigureAwait(false))
         {
             return "Filter drawer did not close.";
         }
 
-        await _delay((int)Math.Max(PostScrollSettleMs, profile.ListStableTimeoutMs), cancellationToken).ConfigureAwait(false);
-        if (!ProbeDrawer(profile, frame => FilterProbe.IsFilterButtonActive(frame, profile, drawer.ActiveProbeRect)))
+        if (!await WaitUntilAsync("filter.active.verify", () => ProbeFilterActive(profile) is true, profile, cancellationToken).ConfigureAwait(false))
         {
             return "Filter active indicator is not shown after applying the filter.";
         }
 
         return null;
+    }
+
+    private readonly record struct FilterUiState(bool DrawerOpen, bool DialogOpen, bool FilterActive)
+    {
+        public bool Empty => !DrawerOpen && !DialogOpen && !FilterActive;
+    }
+
+    /// <summary>
+    /// Reads the filter UI state from ONE full-client frame. Returns null when the frame has no
+    /// visible content (blank / occluded / not yet rendered capture): such a capture is never a
+    /// valid observation and must not prove that no filter is active.
+    /// </summary>
+    private FilterUiState? ObserveFilterUi(ScanProfile profile)
+    {
+        using var frame = _device.Capture();
+        var probe = ProbeFrame.Full(frame, profile);
+        if (!probe.HasContent())
+        {
+            return null;
+        }
+
+        var filter = profile.Filter!;
+        var drawer = filter.Drawer;
+        var dialog = filter.SetDialog;
+        return new FilterUiState(
+            FilterProbe.IsRedButton(probe, profile, drawer.ClosePoint),
+            FilterProbe.IsRedButton(probe, profile, dialog.ClosePoint),
+            FilterProbe.IsFilterButtonActive(probe, profile, drawer.ActiveProbeRect));
+    }
+
+    /// <summary>
+    /// Polls <see cref="ObserveFilterUi"/> until two consecutive sane captures agree on the same
+    /// state, or the action timeout elapses. Returns null when only blank/unreadable frames were
+    /// seen, so callers fail closed instead of trusting a stale frame as "filter empty".
+    /// </summary>
+    private async Task<FilterUiState?> ObserveFilterUiAsync(string action, ScanProfile profile, CancellationToken cancellationToken)
+    {
+        var timeout = ActionTimeoutMs(profile);
+        var watch = Stopwatch.StartNew();
+        var waited = 0;
+        var polls = 0;
+        FilterUiState? previous = null;
+        var stable = 0;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            polls++;
+            var current = ObserveFilterUi(profile);
+            if (current is { } state)
+            {
+                if (previous == state)
+                {
+                    stable++;
+                    if (stable >= StableProbes)
+                    {
+                        RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: false);
+                        return state;
+                    }
+                }
+                else
+                {
+                    previous = state;
+                    stable = 1;
+                }
+            }
+            else
+            {
+                previous = null;
+                stable = 0;
+            }
+
+            if (waited >= timeout)
+            {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: true);
+                return null;
+            }
+
+            await _delay(PollMs, cancellationToken).ConfigureAwait(false);
+            waited += PollMs;
+        }
     }
 
     private async Task<bool> ResetInternalAsync(FilterContext context, CancellationToken cancellationToken)
@@ -277,42 +379,51 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
         var drawer = filter.Drawer;
         var dialog = filter.SetDialog;
 
-        // Fast path: drawer closed, dialog closed, no active filter indicator.
-        var drawerOpen = ProbeDrawer(profile, frame => FilterProbe.IsRedButton(frame, profile, drawer.ClosePoint));
-        var dialogOpen = ProbeDialog(profile, frame => FilterProbe.IsRedButton(frame, profile, dialog.ClosePoint));
-        var active = ProbeDrawer(profile, frame => FilterProbe.IsFilterButtonActive(frame, profile, drawer.ActiveProbeRect), forceFullFrame: true);
-        if (!drawerOpen && !dialogOpen && !active)
+        // Fast path: drawer closed, dialog closed, no active filter indicator. It is accepted only
+        // after consecutive sane captures agree; a blank or stale frame never proves it.
+        var observed = await ObserveFilterUiAsync("filter.reset.observe", profile, cancellationToken).ConfigureAwait(false);
+        if (observed is null)
+        {
+            Log("Filter reset: the game capture is blank or unreadable; the empty filter state was not verified.");
+            return false;
+        }
+
+        if (observed.Value.Empty)
         {
             return true;
         }
 
-        if (dialogOpen)
+        if (observed.Value.DialogOpen)
         {
             // The dialog covers the drawer; close it first so the drawer controls are visible.
-            _device.Click(dialog.ClosePoint);
-            await _delay(PostClickSettleMs, cancellationToken).ConfigureAwait(false);
-            if (!await WaitUntilAsync(() => ProbeDialog(profile, frame =>
-                    !FilterProbe.IsRedButton(frame, profile, dialog.ClosePoint)), profile, cancellationToken).ConfigureAwait(false))
+            if (!await ClickAndWaitAsync(
+                    "filter.reset.dialog_close",
+                    () => _device.Click(dialog.ClosePoint),
+                    () => ProbeDialogOpen(profile) is false,
+                    profile,
+                    cancellationToken).ConfigureAwait(false))
             {
                 return false;
             }
         }
 
-        if (!drawerOpen)
+        if (!observed.Value.DrawerOpen)
         {
-            if (!await EnsureDrawerOpenAsync(profile, cancellationToken).ConfigureAwait(false))
+            if (!await EnsureDrawerOpenAsync(profile, guardAgentGuides: context == FilterContext.Agent, cancellationToken).ConfigureAwait(false))
             {
                 return false;
             }
         }
 
         var drawerEmpty = false;
-        for (var attempt = 0; attempt < 2 && !drawerEmpty; attempt++)
+        for (var attempt = 0; attempt < 3 && !drawerEmpty; attempt++)
         {
-            _device.Click(drawer.ResetPoint);
-            await _delay(PostClickSettleMs, cancellationToken).ConfigureAwait(false);
-            drawerEmpty = await WaitUntilAsync(() => ProbeDrawer(profile, frame => DrawerShowsEmptyFilter(frame, profile)),
-                profile, cancellationToken).ConfigureAwait(false);
+            drawerEmpty = await ClickAndWaitAsync(
+                "filter.drawer.reset",
+                () => _device.Click(drawer.ResetPoint),
+                () => ProbeDrawerEmpty(profile),
+                profile,
+                cancellationToken).ConfigureAwait(false);
         }
 
         if (!drawerEmpty)
@@ -320,49 +431,221 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
             return false;
         }
 
-        _device.Click(drawer.ClosePoint);
-        await _delay(PostClickSettleMs, cancellationToken).ConfigureAwait(false);
-        if (!await WaitUntilAsync(() => ProbeDrawer(profile, frame =>
-                !FilterProbe.IsRedButton(frame, profile, drawer.ClosePoint)), profile, cancellationToken).ConfigureAwait(false))
+        if (!await ClickAndWaitAsync(
+                "filter.reset.drawer_close",
+                () => _device.Click(drawer.ClosePoint),
+                () => ProbeDrawerOpen(profile) is false,
+                profile,
+                cancellationToken).ConfigureAwait(false))
         {
             return false;
         }
 
-        await _delay((int)Math.Max(PostScrollSettleMs, profile.ListStableTimeoutMs), cancellationToken).ConfigureAwait(false);
         // The funnel/Filter button turns blue when any filter is active; it must be inactive now.
-        return ProbeDrawer(profile, frame => !FilterProbe.IsFilterButtonActive(frame, profile, drawer.ActiveProbeRect), forceFullFrame: true);
+        if (!await WaitUntilAsync("filter.reset.active_verify", () => ProbeFilterActive(profile) is false, profile, cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        // Final proof: two consecutive sane full-frame observations show the empty state.
+        var verified = await ObserveFilterUiAsync("filter.reset.verify_empty", profile, cancellationToken).ConfigureAwait(false);
+        if (verified is not { } final || !final.Empty)
+        {
+            Log("Filter reset: the empty filter state could not be confirmed on stable frames.");
+            return false;
+        }
+
+        return true;
     }
 
-    private async Task<bool> EnsureDrawerOpenAsync(ScanProfile profile, CancellationToken cancellationToken)
+    private async Task<bool> EnsureDrawerOpenAsync(
+        ScanProfile profile,
+        bool guardAgentGuides,
+        CancellationToken cancellationToken)
     {
         var drawer = profile.Filter!.Drawer;
-        if (ProbeDrawer(profile, frame => FilterProbe.IsRedButton(frame, profile, drawer.ClosePoint)))
+        if (ProbeDrawerOpen(profile) is true)
         {
             return true;
         }
 
-        _device.Click(drawer.OpenPoint);
-        await _delay(PostClickSettleMs, cancellationToken).ConfigureAwait(false);
-        return await WaitUntilAsync(() => ProbeDrawer(profile, frame =>
-            FilterProbe.IsRedButton(frame, profile, drawer.ClosePoint)), profile, cancellationToken).ConfigureAwait(false);
+        // The agent Equipment filter button shares its position with the Agent Guides button on
+        // the Equipment overview screen. If Agent Guides is detected, never click that position.
+        if (guardAgentGuides && _device.IsAgentGuidesVisible())
+        {
+            Log("Agent Guides button detected at the agent filter-button position; refusing to click it.");
+            return false;
+        }
+
+        return await ClickAndWaitAsync(
+            "filter.drawer.open",
+            () =>
+            {
+                if (guardAgentGuides && _device.IsAgentGuidesVisible())
+                {
+                    Log("Agent Guides button detected before filter click; click refused.");
+                    return;
+                }
+
+                _device.Click(drawer.OpenPoint);
+            },
+            () => ProbeDrawerOpen(profile) is true,
+            profile,
+            cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<bool> ResetDrawerAsync(ScanProfile profile, CancellationToken cancellationToken)
     {
         var drawer = profile.Filter!.Drawer;
-        _device.Click(drawer.ResetPoint);
-        await _delay(PostClickSettleMs, cancellationToken).ConfigureAwait(false);
-        return await WaitUntilAsync(() => ProbeDrawer(profile, frame => DrawerShowsEmptyFilter(frame, profile)),
-            profile, cancellationToken).ConfigureAwait(false);
+        return await ClickAndWaitAsync(
+            "filter.drawer.reset",
+            () => _device.Click(drawer.ResetPoint),
+            () => ProbeDrawerEmpty(profile),
+            profile,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Selects the requested warehouse partition buttons as one burst, then verifies the whole
+    /// set. Partition buttons are independent toggles with their own observable state: a button
+    /// that is already selected is skipped so it is never toggled off, and only unselected
+    /// buttons are re-clicked on repair attempts (capped by <see cref="MaxSelectionAttempts"/>).
+    /// </summary>
+    private async Task<string?> SelectPartitionsAsync(
+        ScanProfile profile,
+        int[] requestedPartitions,
+        CancellationToken cancellationToken)
+    {
+        if (requestedPartitions.Length == 0)
+        {
+            return null;
+        }
+
+        var drawer = profile.Filter!.Drawer;
+        var targets = requestedPartitions
+            .Select(partition => (Partition: partition, Point: drawer.PartitionPoints[partition - 1]))
+            .ToList();
+
+        for (var attempt = 0; attempt < MaxSelectionAttempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var clicked = 0;
+            foreach (var (_, point) in targets)
+            {
+                if (ProbePartitionSelected(profile, point))
+                {
+                    continue;
+                }
+
+                _device.Click(point);
+                clicked++;
+            }
+
+            if (clicked == 0)
+            {
+                break;
+            }
+
+            if (await WaitUntilAsync(
+                    "filter.partitions.select",
+                    () => targets.All(target => ProbePartitionSelected(profile, target.Point)),
+                    profile,
+                    cancellationToken).ConfigureAwait(false))
+            {
+                break;
+            }
+        }
+
+        foreach (var (partition, point) in targets)
+        {
+            if (!ProbePartitionSelected(profile, point))
+            {
+                return $"Partition {partition} button did not turn selected.";
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Selects all requested tiles visible on the current dialog page as one burst, then verifies
+    /// the whole page and repairs only tiles that are still unmarked. Tiles are toggles, so each
+    /// click (including repairs) is preceded by an immediate "still unmarked" probe; a tile that
+    /// already shows its check mark is never clicked again. Attempts are capped by
+    /// <see cref="MaxSelectionAttempts"/>.
+    /// </summary>
+    private async Task<string?> SelectSetTilesAsync(
+        ScanProfile profile,
+        IReadOnlyList<VisibleTile> targets,
+        HashSet<string> remaining,
+        CancellationToken cancellationToken)
+    {
+        var dialog = profile.Filter!.SetDialog;
+
+        for (var attempt = 0; attempt < MaxSelectionAttempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var clicked = 0;
+            foreach (var tile in targets)
+            {
+                if (ProbeTileMarked(profile, tile.TopLeft))
+                {
+                    continue;
+                }
+
+                var center = new[]
+                {
+                    tile.TopLeft[0] + (dialog.CellWidth / 2),
+                    tile.TopLeft[1] + (dialog.CellHeight / 2)
+                };
+                _device.Click(center);
+                clicked++;
+            }
+
+            if (clicked == 0)
+            {
+                break;
+            }
+
+            if (await WaitUntilAsync(
+                    "filter.sets.select",
+                    () => targets.All(tile => ProbeTileMarked(profile, tile.TopLeft)),
+                    profile,
+                    cancellationToken).ConfigureAwait(false))
+            {
+                break;
+            }
+        }
+
+        foreach (var tile in targets)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!ProbeTileMarked(profile, tile.TopLeft))
+            {
+                return $"Set '{tile.SetKey}' tile did not show the selected check mark.";
+            }
+
+            Log($"Filter set selected: {tile.SetKey}.");
+            if (tile.SetKey is not null)
+            {
+                remaining.Remove(tile.SetKey);
+            }
+        }
+
+        // The next click or wheel must not land while the selection animation is still running.
+        await WaitForGridStableAsync("filter.sets.settle", profile, cancellationToken).ConfigureAwait(false);
+        return null;
     }
 
     private async Task<bool> ResetDialogAsync(ScanProfile profile, CancellationToken cancellationToken)
     {
         var dialog = profile.Filter!.SetDialog;
-        _device.Click(dialog.ResetPoint);
-        await _delay(PostClickSettleMs, cancellationToken).ConfigureAwait(false);
-        return await WaitUntilAsync(() => ProbeDialog(profile, frame => DialogShowsEmptySelection(frame, profile)),
-            profile, cancellationToken).ConfigureAwait(false);
+        return await ClickAndWaitAsync(
+            "filter.dialog.reset",
+            () => _device.Click(dialog.ResetPoint),
+            () => ProbeDialogEmpty(profile),
+            profile,
+            cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<string?> SelectSetsAsync(
@@ -393,31 +676,16 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
                 : string.Join(", ", tiles.Select(tile => tile.SetKey ?? $"?{tile.RawText}"));
             Log($"Filter Sets dialog page {page}: {pageNames}");
 
-            foreach (var tile in tiles)
+            var pageTargets = tiles
+                .Where(tile => tile.SetKey is not null && remaining.Contains(tile.SetKey))
+                .ToList();
+            if (pageTargets.Count > 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (tile.SetKey is null || !remaining.Contains(tile.SetKey))
+                var selectError = await SelectSetTilesAsync(profile, pageTargets, remaining, cancellationToken).ConfigureAwait(false);
+                if (selectError is not null)
                 {
-                    continue;
+                    return selectError;
                 }
-
-                var center = new[]
-                {
-                    tile.TopLeft[0] + (dialog.CellWidth / 2),
-                    tile.TopLeft[1] + (dialog.CellHeight / 2)
-                };
-                _device.Click(center);
-                await _delay(TileClickSettleMs, cancellationToken).ConfigureAwait(false);
-                if (!await WaitUntilAsync(() => ProbeDialog(profile, frame => IsTileMarked(frame, profile, tile.TopLeft)),
-                        profile, cancellationToken).ConfigureAwait(false))
-                {
-                    return $"Set '{tile.SetKey}' tile did not show the selected check mark.";
-                }
-
-                // Let the game process the selection before the next tile click.
-                await _delay(TileClickSettleMs, cancellationToken).ConfigureAwait(false);
-                Log($"Filter set selected: {tile.SetKey}.");
-                remaining.Remove(tile.SetKey);
             }
 
             if (remaining.Count == 0)
@@ -451,9 +719,10 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
     }
 
     /// <summary>
-    /// Sends wheel notches over the set tile grid, waits until the grid pixels settle, then
-    /// reports whether the settled grid differs from <paramref name="before"/>. A wheel at the
-    /// list bottom can bounce and return to the same content: that reports false.
+    /// Sends a wheel notch, waits for the grid to start moving, sends the remaining notches of the
+    /// burst, then waits until the grid pixels settle. Reports whether the settled grid differs
+    /// from <paramref name="before"/>. A wheel at the list bottom can bounce and return to the same
+    /// content: that reports false. No motion at all reports false as well.
     /// </summary>
     private async Task<bool> ScrollDialogAndWaitAsync(
         ScanProfile profile,
@@ -465,34 +734,94 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
     {
         var delta = up ? -profile.ScrollWheelDelta : profile.ScrollWheelDelta;
         var count = Math.Max(1, notches);
-        for (var notch = 0; notch < count; notch++)
+        var timeout = Math.Max(DialogScrollTimeoutMs, profile.WheelDelayMs);
+
+        _device.Wheel(gridCenter, delta);
+        var started = await WaitForGridChangeAsync("filter.dialog.scroll_start", profile, before, timeout, cancellationToken).ConfigureAwait(false);
+        if (started is null)
         {
-            _device.Wheel(gridCenter, delta);
-            await _delay(120, cancellationToken).ConfigureAwait(false);
+            return false;
         }
 
-        // Give the game time to start the scroll animation before polling for a stable frame.
-        await _delay(80, cancellationToken).ConfigureAwait(false);
-        var timeout = Math.Max(DialogScrollTimeoutMs, profile.WheelDelayMs);
-        var waited = 0;
-        var previous = CaptureGridSignature(profile);
-        while (waited <= timeout)
+        for (var notch = 1; notch < count; notch++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await _delay(DialogScrollPollMs, cancellationToken).ConfigureAwait(false);
-            waited += DialogScrollPollMs;
+            _device.Wheel(gridCenter, delta);
+        }
+
+        // Wait for the burst's own motion to show up before looking for the settled frame;
+        // otherwise a fast poll could see two equal frames before the remaining notches land.
+        var burst = count > 1
+            ? await WaitForGridChangeAsync("filter.dialog.scroll_burst", profile, started, timeout, cancellationToken).ConfigureAwait(false)
+            : null;
+        // Still animating at the timeout: use the last observed frame.
+        var settled = await WaitForGridStableAsync("filter.dialog.scroll_settle", profile, cancellationToken, timeout, burst ?? started).ConfigureAwait(false);
+        return GridSignaturesDiffer(before, settled);
+    }
+
+    private async Task<int[]?> WaitForGridChangeAsync(
+        string action,
+        ScanProfile profile,
+        int[] baseline,
+        int timeoutMs,
+        CancellationToken cancellationToken)
+    {
+        var waited = 0;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (waited <= timeoutMs)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            polls++;
+            var current = CaptureGridSignature(profile);
+            if (GridSignaturesDiffer(baseline, current))
+            {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: false);
+                return current;
+            }
+
+            await _delay(PollMs, cancellationToken).ConfigureAwait(false);
+            waited += PollMs;
+        }
+
+        RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: true);
+        return null;
+    }
+
+    /// <summary>
+    /// Polls the dialog grid signature until it stops changing (two equal consecutive captures)
+    /// or <paramref name="timeoutMs"/> elapses, and returns the last observed signature.
+    /// </summary>
+    private async Task<int[]> WaitForGridStableAsync(
+        string action,
+        ScanProfile profile,
+        CancellationToken cancellationToken,
+        int? timeoutMs = null,
+        int[]? initial = null)
+    {
+        var timeout = timeoutMs ?? ActionTimeoutMs(profile);
+        var previous = initial ?? CaptureGridSignature(profile);
+        var waited = 0;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (waited < timeout)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await _delay(PollMs, cancellationToken).ConfigureAwait(false);
+            waited += PollMs;
+            polls++;
             var current = CaptureGridSignature(profile);
             if (!GridSignaturesDiffer(previous, current))
             {
-                // Two equal frames in a row: the scroll animation settled.
-                return GridSignaturesDiffer(before, current);
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: false);
+                return current;
             }
 
             previous = current;
         }
 
-        // Still animating at the timeout: use the last frame.
-        return GridSignaturesDiffer(before, previous);
+        RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: true);
+        return previous;
     }
 
     /// <summary>Luminance samples over the set tile grid, used to detect dialog scroll motion.</summary>
@@ -501,18 +830,16 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
         const int columns = 16;
         const int rows = 16;
         var dialog = profile.Filter!.SetDialog;
-        using var frame = _device.Capture();
-        var rect = FilterProbe.ScaleRect(
-            profile,
-            frame.Size,
-            Rectangle.FromLTRB(dialog.GridRect[0], dialog.GridRect[1], dialog.GridRect[2], dialog.GridRect[3]));
+        using var frame = _device.CaptureRegion(dialog.GridRect);
+        var width = frame.Width;
+        var height = frame.Height;
         var signature = new int[columns * rows];
         for (var row = 0; row < rows; row++)
         {
-            var y = rect.Top + (((row * 2) + 1) * rect.Height) / (rows * 2);
+            var y = (((row * 2) + 1) * height) / (rows * 2);
             for (var column = 0; column < columns; column++)
             {
-                var x = rect.Left + (((column * 2) + 1) * rect.Width) / (columns * 2);
+                var x = (((column * 2) + 1) * width) / (columns * 2);
                 var pixel = frame.GetPixel(x, y);
                 signature[(row * columns) + column] = ((pixel.R * 299) + (pixel.G * 587) + (pixel.B * 114)) / 1000;
             }
@@ -544,34 +871,64 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
     {
         var drawer = profile.Filter!.Drawer;
         var rowRect = drawer.SetSelectedRowsRect;
-        var remaining = new HashSet<string>(requestedSets, StringComparer.OrdinalIgnoreCase);
+        var rowHeight = Math.Max(1, rowRect[3] - rowRect[1]);
+        var rects = new int[requestedSets.Length][];
+        var regions = new List<Rectangle>(requestedSets.Length);
         for (var index = 0; index < requestedSets.Length; index++)
         {
             var top = rowRect[1] + (index * drawer.SelectedRowPitch);
-            var rect = new[] { rowRect[0], top, rowRect[2], top + Math.Max(1, rowRect[3] - rowRect[1]) };
-            using var frame = _device.Capture();
-            var blue = FilterProbe.BlueFraction(frame, profile, rect);
-            if (blue < FilterProbe.SelectedRowMinimumBlueFraction)
+            rects[index] = [rowRect[0], top, rowRect[2], top + rowHeight];
+            regions.Add(new Rectangle(rects[index][0], rects[index][1], rects[index][2] - rects[index][0], rowHeight));
+        }
+
+        // One capture and one recognition call for all requested rows per poll.
+        using var frame = _device.Capture();
+        if (!ProbeFrame.Full(frame, profile).HasContent())
+        {
+            return "The captured frame is blank; selected set rows cannot be verified.";
+        }
+
+        var blue = new double[rects.Length];
+        for (var index = 0; index < rects.Length; index++)
+        {
+            blue[index] = FilterProbe.BlueFraction(frame, profile, rects[index]);
+        }
+
+        var texts = _device.Recognize(frame, regions);
+        var remaining = new HashSet<string>(requestedSets, StringComparer.OrdinalIgnoreCase);
+        string? error = null;
+        for (var index = 0; index < requestedSets.Length; index++)
+        {
+            if (blue[index] < FilterProbe.SelectedRowMinimumBlueFraction)
             {
-                return $"Selected set row {index + 1} is not shown in the filter drawer.";
+                error ??= $"Selected set row {index + 1} is not shown in the filter drawer.";
+                continue;
             }
 
-            var text = string.Join(" ", _device.Recognize(frame, new[] { new Rectangle(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]) }));
+            var text = index < texts.Count ? texts[index] : string.Empty;
             var key = DriveDiscFilterMatcher.MatchSetName(_catalogs, text);
             if (key is null)
             {
-                return $"Selected set row {index + 1} could not be identified (OCR '{text}').";
+                error ??= $"Selected set row {index + 1} could not be identified (OCR '{text}').";
+                continue;
             }
 
             if (!remaining.Remove(key))
             {
-                return $"Selected set row {index + 1} shows unexpected or duplicate set {key}.";
+                error ??= $"Selected set row {index + 1} shows unexpected or duplicate set {key}.";
             }
         }
 
-        return remaining.Count == 0
-            ? null
-            : $"Filter drawer is missing selected set(s): {string.Join(", ", remaining)}.";
+        if (error is null && remaining.Count == 0)
+        {
+            return null;
+        }
+
+        error ??= $"Filter drawer is missing selected set(s): {string.Join(", ", remaining)}.";
+        var blueText = string.Join(", ", blue.Select(fraction => fraction.ToString("F2", CultureInfo.InvariantCulture)));
+        var ocrText = string.Join(" | ", texts.Select(text => string.IsNullOrWhiteSpace(text) ? "(empty)" : text));
+        Log($"Selected-set row verification failed: {error} blue=[{blueText}] ocr=[{ocrText}].");
+        return error;
     }
 
     private IReadOnlyList<VisibleTile> ReadVisibleTiles(ScanProfile profile)
@@ -603,9 +960,22 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
         return tiles;
     }
 
-    private bool DrawerShowsEmptyFilter(Bitmap frame, ScanProfile profile)
+    private bool ProbeDrawerEmpty(ScanProfile profile)
     {
         var drawer = profile.Filter!.Drawer;
+        int[]? region = HasArea(drawer.SetSelectedRowsRect) ? drawer.SetSelectedRowsRect : null;
+        foreach (var point in drawer.PartitionPoints)
+        {
+            var rect = FilterProbe.RectAround(point, FilterProbe.SelectedButtonHalfWidth, FilterProbe.SelectedButtonHalfHeight);
+            region = region is null ? rect : UnionRects(region, rect);
+        }
+
+        using var frame = _device.CaptureRegion(region ?? drawer.SetSelectedRowsRect);
+        if (!frame.HasContent())
+        {
+            return false;
+        }
+
         foreach (var point in drawer.PartitionPoints)
         {
             if (FilterProbe.IsButtonSelected(frame, profile, point))
@@ -618,15 +988,36 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
             < FilterProbe.SelectedRowMinimumBlueFraction;
     }
 
-    private bool DialogShowsEmptySelection(Bitmap frame, ScanProfile profile)
+    private bool ProbeDialogEmpty(ScanProfile profile)
     {
         var dialog = profile.Filter!.SetDialog;
+        int[]? region = null;
         for (var row = 0; row < dialog.VisibleRows; row++)
         {
             for (var column = 0; column < dialog.Columns; column++)
             {
-                var tile = CellTopLeft(dialog, row, column);
-                if (IsTileMarked(frame, profile, tile))
+                var rect = TileRect(CellTopLeft(dialog, row, column), dialog.SelectedMarkRectOffset);
+                region = region is null ? rect : UnionRects(region, rect);
+            }
+        }
+
+        if (region is null)
+        {
+            return true;
+        }
+
+        using var frame = _device.CaptureRegion(region);
+        if (!frame.HasContent())
+        {
+            return false;
+        }
+
+        for (var row = 0; row < dialog.VisibleRows; row++)
+        {
+            for (var column = 0; column < dialog.Columns; column++)
+            {
+                var rect = TileRect(CellTopLeft(dialog, row, column), dialog.SelectedMarkRectOffset);
+                if (FilterProbe.IsSetMarkSelected(frame, profile, rect))
                 {
                     return false;
                 }
@@ -636,10 +1027,30 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
         return true;
     }
 
-    private bool IsTileMarked(Bitmap frame, ScanProfile profile, int[] tileTopLeft)
+    private static bool HasArea(int[] rect)
     {
-        var dialog = profile.Filter!.SetDialog;
-        return FilterProbe.IsSetMarkSelected(frame, profile, TileRect(tileTopLeft, dialog.SelectedMarkRectOffset));
+        return rect.Length >= 4 && rect[2] > rect[0] && rect[3] > rect[1];
+    }
+
+    private static int[] UnionRects(int[] first, int[] second)
+    {
+        if (!HasArea(second))
+        {
+            return first;
+        }
+
+        if (!HasArea(first))
+        {
+            return second;
+        }
+
+        return
+        [
+            Math.Min(Math.Min(first[0], first[2]), Math.Min(second[0], second[2])),
+            Math.Min(Math.Min(first[1], first[3]), Math.Min(second[1], second[3])),
+            Math.Max(Math.Max(first[0], first[2]), Math.Max(second[0], second[2])),
+            Math.Max(Math.Max(first[1], first[3]), Math.Max(second[1], second[3]))
+        ];
     }
 
     private static int[] CellTopLeft(FilterSetDialogLayout dialog, int row, int column)
@@ -662,33 +1073,150 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
         ];
     }
 
-    private bool ProbeDrawer(ScanProfile profile, Func<Bitmap, bool> probe, bool forceFullFrame = false)
+    private bool? ProbeDrawerOpen(ScanProfile profile)
     {
-        using var frame = _device.Capture();
-        return probe(frame);
+        return ProbeRedButton(profile, profile.Filter!.Drawer.ClosePoint);
     }
 
-    private bool ProbeDialog(ScanProfile profile, Func<Bitmap, bool> probe)
+    private bool? ProbeDialogOpen(ScanProfile profile)
     {
-        using var frame = _device.Capture();
-        return probe(frame);
+        return ProbeRedButton(profile, profile.Filter!.SetDialog.ClosePoint);
     }
 
-    private async Task<bool> WaitUntilAsync(Func<bool> predicate, ScanProfile profile, CancellationToken cancellationToken)
+    /// <summary>
+    /// Probes the red close button. Returns null when the captured region has no content, so a
+    /// blank frame never counts as either "open" or "closed".
+    /// </summary>
+    private bool? ProbeRedButton(ScanProfile profile, int[] point)
     {
-        var timeout = Math.Max(DialogTimeoutMs, Math.Max(DrawerTimeoutMs, profile.LoadTimeoutMs * 2));
-        for (var waited = 0; waited <= timeout; waited += PollMs)
+        var rect = FilterProbe.RectAround(point, FilterProbe.CloseButtonHalfWidth, FilterProbe.CloseButtonHalfHeight);
+        using var frame = _device.CaptureRegion(rect);
+        if (!frame.HasContent())
+        {
+            return null;
+        }
+
+        return FilterProbe.IsRedButton(frame, profile, point);
+    }
+
+    private bool? ProbeFilterActive(ScanProfile profile)
+    {
+        var rect = profile.Filter!.Drawer.ActiveProbeRect;
+        using var frame = _device.CaptureRegion(rect);
+        if (!frame.HasContent())
+        {
+            return null;
+        }
+
+        return FilterProbe.IsFilterButtonActive(frame, profile, rect);
+    }
+
+    private bool ProbePartitionSelected(ScanProfile profile, int[] point)
+    {
+        var rect = FilterProbe.RectAround(point, FilterProbe.SelectedButtonHalfWidth, FilterProbe.SelectedButtonHalfHeight);
+        using var frame = _device.CaptureRegion(rect);
+        if (!frame.HasContent())
+        {
+            return false;
+        }
+
+        return FilterProbe.IsButtonSelected(frame, profile, point);
+    }
+
+    private bool ProbeTileMarked(ScanProfile profile, int[] tileTopLeft)
+    {
+        var rect = TileRect(tileTopLeft, profile.Filter!.SetDialog.SelectedMarkRectOffset);
+        using var frame = _device.CaptureRegion(rect);
+        if (!frame.HasContent())
+        {
+            return false;
+        }
+
+        return FilterProbe.IsSetMarkSelected(frame, profile, rect);
+    }
+
+    /// <summary>
+    /// Clicks and immediately polls <paramref name="predicate"/> until it has matched
+    /// <see cref="StableProbes"/> consecutive probes or the response timeout elapses. If the click
+    /// was dropped (the state did not change), the click is re-sent up to
+    /// <see cref="MaxClickAttempts"/> times. There is no leading settle sleep: the wait ends as
+    /// soon as the UI reaches and holds the expected state.
+    /// </summary>
+    private async Task<bool> ClickAndWaitAsync(
+        string action,
+        Action click,
+        Func<bool> predicate,
+        ScanProfile profile,
+        CancellationToken cancellationToken)
+    {
+        var responseTimeout = Math.Min(ActionTimeoutMs(profile), ClickResponseTimeoutMs);
+        for (var attempt = 1; attempt <= MaxClickAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (predicate())
+            click();
+            if (await WaitUntilAsync(action, predicate, profile, cancellationToken, responseTimeout).ConfigureAwait(false))
             {
                 return true;
             }
 
-            await _delay(PollMs, cancellationToken).ConfigureAwait(false);
+            if (attempt < MaxClickAttempts)
+            {
+                Log($"Filter action {action}: state change was not observed within {responseTimeout} ms; retrying the click.");
+            }
         }
 
-        return predicate();
+        return false;
+    }
+
+    private async Task<bool> WaitUntilAsync(
+        string action,
+        Func<bool> predicate,
+        ScanProfile profile,
+        CancellationToken cancellationToken,
+        int? timeoutMs = null)
+    {
+        var timeout = timeoutMs ?? ActionTimeoutMs(profile);
+        var waited = 0;
+        var stable = 0;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            polls++;
+            if (predicate())
+            {
+                stable++;
+                if (stable >= StableProbes)
+                {
+                    RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: false);
+                    return true;
+                }
+            }
+            else
+            {
+                stable = 0;
+            }
+
+            if (waited >= timeout)
+            {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: true);
+                return false;
+            }
+
+            await _delay(PollMs, cancellationToken).ConfigureAwait(false);
+            waited += PollMs;
+        }
+    }
+
+    private void RecordWait(string action, long elapsedMs, int polls, bool timedOut)
+    {
+        _telemetry?.Record(action, elapsedMs, polls, timedOut);
+    }
+
+    private static int ActionTimeoutMs(ScanProfile profile)
+    {
+        return Math.Max(DialogTimeoutMs, Math.Max(DrawerTimeoutMs, profile.LoadTimeoutMs * 2));
     }
 
     private ScanProfile? ProfileFor(FilterContext context)
@@ -749,6 +1277,12 @@ public sealed class DriveDiscFilterController : IDriveDiscFilterController
             return Array.Empty<int>();
         }
 
+        // Selecting all 6 partition buttons matches every disc, same as selecting none.
+        if (result.Count >= 6)
+        {
+            return Array.Empty<int>();
+        }
+
         return result.ToArray();
     }
 
@@ -796,9 +1330,74 @@ public sealed class GameFilterDevice : IFilterDevice
 
     public Bitmap Capture() => _window.Capture(_window.ClientScreenRect);
 
+    public ProbeFrame CaptureRegion(int[] standardRect)
+    {
+        var client = _window.ClientScreenRect;
+        var clientSize = client.Size;
+        var standard = new Rectangle(0, 0, _profile.StandardScreen[0], _profile.StandardScreen[1]);
+        var bounds = standardRect.Length >= 4
+            ? Rectangle.FromLTRB(
+                Math.Min(standardRect[0], standardRect[2]),
+                Math.Min(standardRect[1], standardRect[3]),
+                Math.Max(standardRect[0], standardRect[2]),
+                Math.Max(standardRect[1], standardRect[3]))
+            : standard;
+        bounds = Rectangle.Intersect(bounds, standard);
+        if (bounds.Width <= 0 || bounds.Height <= 0)
+        {
+            bounds = new Rectangle(0, 0, 1, 1);
+        }
+
+        var relative = FilterProbe.ScaleRect(_profile, clientSize, bounds);
+        var screenRect = new Rectangle(client.Left + relative.Left, client.Top + relative.Top, relative.Width, relative.Height);
+        var bitmap = _window.Capture(screenRect);
+        return new ProbeFrame(bitmap, relative, clientSize, _profile.StandardScreen);
+    }
+
     public void Click(int[] standardPoint)
     {
+        if (_profile.Rectangles.TryGetValue("agentGuidesButton", out var coords)
+            && coords.Length >= 4
+            && standardPoint.Length >= 2
+            && standardPoint[0] >= coords[0] && standardPoint[0] <= coords[2]
+            && standardPoint[1] >= coords[1] && standardPoint[1] <= coords[3]
+            && IsAgentGuidesVisible())
+        {
+            throw new InvalidOperationException(
+                $"Agent Guides button detected at ({standardPoint[0]},{standardPoint[1]}); refusing to click it.");
+        }
+
         _window.LeftClick(ToScreenPoint(standardPoint), Math.Max(0, _profile.ClickDelayMs));
+    }
+
+    public bool IsAgentGuidesVisible()
+    {
+        if (!_profile.Rectangles.TryGetValue("agentGuidesButton", out var coords) || coords.Length < 4)
+        {
+            return false;
+        }
+
+        using var frame = Capture();
+        if (!ProbeFrame.Full(frame, _profile).HasContent())
+        {
+            // A blank capture cannot prove Agent Guides is absent; fail closed.
+            return true;
+        }
+
+        var rect = new Rectangle(coords[0], coords[1], coords[2] - coords[0], coords[3] - coords[1]);
+        var pixelRect = FilterProbe.ScaleRect(_profile, frame.Size, rect);
+        var results = _recognizer.Recognize(frame, new[] { pixelRect });
+        var normalized = new string(
+            string.Concat(results.Select(result => result.Text ?? string.Empty))
+                .Where(char.IsLetter)
+                .ToArray()).ToLowerInvariant();
+        if (normalized.Contains("agent")
+            && (normalized.Contains("guid") || normalized.Contains("guld")))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     public void Wheel(int[] standardPoint, int delta)

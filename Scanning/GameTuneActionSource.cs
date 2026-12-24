@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using ZZZManager.Calibration;
 using ZZZManager.Core;
@@ -16,9 +17,21 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
     private const int MaxDialogPages = 14;
     private const double SelectedBlueThreshold = 0.30;
 
-    // After the Tuning Results screen appears, the in-game result animation keeps Return and
-    // Tune Again inactive for about 2 seconds; clicks sent earlier are ignored.
-    private const int ResultsButtonsEnableDelayMs = 2400;
+    private const int PollMs = 150;
+    private const int ScreenChangeTimeoutMs = 4000;
+    private const int PartitionChangeTimeoutMs = 2000;
+    private const int StatToggleTimeoutMs = 1500;
+    private const int TrackLabelTimeoutMs = 2500;
+    private const int GridScrollTimeoutMs = 800;
+
+    /// <summary>Safety bound for the results buttons to accept a click (animation is ~2 s).</summary>
+    private const int ResultsReadyTimeoutMs = 6000;
+
+    /// <summary>How long an accepted results-button click has to leave the results screen.</summary>
+    private const int ResultsClickResponseMs = 1200;
+
+    private const int ReturnLeaveTimeoutMs = 5000;
+    private const int MaxLearnedResultsReadyMs = 6000;
 
     private sealed record VisibleTile(int Row, int Column, int[] TopLeft, string? SetKey, string RawText);
 
@@ -27,6 +40,7 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
     private readonly ScanOptions _options;
     private readonly GameCatalogs _catalogs;
     private readonly Action<string>? _log;
+    private readonly WaitTelemetry? _telemetry;
     private readonly object _gate = new();
     private GameWindow? _window;
     private PaddleOcrRecognizer? _recognizer;
@@ -35,11 +49,24 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
     private GameScreenNavigator? _navigator;
     private bool _disposed;
 
-    public GameTuneActionSource(ScanOptions options, GameCatalogs catalogs, Action<string>? log = null)
+    // The results animation keeps Return / Tune Again inactive for ~2 s and clicks during that
+    // time are ignored by the game. There is no calibrated visual probe for the enabled state, so
+    // an accepted click is observed by the screen leaving the results; the observed latency from
+    // results detection to the accepted click is kept as a learned minimum for the next results
+    // screen. Acceptance is still decided only by observed screen state, never by the latency.
+    private long _resultsDetectedAt;
+    private long _learnedResultsReadyDelayMs;
+
+    public GameTuneActionSource(
+        ScanOptions options,
+        GameCatalogs catalogs,
+        Action<string>? log = null,
+        WaitTelemetry? telemetry = null)
     {
         _options = options;
         _catalogs = catalogs;
         _log = log;
+        _telemetry = telemetry;
     }
 
     public async Task<TuneScreenKind> DetectScreenAsync(CancellationToken cancellationToken)
@@ -134,25 +161,30 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
                     return TuneStepResult.Success();
                 case TuneScreenKind.TuneResults:
                     Log("tune: leaving Tuning Results (Return)");
-                    var leave = await ClickReturnButtonAsync(cancellationToken).ConfigureAwait(false);
+                    var candidate = await FindReturnButtonCandidateAsync(cancellationToken).ConfigureAwait(false);
+                    if (candidate is null)
+                    {
+                        return TuneStepResult.UiError("Return button was not found on the Tuning Results screen.");
+                    }
+
+                    var leave = await ClickResultsButtonUntilDepartedAsync(candidate, "Return", cancellationToken).ConfigureAwait(false);
                     if (!leave.Ok)
                     {
                         return leave;
                     }
 
-                    await DelayAsync(750, cancellationToken).ConfigureAwait(false);
                     unknownReads = 0;
                     break;
                 case TuneScreenKind.TuneAnimation:
                     Log("tune: clicking Skip on the tuning animation");
                     await ClickRectCenterAsync(tune.Results.SkipRect, cancellationToken).ConfigureAwait(false);
-                    await DelayAsync(500, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                     unknownReads = 0;
                     break;
                 case TuneScreenKind.StatsSelection:
                     Log("tune: leaving Stats Selection (Cancel)");
                     await ClickPointAsync(tune.Stats.CancelPoint, cancellationToken).ConfigureAwait(false);
-                    await DelayAsync(600, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                     unknownReads = 0;
                     break;
                 case TuneScreenKind.TuneConfirm:
@@ -163,49 +195,49 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
 
                     Log("tune: leaving the main stat confirmation prompt (Cancel)");
                     await ClickRectCenterAsync(tune.Confirm.CancelButtonRect, cancellationToken).ConfigureAwait(false);
-                    await DelayAsync(650, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                     unknownReads = 0;
                     break;
                 case TuneScreenKind.TrackSettings:
                     Log("tune: closing Track Settings");
                     await ClickPointAsync(tune.TrackDialog.ClosePoint, cancellationToken).ConfigureAwait(false);
-                    await DelayAsync(600, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                     unknownReads = 0;
                     break;
                 case TuneScreenKind.SlotList:
                     Log("tune: clicking Drive Disc Customization on the equipment slot list");
                     await ClickPointAsync(tune.CustomizationButton, cancellationToken).ConfigureAwait(false);
-                    await DelayAsync(800, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                     unknownReads = 0;
                     break;
                 case TuneScreenKind.EquipmentOverview:
                     Log("tune: opening the slot list from the Equipment overview");
                     await ClickProfilePointAsync(profile, "discSlot1", cancellationToken).ConfigureAwait(false);
-                    await DelayAsync(800, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                     unknownReads = 0;
                     break;
                 case TuneScreenKind.AgentDetails:
                     Log("tune: clicking the Equipment tab");
                     await ClickProfilePointAsync(profile, "equipmentTab", cancellationToken).ConfigureAwait(false);
-                    await DelayAsync(900, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                     unknownReads = 0;
                     break;
                 case TuneScreenKind.CharacterMenu:
                     Log("tune: clicking Base on the character menu");
                     await ClickProfilePointAsync(profile, "characterMenuBaseButton", cancellationToken).ConfigureAwait(false);
-                    await DelayAsync(800, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                     unknownReads = 0;
                     break;
                 case TuneScreenKind.InGame:
                     Log("tune: pressing C to open the character screen");
                     _window!.PressKey('C');
-                    await DelayAsync(800, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                     unknownReads = 0;
                     break;
                 case TuneScreenKind.Storage:
                     Log("tune: leaving Drive Disc storage (ESC)");
                     _window!.PressEscape();
-                    await DelayAsync(600, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                     unknownReads = 0;
                     break;
                 default:
@@ -216,7 +248,7 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
                             "current screen was not recognized (open the game and retry; no input was sent).");
                     }
 
-                    await DelayAsync(400, cancellationToken).ConfigureAwait(false);
+                    await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
                     break;
             }
         }
@@ -251,7 +283,7 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
         {
             for (var attempt = 0; attempt < 2; attempt++)
             {
-                var text = await ReadPartitionTextAsync(cancellationToken).ConfigureAwait(false);
+                var text = await ReadPartitionDescriptionOnceAsync(cancellationToken).ConfigureAwait(false);
                 if (TuneUiText.IsRandomPartition(text))
                 {
                     Log("tune: random partition is already selected");
@@ -266,8 +298,7 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
                 // Clicking a selected slot clears it back to random; clicking an unselected slot
                 // selects it, so two clicks on slot 1 always land on the random partition.
                 await ClickPointAsync(tune.SlotPoints[0], cancellationToken).ConfigureAwait(false);
-                await DelayAsync(450, cancellationToken).ConfigureAwait(false);
-                text = await ReadPartitionTextAsync(cancellationToken).ConfigureAwait(false);
+                text = await WaitForPartitionDescriptionChangeAsync(text, cancellationToken).ConfigureAwait(false);
                 if (TuneUiText.IsRandomPartition(text))
                 {
                     Log("tune: random partition selected");
@@ -275,8 +306,7 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
                 }
 
                 await ClickPointAsync(tune.SlotPoints[0], cancellationToken).ConfigureAwait(false);
-                await DelayAsync(450, cancellationToken).ConfigureAwait(false);
-                text = await ReadPartitionTextAsync(cancellationToken).ConfigureAwait(false);
+                text = await WaitForPartitionDescriptionChangeAsync(text, cancellationToken).ConfigureAwait(false);
                 if (TuneUiText.IsRandomPartition(text))
                 {
                     Log("tune: random partition selected");
@@ -293,17 +323,23 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
         }
 
         var point = tune.SlotPoints[slotNumber - 1];
+        var before = await ReadPartitionDescriptionOnceAsync(cancellationToken).ConfigureAwait(false);
         for (var attempt = 0; attempt < 2; attempt++)
         {
             await ClickPointAsync(point, cancellationToken).ConfigureAwait(false);
-            await DelayAsync(450, cancellationToken).ConfigureAwait(false);
-            var text = await ReadPartitionTextAsync(cancellationToken).ConfigureAwait(false);
+            var text = await WaitForPartitionDescriptionChangeAsync(before, cancellationToken).ConfigureAwait(false);
+            if (string.Equals(text, before, StringComparison.Ordinal) && TuneUiText.IsRandomPartition(before))
+            {
+                // The click was dropped while the random partition was shown: retry in the next attempt.
+                before = text;
+                continue;
+            }
+
             if (TuneUiText.IsRandomPartition(text))
             {
                 // The slot was already selected and the click deselected it: click again.
                 await ClickPointAsync(point, cancellationToken).ConfigureAwait(false);
-                await DelayAsync(450, cancellationToken).ConfigureAwait(false);
-                text = await ReadPartitionTextAsync(cancellationToken).ConfigureAwait(false);
+                text = await WaitForPartitionDescriptionChangeAsync(text, cancellationToken).ConfigureAwait(false);
             }
 
             if (string.IsNullOrWhiteSpace(text) || !TuneUiText.LooksLikePartitionDescription(text))
@@ -316,6 +352,8 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
                 Log($"tune: partition {slotNumber} selected (screen text: '{text}')");
                 return TuneStepResult.Success();
             }
+
+            before = text;
         }
 
         return TuneStepResult.UiError($"partition {slotNumber} selection could not be verified (the screen still shows random).");
@@ -328,7 +366,6 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
         var tune = Tune;
         var dialog = tune.TrackDialog;
         await ClickRectCenterAsync(tune.TrackSettingsButton, cancellationToken).ConfigureAwait(false);
-        await DelayAsync(650, cancellationToken).ConfigureAwait(false);
         if (!await WaitForScreenKindAsync(TuneScreenKind.TrackSettings, 2500, cancellationToken).ConfigureAwait(false))
         {
             var kind = await DetectScreenAsync(cancellationToken).ConfigureAwait(false);
@@ -357,9 +394,10 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
                     tile.TopLeft[0] + (dialog.CellWidth / 2),
                     tile.TopLeft[1] + (dialog.CellHeight / 2),
                 };
+                var previousLabel = await OcrRegionAsync(dialog.ConfirmRect, 1, cancellationToken).ConfigureAwait(false);
                 await ClickPointAsync(center, cancellationToken).ConfigureAwait(false);
-                await DelayAsync(700, cancellationToken).ConfigureAwait(false);
-                var buttonText = await OcrRegionAsync(dialog.ConfirmRect, 2, cancellationToken).ConfigureAwait(false);
+                var buttonText = await WaitForTrackDialogButtonLabelChangeAsync(
+                    dialog.ConfirmRect, previousLabel, cancellationToken).ConfigureAwait(false);
                 var button = TuneUiText.ParseTrackDialogButton(buttonText);
                 if (button == TrackDialogButton.Unknown)
                 {
@@ -372,14 +410,13 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
                 for (var confirmAttempt = 0; confirmAttempt < 2 && !closed; confirmAttempt++)
                 {
                     await ClickRectCenterAsync(dialog.ConfirmRect, cancellationToken).ConfigureAwait(false);
-                    await DelayAsync(800, cancellationToken).ConfigureAwait(false);
-                    closed = await WaitForScreenKindAsync(TuneScreenKind.CustomizationMain, 2500, cancellationToken).ConfigureAwait(false);
+                    var afterConfirm = await WaitForScreenChangeAsync(TuneScreenKind.TrackSettings, 3000, cancellationToken).ConfigureAwait(false);
+                    closed = afterConfirm == TuneScreenKind.CustomizationMain;
                     if (!closed)
                     {
-                        var stillKind = await DetectScreenAsync(cancellationToken).ConfigureAwait(false);
-                        if (stillKind != TuneScreenKind.TrackSettings)
+                        if (afterConfirm != TuneScreenKind.TrackSettings)
                         {
-                            return TuneStepResult.UiError($"Track Settings dialog did not close after {button} (screen: {stillKind}).");
+                            return TuneStepResult.UiError($"Track Settings dialog did not close after {button} (screen: {afterConfirm}).");
                         }
 
                         var stillText = await OcrRegionAsync(dialog.ConfirmRect, 1, cancellationToken).ConfigureAwait(false);
@@ -431,7 +468,6 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
         cancellationToken.ThrowIfCancellationRequested();
         EnsureInit();
         await ClickRectCenterAsync(Tune.OrientationButton, cancellationToken).ConfigureAwait(false);
-        await DelayAsync(650, cancellationToken).ConfigureAwait(false);
         if (!await WaitForScreenKindAsync(TuneScreenKind.StatsSelection, 3000, cancellationToken).ConfigureAwait(false))
         {
             var kind = await DetectScreenAsync(cancellationToken).ConfigureAwait(false);
@@ -494,9 +530,7 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
         for (var attempt = 0; attempt < 2; attempt++)
         {
             await ClickRectCenterAsync(targetRect, cancellationToken).ConfigureAwait(false);
-            await DelayAsync(350, cancellationToken).ConfigureAwait(false);
-            using var check = _device.Capture();
-            if (BlueFraction(check, targetRect) >= SelectedBlueThreshold)
+            if (await WaitForBlueHighlightAsync(targetRect, SelectedBlueThreshold, StatToggleTimeoutMs, cancellationToken).ConfigureAwait(false))
             {
                 Log($"tune: main stat {mainStatKey} selected");
                 return TuneStepResult.Success();
@@ -593,9 +627,7 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
 
             var cell = byKey[key];
             await ClickRectCenterAsync(cell.Rect, cancellationToken).ConfigureAwait(false);
-            await DelayAsync(350, cancellationToken).ConfigureAwait(false);
-            var updatedText = await OcrRegionAsync(stats.SubstatCountRect, 2, cancellationToken).ConfigureAwait(false);
-            var updated = TuneUiText.ParseSubstatCount(updatedText);
+            var updated = await WaitForSubstatCountAsync(count.Value - 1, StatToggleTimeoutMs, cancellationToken).ConfigureAwait(false);
             if (updated is null || updated.Value != count.Value - 1)
             {
                 return TuneStepResult.UiError(
@@ -620,9 +652,7 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
             for (var attempt = 0; attempt < 2 && !verified; attempt++)
             {
                 await ClickRectCenterAsync(cell.Rect, cancellationToken).ConfigureAwait(false);
-                await DelayAsync(350, cancellationToken).ConfigureAwait(false);
-                var updatedText = await OcrRegionAsync(stats.SubstatCountRect, 2, cancellationToken).ConfigureAwait(false);
-                var updated = TuneUiText.ParseSubstatCount(updatedText);
+                var updated = await WaitForSubstatCountAsync(count.Value + 1, StatToggleTimeoutMs, cancellationToken).ConfigureAwait(false);
                 if (updated is not null && updated.Value == count.Value + 1)
                 {
                     count = updated.Value;
@@ -667,7 +697,6 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
         EnsureInit();
         var stats = Tune.Stats;
         await ClickPointAsync(stats.ConfirmPoint, cancellationToken).ConfigureAwait(false);
-        await DelayAsync(700, cancellationToken).ConfigureAwait(false);
         if (await WaitForScreenKindAsync(TuneScreenKind.CustomizationMain, 4000, cancellationToken).ConfigureAwait(false))
         {
             return TuneStepResult.Success();
@@ -685,7 +714,6 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
         var buttonRect = count == 10 ? tune.TuneButton10 : tune.TuneButton01;
         Log($"tune: clicking Tune x{(count == 10 ? "10" : "01")}");
         await ClickRectCenterAsync(buttonRect, cancellationToken).ConfigureAwait(false);
-        await DelayAsync(700, cancellationToken).ConfigureAwait(false);
         return await WaitForTuningResultsAsync(20000, cancellationToken).ConfigureAwait(false);
     }
 
@@ -705,72 +733,108 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
                     "Tune Again button was not found on the Tuning Results screen (random partition results have only Return).");
             }
 
-            await ClickRectCenterAsync(tune.Results.RepeatButtonRect, cancellationToken).ConfigureAwait(false);
-
             // A new tune must leave the current Tuning Results screen first. Without this check a
-            // dropped Tune Again click would re-detect the old results screen and report success.
-            var leaveDeadline = Environment.TickCount64 + 5000;
-            var left = false;
-            while (Environment.TickCount64 < leaveDeadline)
+            // dropped/ignored Tune Again click would re-detect the old results screen as success.
+            var repeatClick = await ClickResultsButtonUntilDepartedAsync(
+                tune.Results.RepeatButtonRect, "Tune Again", cancellationToken).ConfigureAwait(false);
+            if (!repeatClick.Ok)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var kindAfterRepeat = await DetectScreenAsync(cancellationToken).ConfigureAwait(false);
-                if (kindAfterRepeat != TuneScreenKind.TuneResults)
-                {
-                    left = true;
-                    break;
-                }
-
-                await DelayAsync(150, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (!left)
-            {
-                return TuneStepResult.UiError("Tune Again click was not accepted; still on the Tuning Results screen.");
+                return repeatClick;
             }
 
             return await WaitForTuningResultsAsync(20000, cancellationToken).ConfigureAwait(false);
         }
 
         Log("tune: clicking Return on the Tuning Results screen");
-        var clickReturn = await ClickReturnButtonAsync(cancellationToken).ConfigureAwait(false);
-        if (!clickReturn.Ok)
+        var candidate = await FindReturnButtonCandidateAsync(cancellationToken).ConfigureAwait(false);
+        if (candidate is null)
         {
-            return clickReturn;
+            return TuneStepResult.UiError("Return button was not found on the Tuning Results screen.");
         }
 
-        await DelayAsync(750, cancellationToken).ConfigureAwait(false);
-        var deadline = Environment.TickCount64 + 5000;
-        var last = TuneScreenKind.Unknown;
-        while (Environment.TickCount64 < deadline)
+        // An accepted Return click must also reach a base/customization screen; retry when the
+        // results screen is still (or again) observed within the bounded timeout.
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var kind = await DetectScreenAsync(cancellationToken).ConfigureAwait(false);
-            last = kind;
-            if (kind == TuneScreenKind.CustomizationMain)
+            var clickReturn = await ClickResultsButtonUntilDepartedAsync(candidate, "Return", cancellationToken).ConfigureAwait(false);
+            if (!clickReturn.Ok)
             {
-                return TuneStepResult.Success();
+                return clickReturn;
             }
 
-            if (kind is TuneScreenKind.InGame or TuneScreenKind.Storage or TuneScreenKind.CharacterMenu
-                or TuneScreenKind.AgentDetails or TuneScreenKind.EquipmentOverview or TuneScreenKind.SlotList)
+            var deadline = Environment.TickCount64 + ReturnLeaveTimeoutMs;
+            var last = TuneScreenKind.Unknown;
+            while (Environment.TickCount64 < deadline)
             {
-                return TuneStepResult.Success();
+                cancellationToken.ThrowIfCancellationRequested();
+                var kind = await DetectScreenAsync(cancellationToken).ConfigureAwait(false);
+                last = kind;
+                if (kind == TuneScreenKind.CustomizationMain)
+                {
+                    return TuneStepResult.Success();
+                }
+
+                if (kind is TuneScreenKind.InGame or TuneScreenKind.Storage or TuneScreenKind.CharacterMenu
+                    or TuneScreenKind.AgentDetails or TuneScreenKind.EquipmentOverview or TuneScreenKind.SlotList)
+                {
+                    return TuneStepResult.Success();
+                }
+
+                if (kind == TuneScreenKind.TuneResults)
+                {
+                    // Observed results again after a transient OCR read: try the click once more.
+                    break;
+                }
+
+                await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
             }
 
-            await DelayAsync(200, cancellationToken).ConfigureAwait(false);
+            if (last != TuneScreenKind.TuneResults)
+            {
+                return TuneStepResult.UiError($"Return did not leave the Tuning Results screen (screen: {last}).");
+            }
         }
 
-        return TuneStepResult.UiError($"Return did not leave the Tuning Results screen (screen: {last}).");
+        return TuneStepResult.UiError("Return did not leave the Tuning Results screen.");
     }
 
     /// <summary>
-    /// Clicks the Return button on the Tuning Results screen. The button is bottom-right when
-    /// the Tune Again button is shown (selected partition) and centered when it is not (random
-    /// partition / Tune x10 results). OCRs each candidate rectangle and clicks the one that reads
-    /// "Return"; fails closed when neither reads it.
+    /// Clicks a Tuning Results button and observes the screen leaving the results. The in-game
+    /// result animation ignores clicks for about 2 seconds, so clicks are retried until the
+    /// screen actually departs or <see cref="ResultsReadyTimeoutMs"/> elapses. Success is decided
+    /// only by the observed departure; the learned minimum is just a starting wait.
     /// </summary>
-    private async Task<TuneStepResult> ClickReturnButtonAsync(CancellationToken cancellationToken)
+    private async Task<TuneStepResult> ClickResultsButtonUntilDepartedAsync(
+        int[] clickRect,
+        string buttonName,
+        CancellationToken cancellationToken)
+    {
+        await WaitForResultsButtonsReadyAsync(cancellationToken).ConfigureAwait(false);
+        var deadline = Environment.TickCount64 + ResultsReadyTimeoutMs;
+        while (Environment.TickCount64 < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var clickAt = Environment.TickCount64;
+            await ClickRectCenterAsync(clickRect, cancellationToken).ConfigureAwait(false);
+            if (await WaitForResultsDepartureAsync(ResultsClickResponseMs, cancellationToken).ConfigureAwait(false) is not null)
+            {
+                RecordResultsReadyLatency(clickAt, buttonName);
+                return TuneStepResult.Success();
+            }
+
+            Log($"tune: {buttonName} click was not accepted yet (still on Tuning Results); retrying");
+        }
+
+        return TuneStepResult.UiError($"{buttonName} click was not accepted; still on the Tuning Results screen.");
+    }
+
+    /// <summary>
+    /// Finds the Return button on the Tuning Results screen. The button is bottom-right when the
+    /// Tune Again button is shown (selected partition) and centered when it is not (random
+    /// partition / Tune x10 results). OCRs each candidate rectangle and returns the one that
+    /// reads "Return"; fails closed when neither reads it.
+    /// </summary>
+    private async Task<int[]?> FindReturnButtonCandidateAsync(CancellationToken cancellationToken)
     {
         var results = Tune.Results;
         var candidates = new List<int[]>();
@@ -784,11 +848,6 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
             candidates.Add(results.ReturnCenteredButtonRect);
         }
 
-        if (candidates.Count == 0)
-        {
-            return TuneStepResult.UiError("profile is missing the tune Return button rectangle.");
-        }
-
         foreach (var candidate in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -796,13 +855,83 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
             Log($"tune: Return candidate [{string.Join(",", candidate)}] text '{text}'");
             if (TuneUiText.LooksLikeReturnButton(text))
             {
-                Log("tune: clicking Return on the Tuning Results screen");
-                await ClickPointAsync(Center(candidate), cancellationToken).ConfigureAwait(false);
-                return TuneStepResult.Success();
+                return candidate;
             }
         }
 
-        return TuneStepResult.UiError("Return button was not found on the Tuning Results screen.");
+        return null;
+    }
+
+    /// <summary>
+    /// Waits until the learned minimum time since results detection has passed. The value is a
+    /// lower bound observed from a previous accepted click; it never decides success, because the
+    /// click loop still observes the screen leaving and retries until <see cref="ResultsReadyTimeoutMs"/>.
+    /// </summary>
+    private async Task WaitForResultsButtonsReadyAsync(CancellationToken cancellationToken)
+    {
+        if (_resultsDetectedAt <= 0 || _learnedResultsReadyDelayMs <= 0)
+        {
+            return;
+        }
+
+        var remaining = _resultsDetectedAt + _learnedResultsReadyDelayMs - Environment.TickCount64;
+        if (remaining <= 0)
+        {
+            return;
+        }
+
+        Log($"tune: waiting {remaining} ms (learned minimum) for the result buttons to become active");
+        var watch = Stopwatch.StartNew();
+        await DelayAsync((int)remaining, cancellationToken).ConfigureAwait(false);
+        RecordWait("tune.results.learned_min", watch.ElapsedMilliseconds, polls: 0, timedOut: false);
+    }
+
+    private void RecordResultsReadyLatency(long clickStartedAt, string button)
+    {
+        if (_resultsDetectedAt <= 0)
+        {
+            return;
+        }
+
+        var observed = Math.Clamp(clickStartedAt - _resultsDetectedAt, 0, MaxLearnedResultsReadyMs);
+        // Ignore scheduling jitter around an already-learned wait; only raise the floor when a
+        // click had to wait meaningfully longer than expected.
+        if (observed > _learnedResultsReadyDelayMs + 100)
+        {
+            _learnedResultsReadyDelayMs = observed;
+        }
+
+        Log($"tune: results screen accepted the {button} click after {observed} ms (learned minimum {_learnedResultsReadyDelayMs} ms)");
+    }
+
+    /// <summary>
+    /// Polls until the screen is observed to be a recognized screen other than Tuning Results.
+    /// Returns null when the results screen is still shown at the response deadline.
+    /// </summary>
+    private async Task<TuneScreenKind?> WaitForResultsDepartureAsync(int timeoutMs, CancellationToken cancellationToken)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            polls++;
+            var kind = await DetectScreenAsync(cancellationToken).ConfigureAwait(false);
+            if (kind is not (TuneScreenKind.TuneResults or TuneScreenKind.Unknown))
+            {
+                RecordWait("tune.results.departure", watch.ElapsedMilliseconds, polls, timedOut: false);
+                return kind;
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                RecordWait("tune.results.departure", watch.ElapsedMilliseconds, polls, timedOut: true);
+                return null;
+            }
+
+            await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private async Task<TuneStepResult> WaitForTuningResultsAsync(int timeoutMs, CancellationToken cancellationToken)
@@ -810,15 +939,19 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
         var tune = Tune;
         var deadline = Environment.TickCount64 + timeoutMs;
         var last = TuneScreenKind.Unknown;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
         while (Environment.TickCount64 < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            polls++;
             var kind = await DetectScreenAsync(cancellationToken).ConfigureAwait(false);
             last = kind;
             if (kind == TuneScreenKind.TuneResults)
             {
-                Log($"tune: Tuning Results screen verified; waiting {ResultsButtonsEnableDelayMs} ms for the result buttons to become active");
-                await DelayAsync(ResultsButtonsEnableDelayMs, cancellationToken).ConfigureAwait(false);
+                _resultsDetectedAt = Environment.TickCount64;
+                Log("tune: Tuning Results screen verified");
+                RecordWait("tune.results.appear", watch.ElapsedMilliseconds, polls, timedOut: false);
                 return TuneStepResult.Success();
             }
 
@@ -831,7 +964,7 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
 
                 Log("tune: main stat confirmation prompt: clicking Confirm");
                 await ClickRectCenterAsync(tune.Confirm.ConfirmButtonRect, cancellationToken).ConfigureAwait(false);
-                await DelayAsync(700, cancellationToken).ConfigureAwait(false);
+                await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
@@ -839,56 +972,233 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
             {
                 Log("tune: clicking Skip on the tuning animation");
                 await ClickRectCenterAsync(tune.Results.SkipRect, cancellationToken).ConfigureAwait(false);
-                await DelayAsync(650, cancellationToken).ConfigureAwait(false);
+                await WaitForScreenChangeAsync(kind, ScreenChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
-            await DelayAsync(200, cancellationToken).ConfigureAwait(false);
+            await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
         }
 
+        RecordWait("tune.results.appear", watch.ElapsedMilliseconds, polls, timedOut: true);
         return TuneStepResult.UiError($"Tuning Results screen did not appear (last screen: {last}).");
     }
 
     private async Task<bool> WaitForScreenKindAsync(TuneScreenKind expected, int timeoutMs, CancellationToken cancellationToken)
     {
+        var action = $"tune.screen.wait.{expected.ToString().ToLowerInvariant()}";
         var deadline = Environment.TickCount64 + timeoutMs;
-        while (Environment.TickCount64 < deadline)
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            polls++;
             var kind = await DetectScreenAsync(cancellationToken).ConfigureAwait(false);
             if (kind == expected)
             {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: false);
                 return true;
             }
 
-            await DelayAsync(150, cancellationToken).ConfigureAwait(false);
-        }
+            if (Environment.TickCount64 >= deadline)
+            {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: true);
+                return false;
+            }
 
-        return await DetectScreenAsync(cancellationToken).ConfigureAwait(false) == expected;
+            await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
+        }
     }
 
-    private async Task<string> ReadPartitionTextAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Polls until the screen is recognized as a different screen than <paramref name="previous"/>.
+    /// Transient Unknown reads are ignored. Returns the last observed kind at the timeout.
+    /// </summary>
+    private async Task<TuneScreenKind> WaitForScreenChangeAsync(
+        TuneScreenKind previous,
+        int timeoutMs,
+        CancellationToken cancellationToken)
     {
+        var action = $"tune.screen.change.{previous.ToString().ToLowerInvariant()}";
+        var deadline = Environment.TickCount64 + timeoutMs;
+        var last = previous;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            polls++;
+            var kind = await DetectScreenAsync(cancellationToken).ConfigureAwait(false);
+            last = kind;
+            if (kind != previous && kind != TuneScreenKind.Unknown)
+            {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: false);
+                return kind;
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: true);
+                return last;
+            }
+
+            await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<string> ReadPartitionDescriptionOnceAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         if (Tune.PartitionDescription.Length < 4)
         {
             return string.Empty;
         }
 
-        for (var attempt = 0; attempt < 2; attempt++)
+        using var frame = _device!.Capture();
+        // The description is dim two-line text; read each line separately.
+        return RecognizeMultilineText(frame, Tune.PartitionDescription).Trim();
+    }
+
+    /// <summary>
+    /// Polls the partition description after a wheel-slot click until the text changes from
+    /// <paramref name="baseline"/> or <see cref="PartitionChangeTimeoutMs"/> elapses. Returns the
+    /// last readable text (the baseline when no change was observed before the timeout).
+    /// </summary>
+    private async Task<string> WaitForPartitionDescriptionChangeAsync(
+        string baseline,
+        CancellationToken cancellationToken)
+    {
+        var deadline = Environment.TickCount64 + PartitionChangeTimeoutMs;
+        var last = baseline;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using var frame = _device!.Capture();
-            // The description is dim two-line text; read each line separately.
-            var text = RecognizeMultilineText(frame, Tune.PartitionDescription);
+            polls++;
+            var text = await ReadPartitionDescriptionOnceAsync(cancellationToken).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(text))
             {
-                return text;
+                last = text;
+                if (!string.Equals(text, baseline, StringComparison.Ordinal))
+                {
+                    RecordWait("tune.partition.description", watch.ElapsedMilliseconds, polls, timedOut: false);
+                    return text;
+                }
             }
 
-            await DelayAsync(150, cancellationToken).ConfigureAwait(false);
-        }
+            if (Environment.TickCount64 >= deadline)
+            {
+                RecordWait("tune.partition.description", watch.ElapsedMilliseconds, polls, timedOut: true);
+                return last;
+            }
 
-        return string.Empty;
+            await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Polls the Track Settings confirm/cancel label after a tile click until it parses as a
+    /// known button label different from <paramref name="previousLabel"/> (or the timeout elapses).
+    /// </summary>
+    private async Task<string> WaitForTrackDialogButtonLabelChangeAsync(
+        int[] confirmRect,
+        string previousLabel,
+        CancellationToken cancellationToken)
+    {
+        var deadline = Environment.TickCount64 + TrackLabelTimeoutMs;
+        var latest = previousLabel;
+        var hadPreviousLabel = TuneUiText.ParseTrackDialogButton(previousLabel) != TrackDialogButton.Unknown;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            polls++;
+            latest = await OcrRegionAsync(confirmRect, 1, cancellationToken).ConfigureAwait(false);
+            if (TuneUiText.ParseTrackDialogButton(latest) != TrackDialogButton.Unknown
+                && (!hadPreviousLabel || !string.Equals(latest, previousLabel, StringComparison.OrdinalIgnoreCase)))
+            {
+                RecordWait("tune.track.button_label", watch.ElapsedMilliseconds, polls, timedOut: false);
+                return latest;
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                RecordWait("tune.track.button_label", watch.ElapsedMilliseconds, polls, timedOut: true);
+                return latest;
+            }
+
+            await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Polls a small region until its blue-highlight fraction reaches the threshold.</summary>
+    private async Task<bool> WaitForBlueHighlightAsync(
+        int[] standardRect,
+        double threshold,
+        int timeoutMs,
+        CancellationToken cancellationToken)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            polls++;
+            using var frame = _device!.CaptureRegion(standardRect);
+            if (BlueFraction(frame, standardRect) >= threshold)
+            {
+                RecordWait("tune.mainstat.highlight", watch.ElapsedMilliseconds, polls, timedOut: false);
+                return true;
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                RecordWait("tune.mainstat.highlight", watch.ElapsedMilliseconds, polls, timedOut: true);
+                return false;
+            }
+
+            await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Polls the substat counter OCR until it reads <paramref name="expected"/> or the timeout
+    /// elapses, returning the last parsed counter value.
+    /// </summary>
+    private async Task<int?> WaitForSubstatCountAsync(int expected, int timeoutMs, CancellationToken cancellationToken)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        int? latest = null;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            polls++;
+            var text = await OcrRegionAsync(Tune.Stats.SubstatCountRect, 1, cancellationToken).ConfigureAwait(false);
+            var parsed = TuneUiText.ParseSubstatCount(text);
+            if (parsed is not null)
+            {
+                latest = parsed;
+            }
+
+            if (parsed == expected)
+            {
+                RecordWait("tune.substat.count", watch.ElapsedMilliseconds, polls, timedOut: false);
+                return parsed;
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                RecordWait("tune.substat.count", watch.ElapsedMilliseconds, polls, timedOut: true);
+                return latest;
+            }
+
+            await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private async Task<string> OcrRegionAsync(int[] rect, int attempts, CancellationToken cancellationToken)
@@ -905,7 +1215,10 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
                 return text;
             }
 
-            await DelayAsync(150, cancellationToken).ConfigureAwait(false);
+            if (attempt + 1 < Math.Max(1, attempts))
+            {
+                await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         return text;
@@ -956,48 +1269,107 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
     {
         var profile = GetProfile();
         var count = Math.Max(1, notches);
-        for (var notch = 0; notch < count; notch++)
+        var gridRect = Tune.TrackDialog.GridRect;
+
+        _device!.Wheel(gridCenter, profile.ScrollWheelDelta);
+        var started = await WaitForGridChangeAsync("tune.grid.scroll_start", gridRect, before, GridScrollTimeoutMs, cancellationToken).ConfigureAwait(false);
+        if (started is null)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            _device!.Wheel(gridCenter, profile.ScrollWheelDelta);
-            await DelayAsync(120, cancellationToken).ConfigureAwait(false);
+            return false;
         }
 
-        await DelayAsync(90, cancellationToken).ConfigureAwait(false);
-        var timeout = 800;
-        var waited = 0;
-        var previous = CaptureGridSignature(Tune.TrackDialog.GridRect);
-        while (waited <= timeout)
+        for (var notch = 1; notch < count; notch++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await DelayAsync(50, cancellationToken).ConfigureAwait(false);
-            waited += 50;
-            var current = CaptureGridSignature(Tune.TrackDialog.GridRect);
+            _device.Wheel(gridCenter, profile.ScrollWheelDelta);
+        }
+
+        // Wait for the burst's own motion before looking for a settled frame.
+        var burst = count > 1
+            ? await WaitForGridChangeAsync("tune.grid.scroll_burst", gridRect, started, GridScrollTimeoutMs, cancellationToken).ConfigureAwait(false)
+            : null;
+        var settled = await WaitForGridStableAsync("tune.grid.scroll_settle", gridRect, burst ?? started, GridScrollTimeoutMs, cancellationToken).ConfigureAwait(false);
+        return GridSignaturesDiffer(before, settled);
+    }
+
+    private async Task<int[]?> WaitForGridChangeAsync(
+        string action,
+        int[] gridRect,
+        int[] baseline,
+        int timeoutMs,
+        CancellationToken cancellationToken)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            polls++;
+            var current = CaptureGridSignature(gridRect);
+            if (GridSignaturesDiffer(baseline, current))
+            {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: false);
+                return current;
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: true);
+                return null;
+            }
+
+            await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<int[]> WaitForGridStableAsync(
+        string action,
+        int[] gridRect,
+        int[] initial,
+        int timeoutMs,
+        CancellationToken cancellationToken)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        var previous = initial;
+        var polls = 0;
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            polls++;
+            await DelayAsync(PollMs, cancellationToken).ConfigureAwait(false);
+            var current = CaptureGridSignature(gridRect);
             if (!GridSignaturesDiffer(previous, current))
             {
-                return GridSignaturesDiffer(before, current);
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: false);
+                return current;
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: true);
+                return current;
             }
 
             previous = current;
         }
-
-        return GridSignaturesDiffer(before, previous);
     }
 
     private int[] CaptureGridSignature(int[] gridRect)
     {
         const int columns = 16;
         const int rows = 16;
-        var profile = GetProfile();
-        using var frame = _device!.Capture();
-        var rect = FilterProbe.ScaleRect(profile, frame.Size, Rect(gridRect));
+        using var frame = _device!.CaptureRegion(gridRect);
+        var width = frame.Width;
+        var height = frame.Height;
         var signature = new int[columns * rows];
         for (var row = 0; row < rows; row++)
         {
-            var y = rect.Top + (((row * 2) + 1) * rect.Height) / (rows * 2);
+            var y = (((row * 2) + 1) * height) / (rows * 2);
             for (var column = 0; column < columns; column++)
             {
-                var x = rect.Left + (((column * 2) + 1) * rect.Width) / (columns * 2);
+                var x = (((column * 2) + 1) * width) / (columns * 2);
                 var pixel = frame.GetPixel(x, y);
                 signature[(row * columns) + column] = ((pixel.R * 299) + (pixel.G * 587) + (pixel.B * 114)) / 1000;
             }
@@ -1110,9 +1482,13 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
 
     private double BlueFraction(Bitmap frame, int[] standardRect)
     {
-        var profile = GetProfile();
-        var rect = FilterProbe.ScaleRect(profile, frame.Size, Rect(standardRect));
-        var bounds = Rectangle.Intersect(rect, new Rectangle(Point.Empty, frame.Size));
+        using var probe = ProbeFrame.Full(frame, GetProfile());
+        return BlueFraction(probe, standardRect);
+    }
+
+    private double BlueFraction(ProbeFrame frame, int[] standardRect)
+    {
+        var bounds = frame.MapRect(standardRect);
         if (bounds.Width <= 0 || bounds.Height <= 0)
         {
             return 0;
@@ -1310,6 +1686,11 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
 
     private TuneLayout Tune => GetProfile().Tune
         ?? throw new InvalidOperationException("Layout profile has no tune layout.");
+
+    private void RecordWait(string action, long elapsedMs, int polls, bool timedOut)
+    {
+        _telemetry?.Record(action, elapsedMs, polls, timedOut);
+    }
 
     private void Log(string message)
     {

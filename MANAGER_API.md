@@ -16,15 +16,17 @@ compiler. Install the runtime from https://dotnet.microsoft.com/download/dotnet/
 Runtime 10.0` on Windows x64) before the first start.
 
 1. Build or download `ZZZManager-<version>-win-x64.zip` and its `.sha256` file.
-2. Check the checksum (optional):
+2. Install the .NET 10 Desktop Runtime (x64) from
+   <https://dotnet.microsoft.com/download/dotnet/10.0> if it is not installed.
+3. Check the checksum (optional):
 
    ```powershell
    Get-FileHash .\ZZZManager-0.1.0-win-x64.zip -Algorithm SHA256
    ```
 
-3. Extract the zip to a writable folder, for example `C:\Tools\ZZZManager`. Do not extract under
+4. Extract the zip to a writable folder, for example `C:\Tools\ZZZManager`. Do not extract under
    `Program Files`; settings and logs are stored next to the executable.
-4. Run `ZZZManager.exe`.
+5. Run `ZZZManager.exe`.
 
 The package is framework-dependent (`win-x64`) and includes the PP-OCRv5 model, `Data\scan_profiles.json`,
 the English catalogs and the docs. It runs on the installed .NET 10 Desktop Runtime (x64). The binary is not code-signed, so Windows SmartScreen may show a
@@ -69,6 +71,8 @@ on separate tabs.
 | Dry run | Executors scan and verify but send no game input. Use this for a first connection test. |
 | Use in-game filters | Allows the in-game Drive Disc filter for scans. Default on. |
 | Cancel job | Cancels the running job (`Ctrl+Alt+Q`). Remaining instructions are reported as `aborted`. |
+| Updates / Check for updates | Checks GitHub Releases (`pingwinekZ/ZZZ-Manager-0delay`). When a newer release is downloaded and verified, the button changes to **Restart to update**. |
+| Check automatically | Checks for a newer version on startup. Stored as `autoUpdate` in `Data\manager_settings.json`; default on. |
 | Website address allowed to connect | Public website origins, one per line or comma separated, for example `https://your-site.example`. Exact scheme + host + port must match the website origin. |
 | Activity log | Shows server events, job progress and errors. |
 | Open logs folder | Opens `Data\diagnostics`, where failed instructions save their last screen image, short log and state JSON. |
@@ -97,6 +101,22 @@ Loopback origins (`localhost`, `127.0.0.1`, `[::1]`, any port) are always allowe
 site build works without extra settings. Public origins are denied unless listed. HTTPS pages
 calling `http://127.0.0.1` trigger a Private Network Access preflight; the server answers it with
 `Access-Control-Allow-Private-Network: true` and normal CORS headers.
+
+### Updates
+
+The app checks `https://api.github.com/repos/pingwinekZ/ZZZ-Manager-0delay/releases/latest`
+on startup when **Check automatically** (`autoUpdate`) is on, and when you click **Check for
+updates**. Only published, non-prerelease releases with a `ZZZManager-<version>-win-x64.zip` asset
+and a matching `.zip.sha256` asset are accepted. The app downloads the zip into `Data\updates`,
+checks its SHA-256 against the checksum asset, and asks whether to restart when the update is
+ready. A hash mismatch removes the download and installs nothing.
+
+On restart, a hidden helper (`Data\updates\apply-update.ps1`) waits for `ZZZManager.exe` to
+exit, extracts the zip over the app folder, keeps `Data\manager_settings.json` and
+`Data\diagnostics` (they are not in the release zip), deletes the zip, and starts the new
+`ZZZManager.exe`. The helper writes `Data\updates\update.log`. **Restart to update** is refused
+while a job is running. Updates require the app folder to be writable by the current user and
+an internet connection to GitHub.
 
 ## 3. HTTP API contract
 
@@ -332,6 +352,8 @@ be confirmed.
 | OCR model / preflight error | Run `scripts\fetch-ocr-model.ps1` and check the SHA-256. The release zip already contains the model, so a missing model usually means files were deleted or moved. |
 | Failed instruction (error result) | Click **Open logs folder** in the release window and open the newest files in `Data\diagnostics`: `.png` last screen, `.log` recent activity, `.json` job/instruction state. Use **Export diagnostics…** to save a zip for support. |
 | Job indicator does not show | Windows capture exclusion is unavailable, so the indicator stays hidden to protect OCR. `Data\indicator.gif` may also be missing or unreadable. |
+| Update check fails | Check the internet connection and that `github.com/pingwinekZ/ZZZ-Manager-0delay` has a public published release. Check the activity log for the error. |
+| Update will not restart | Finish or cancel the running job first. Check `Data\updates\update.log`; the app folder must be writable. Install the zip by hand if the helper cannot run. |
 | Settings not saved | Extract the app to a writable folder (not `Program Files`). |
 | App crashes | Check `Data\error.log` in the app folder and the Manager job log. |
 

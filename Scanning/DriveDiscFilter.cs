@@ -34,6 +34,12 @@ public interface IFilterDevice
 {
     Bitmap Capture();
 
+    /// <summary>
+    /// Captures only a standard-coordinate region of the client (clamped to the client area) for
+    /// pixel probes, instead of the whole frame.
+    /// </summary>
+    ProbeFrame CaptureRegion(int[] standardRect);
+
     /// <summary>Left-clicks a point in standard 1920x1080 profile coordinates.</summary>
     void Click(int[] standardPoint);
 
@@ -45,6 +51,12 @@ public interface IFilterDevice
 
     /// <summary>Recognizes text in standard-coordinate rectangles of the frame (one result per rectangle).</summary>
     IReadOnlyList<string> Recognize(Bitmap frame, IReadOnlyList<Rectangle> standardRects);
+
+    /// <summary>
+    /// True when the Agent Guides button is visible at the agent filter-button position. The agent
+    /// Equipment filter button shares that position, so a click must be refused while this is true.
+    /// </summary>
+    bool IsAgentGuidesVisible();
 }
 
 /// <summary>Filter request built from job instructions or an equip target.</summary>
@@ -118,8 +130,15 @@ public static class DriveDiscFilterPlanner
 
             sets.Sort(StringComparer.Ordinal);
             partitions.Sort();
-            // Selection by every set and every partition does not narrow the list at all.
-            var skip = totalCatalogSets > 0 && sets.Count >= totalCatalogSets && partitions.Count >= 6;
+            // Selecting all 6 partitions is the same as selecting none: drop them so the app does
+            // not click every slot button for a job that needs discs of every slot.
+            if (partitions.Count >= 6)
+            {
+                partitions.Clear();
+            }
+
+            // Selection by every set and no partition narrowing does not narrow the list at all.
+            var skip = totalCatalogSets > 0 && sets.Count >= totalCatalogSets && partitions.Count == 0;
             batches.Add(new WarehouseFilterBatch(start, end - 1, sets.ToArray(), partitions.ToArray(), skip));
             start = end;
         }

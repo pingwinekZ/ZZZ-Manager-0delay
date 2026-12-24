@@ -25,6 +25,9 @@ public sealed class FailureDiagnostics
 
     public string ProcessName { get; set; } = "ZenlessZoneZero";
 
+    /// <summary>Observed wait latencies appended to each failure state for timing diagnostics.</summary>
+    public WaitTelemetry? WaitTelemetry { get; set; }
+
     /// <summary>Test hook: returns the screenshot image instead of capturing the game window.</summary>
     public Func<Bitmap?>? CaptureScreenshot { get; set; }
 
@@ -96,11 +99,23 @@ public sealed class FailureDiagnostics
             }
 
             var logPath = Path.Combine(Directory, prefix + ".log");
-            File.WriteAllLines(
-                logPath,
-                recent.Length > 0
-                    ? recent
-                    : new[] { $"[{now:HH:mm:ss}] (no recent log lines)" });
+            var logLines = new List<string>(recent);
+            if (logLines.Count == 0)
+            {
+                logLines.Add($"[{now:HH:mm:ss}] (no recent log lines)");
+            }
+
+            var timings = WaitTelemetry?.Snapshot() ?? Array.Empty<WaitTiming>();
+            if (timings.Length > 0)
+            {
+                logLines.Add($"[{now:HH:mm:ss}] Observed wait latencies ({timings.Length}):");
+                foreach (var timing in timings)
+                {
+                    logLines.Add($"[{timing.RecordedAt:HH:mm:ss}] {WaitTelemetry.Format(timing)}");
+                }
+            }
+
+            File.WriteAllLines(logPath, logLines);
 
             var statePath = Path.Combine(Directory, prefix + ".json");
             var state = BuildState(failure, now, screenshotPath, screenshotError, logPath);
@@ -234,6 +249,16 @@ public sealed class FailureDiagnostics
             ["screenshot"] = screenshotPath is null ? null : Path.GetFileName(screenshotPath),
             ["screenshotError"] = screenshotError,
             ["logFile"] = Path.GetFileName(logPath),
+            ["observedLatencies"] = WaitTelemetry?.Snapshot()
+                .Select(timing => new Dictionary<string, object?>
+                {
+                    ["action"] = timing.Action,
+                    ["elapsedMs"] = timing.ElapsedMs,
+                    ["polls"] = timing.Polls,
+                    ["timedOut"] = timing.TimedOut,
+                    ["recordedAt"] = timing.RecordedAt.ToString("O"),
+                })
+                .ToList(),
             ["instruction"] = new Dictionary<string, object?>
             {
                 ["id"] = instruction.Id,

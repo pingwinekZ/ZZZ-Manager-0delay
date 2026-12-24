@@ -55,6 +55,10 @@ public interface IEquipmentActionSource
 /// </summary>
 public sealed class EquipmentActionExecutor : IInstructionExecutor, IDisposable
 {
+    private const int MaxTargetFindAttempts = 3;
+    private const int MaxActionClickAttempts = 3;
+    private const int MaxConfirmAttempts = 3;
+
     private readonly IEquipmentActionSource _source;
     private readonly Func<int, CancellationToken, Task>? _delay;
 
@@ -69,13 +73,13 @@ public sealed class EquipmentActionExecutor : IInstructionExecutor, IDisposable
 
     public Action<string>? Log { get; set; }
 
-    public int ButtonTimeoutMs { get; set; } = 3000;
+    public int ButtonTimeoutMs { get; set; } = 5000;
 
-    public int InitialReadTimeoutMs { get; set; } = 1000;
+    public int InitialReadTimeoutMs { get; set; } = 2500;
 
-    public int PromptTimeoutMs { get; set; } = 2500;
+    public int PromptTimeoutMs { get; set; } = 5000;
 
-    public int PromptDismissTimeoutMs { get; set; } = 2000;
+    public int PromptDismissTimeoutMs { get; set; } = 4000;
 
     public int PollIntervalMs { get; set; } = 120;
 
@@ -111,8 +115,20 @@ public sealed class EquipmentActionExecutor : IInstructionExecutor, IDisposable
         var applyFilter = UseInGameFilters && !context.DryRun;
         try
         {
-            var targetResult = await _source.FindTargetAsync(agentKey, slotNumber, disc, applyFilter, cancellationToken)
-                .ConfigureAwait(false);
+            var targetResult = EquipTargetResult.UiError("target search was not attempted");
+            for (var attempt = 1; attempt <= MaxTargetFindAttempts; attempt++)
+            {
+                targetResult = await _source.FindTargetAsync(agentKey, slotNumber, disc, applyFilter, cancellationToken)
+                    .ConfigureAwait(false);
+                if (targetResult.Outcome == EquipTargetOutcome.Found || attempt >= MaxTargetFindAttempts)
+                {
+                    break;
+                }
+
+                Log?.Invoke($"equip: target search attempt {attempt}/{MaxTargetFindAttempts} failed ({targetResult.Outcome}: {targetResult.Message}); retrying");
+                await DelayAsync(300, cancellationToken).ConfigureAwait(false);
+            }
+
             switch (targetResult.Outcome)
             {
                 case EquipTargetOutcome.Found:
@@ -151,16 +167,34 @@ public sealed class EquipmentActionExecutor : IInstructionExecutor, IDisposable
                         $"Dry run (verify-only): target verified in slot {slotNumber} of {agentKey}; would click Remove; no button was clicked.");
                 }
 
-                Log?.Invoke($"equip: clicking Remove for slot {slotNumber} of {agentKey}");
-                await _source.ClickActionButtonAsync(cancellationToken).ConfigureAwait(false);
-                var removed = await WaitForButtonAsync(
-                    b => b == EquipActionButton.Equip,
-                    ButtonTimeoutMs,
-                    cancellationToken).ConfigureAwait(false);
-                if (!removed.Ok)
+                var removed = false;
+                var lastAfterRemove = EquipActionButton.Unknown;
+                for (var attempt = 1; attempt <= MaxActionClickAttempts; attempt++)
+                {
+                    Log?.Invoke($"equip: clicking Remove for slot {slotNumber} of {agentKey} (attempt {attempt}/{MaxActionClickAttempts})");
+                    await _source.ClickActionButtonAsync(cancellationToken).ConfigureAwait(false);
+                    var wait = await WaitForButtonAsync(
+                        b => b == EquipActionButton.Equip,
+                        ButtonTimeoutMs,
+                        cancellationToken).ConfigureAwait(false);
+                    lastAfterRemove = wait.Last;
+                    if (wait.Ok)
+                    {
+                        removed = true;
+                        break;
+                    }
+
+                    if (attempt < MaxActionClickAttempts)
+                    {
+                        Log?.Invoke($"equip: Remove click not verified (button shows {lastAfterRemove}); clicking again");
+                        await DelayAsync(250, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                if (!removed)
                 {
                     return InstructionExecutionResult.UiError(
-                        $"unequip could not be verified: action button shows {removed.Last} instead of Equip after clicking Remove.");
+                        $"unequip could not be verified: action button shows {lastAfterRemove} instead of Equip after clicking Remove.");
                 }
 
                 return InstructionExecutionResult.Success(
@@ -179,32 +213,52 @@ public sealed class EquipmentActionExecutor : IInstructionExecutor, IDisposable
                     $"Dry run (verify-only): target verified in slot {slotNumber} of {agentKey}; would click {lastButton}; no button was clicked.");
             }
 
-            Log?.Invoke($"equip: clicking {lastButton} for slot {slotNumber} of {agentKey}");
-            await _source.ClickActionButtonAsync(cancellationToken).ConfigureAwait(false);
-
-            // After Equip/Replace the owner-switch prompt may appear, or the button may turn into
-            // Remove directly. Poll both until one is seen.
-            var stopwatch = Stopwatch.StartNew();
-            var promptShown = false;
             var clicked = lastButton;
+            var promptShown = false;
             lastButton = EquipActionButton.Unknown;
-            while (stopwatch.ElapsedMilliseconds < PromptTimeoutMs)
+            for (var attempt = 1; attempt <= MaxActionClickAttempts; attempt++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (await _source.IsOwnerSwitchPromptShownAsync(cancellationToken).ConfigureAwait(false))
+                Log?.Invoke($"equip: clicking {clicked} for slot {slotNumber} of {agentKey} (attempt {attempt}/{MaxActionClickAttempts})");
+                await _source.ClickActionButtonAsync(cancellationToken).ConfigureAwait(false);
+
+                // After Equip/Replace the owner-switch prompt may appear, or the button may turn
+                // into Remove directly. Poll both until one is seen.
+                var stopwatch = Stopwatch.StartNew();
+                while (stopwatch.ElapsedMilliseconds < PromptTimeoutMs)
                 {
-                    promptShown = true;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (await _source.IsOwnerSwitchPromptShownAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        promptShown = true;
+                        break;
+                    }
+
+                    lastButton = await _source.ReadActionButtonAsync(cancellationToken).ConfigureAwait(false);
+                    if (lastButton == EquipActionButton.Remove)
+                    {
+                        return InstructionExecutionResult.Success(
+                            $"equipped {disc.SetKey}[{slotNumber}] to {agentKey} (clicked {clicked}; action button shows Remove).");
+                    }
+
+                    await DelayAsync(PollIntervalMs, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (promptShown)
+                {
                     break;
                 }
 
-                lastButton = await _source.ReadActionButtonAsync(cancellationToken).ConfigureAwait(false);
-                if (lastButton == EquipActionButton.Remove)
+                if (attempt < MaxActionClickAttempts)
                 {
-                    return InstructionExecutionResult.Success(
-                        $"equipped {disc.SetKey}[{slotNumber}] to {agentKey} (clicked {clicked}; action button shows Remove).");
+                    Log?.Invoke($"equip: {clicked} click not verified (button shows {lastButton}); clicking again");
+                    await DelayAsync(250, cancellationToken).ConfigureAwait(false);
                 }
+            }
 
-                await DelayAsync(PollIntervalMs, cancellationToken).ConfigureAwait(false);
+            if (lastButton == EquipActionButton.Remove)
+            {
+                return InstructionExecutionResult.Success(
+                    $"equipped {disc.SetKey}[{slotNumber}] to {agentKey} (clicked {clicked}; action button shows Remove).");
             }
 
             if (!promptShown)
@@ -213,20 +267,34 @@ public sealed class EquipmentActionExecutor : IInstructionExecutor, IDisposable
                     $"equip could not be verified: no owner-switch prompt and action button shows {lastButton} instead of Remove.");
             }
 
-            Log?.Invoke("equip: owner-switch prompt shown; clicking Confirm");
-            await _source.ConfirmOwnerSwitchAsync(cancellationToken).ConfigureAwait(false);
-            stopwatch.Restart();
             var promptGone = false;
-            while (stopwatch.ElapsedMilliseconds < PromptDismissTimeoutMs)
+            for (var attempt = 1; attempt <= MaxConfirmAttempts; attempt++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!await _source.IsOwnerSwitchPromptShownAsync(cancellationToken).ConfigureAwait(false))
+                Log?.Invoke($"equip: owner-switch prompt shown; clicking Confirm (attempt {attempt}/{MaxConfirmAttempts})");
+                await _source.ConfirmOwnerSwitchAsync(cancellationToken).ConfigureAwait(false);
+                var stopwatch = Stopwatch.StartNew();
+                while (stopwatch.ElapsedMilliseconds < PromptDismissTimeoutMs)
                 {
-                    promptGone = true;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!await _source.IsOwnerSwitchPromptShownAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        promptGone = true;
+                        break;
+                    }
+
+                    await DelayAsync(PollIntervalMs, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (promptGone)
+                {
                     break;
                 }
 
-                await DelayAsync(PollIntervalMs, cancellationToken).ConfigureAwait(false);
+                if (attempt < MaxConfirmAttempts)
+                {
+                    Log?.Invoke("equip: owner-switch prompt still open; clicking Confirm again");
+                    await DelayAsync(250, cancellationToken).ConfigureAwait(false);
+                }
             }
 
             if (!promptGone)

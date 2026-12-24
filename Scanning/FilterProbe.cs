@@ -36,50 +36,94 @@ public static class FilterProbe
 
     public static bool IsRedButton(Bitmap frame, ScanProfile profile, int[] point)
     {
+        return IsRedButton(ProbeFrame.Full(frame, profile), profile, point);
+    }
+
+    public static bool IsRedButton(ProbeFrame frame, ScanProfile profile, int[] point)
+    {
         return RedFraction(frame, profile, RectAround(point, CloseButtonHalfWidth, CloseButtonHalfHeight))
             >= RedMinimumFraction;
     }
 
     public static bool IsFilterButtonActive(Bitmap frame, ScanProfile profile, int[] activeProbeRect)
     {
+        return IsFilterButtonActive(ProbeFrame.Full(frame, profile), profile, activeProbeRect);
+    }
+
+    public static bool IsFilterButtonActive(ProbeFrame frame, ScanProfile profile, int[] activeProbeRect)
+    {
         var color = profile.Filter?.Drawer.ActiveColor ?? [255, 0, 139, 255];
-        return Fraction(frame, profile, activeProbeRect, pixel => Matches(pixel, ColorMath.FromArgbArray(color)))
+        return Fraction(frame, activeProbeRect, pixel => Matches(pixel, ColorMath.FromArgbArray(color)))
             >= BlueMinimumFraction;
     }
 
     public static bool IsButtonSelected(Bitmap frame, ScanProfile profile, int[] centerPoint)
     {
+        return IsButtonSelected(ProbeFrame.Full(frame, profile), profile, centerPoint);
+    }
+
+    public static bool IsButtonSelected(ProbeFrame frame, ScanProfile profile, int[] centerPoint)
+    {
         var color = profile.Filter?.Drawer.SelectedColor ?? [255, 0, 139, 255];
         var rect = RectAround(centerPoint, SelectedButtonHalfWidth, SelectedButtonHalfHeight);
-        return Fraction(frame, profile, rect, pixel => Matches(pixel, ColorMath.FromArgbArray(color)))
+        return Fraction(frame, rect, pixel => Matches(pixel, ColorMath.FromArgbArray(color)))
             >= SelectedButtonMinimumBlueFraction;
     }
 
     public static bool IsSetMarkSelected(Bitmap frame, ScanProfile profile, int[] rect)
     {
+        return IsSetMarkSelected(ProbeFrame.Full(frame, profile), profile, rect);
+    }
+
+    public static bool IsSetMarkSelected(ProbeFrame frame, ScanProfile profile, int[] rect)
+    {
         var color = profile.Filter?.SetDialog.SelectedMarkColor ?? [255, 254, 222, 0];
-        return Fraction(frame, profile, rect, pixel => Matches(pixel, ColorMath.FromArgbArray(color)))
+        return Fraction(frame, rect, pixel => Matches(pixel, ColorMath.FromArgbArray(color)))
             >= YellowMinimumFraction;
     }
 
     public static double BlueFraction(Bitmap frame, ScanProfile profile, int[] rect)
     {
-        return Fraction(frame, profile, rect, IsBlue);
+        return BlueFraction(ProbeFrame.Full(frame, profile), profile, rect);
+    }
+
+    public static double BlueFraction(ProbeFrame frame, ScanProfile profile, int[] rect)
+    {
+        _ = profile;
+        return Fraction(frame, rect, IsBlue);
     }
 
     public static double RedFraction(Bitmap frame, ScanProfile profile, int[] rect)
     {
-        return Fraction(frame, profile, rect, IsRed);
+        return RedFraction(ProbeFrame.Full(frame, profile), profile, rect);
+    }
+
+    public static double RedFraction(ProbeFrame frame, ScanProfile profile, int[] rect)
+    {
+        _ = profile;
+        return Fraction(frame, rect, IsRed);
     }
 
     public static double YellowFraction(Bitmap frame, ScanProfile profile, int[] rect)
     {
-        return Fraction(frame, profile, rect, IsYellow);
+        return YellowFraction(ProbeFrame.Full(frame, profile), profile, rect);
+    }
+
+    public static double YellowFraction(ProbeFrame frame, ScanProfile profile, int[] rect)
+    {
+        _ = profile;
+        return Fraction(frame, rect, IsYellow);
     }
 
     public static double BrightFraction(Bitmap frame, ScanProfile profile, int[] rect)
     {
-        return Fraction(frame, profile, rect, pixel => Luminance(pixel) > 90);
+        return BrightFraction(ProbeFrame.Full(frame, profile), profile, rect);
+    }
+
+    public static double BrightFraction(ProbeFrame frame, ScanProfile profile, int[] rect)
+    {
+        _ = profile;
+        return Fraction(frame, rect, pixel => Luminance(pixel) > 90);
     }
 
     /// <summary>Cell center of the warehouse / agent disc grid (same geometry as tile clicks).</summary>
@@ -269,25 +313,19 @@ public static class FilterProbe
         return Rectangle.FromLTRB(left, top, right, bottom);
     }
 
-    private static double Fraction(Bitmap frame, ScanProfile profile, int[] rect, Func<Color, bool> predicate)
+    private static double Fraction(ProbeFrame frame, int[] rect, Func<Color, bool> predicate)
     {
-        if (rect.Length < 4 || profile.StandardScreen.Length < 2 || frame.Width <= 0 || frame.Height <= 0)
+        var local = frame.MapRect(rect);
+        if (local.Width <= 0 || local.Height <= 0)
         {
             return 0;
         }
 
-        var sx = frame.Width / (double)profile.StandardScreen[0];
-        var sy = frame.Height / (double)profile.StandardScreen[1];
-        var left = Math.Clamp((int)Math.Floor(Math.Min(rect[0], rect[2]) * sx), 0, frame.Width - 1);
-        var top = Math.Clamp((int)Math.Floor(Math.Min(rect[1], rect[3]) * sy), 0, frame.Height - 1);
-        var right = Math.Clamp((int)Math.Ceiling(Math.Max(rect[0], rect[2]) * sx), left + 1, frame.Width);
-        var bottom = Math.Clamp((int)Math.Ceiling(Math.Max(rect[1], rect[3]) * sy), top + 1, frame.Height);
-
         var hits = 0;
         var total = 0;
-        for (var y = top; y < bottom; y += 2)
+        for (var y = local.Top; y < local.Bottom; y += 2)
         {
-            for (var x = left; x < right; x += 2)
+            for (var x = local.Left; x < local.Right; x += 2)
             {
                 total++;
                 if (predicate(frame.GetPixel(x, y)))

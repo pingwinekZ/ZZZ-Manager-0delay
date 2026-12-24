@@ -33,6 +33,7 @@ internal static class Program
         Run("filter: +filtered walk plans (empty, one page, partial rows)", TestFilteredWalk);
         Run("filter: settings filter default on", TestFilterSettings);
         Run("filter: occupancy probe on synthetic tiles", () => TestFilterOccupancy(catalogs));
+Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         await RunAsync("filter: controller apply order, verify and cleanup", () => TestFilterController(catalogs));
         await RunAsync("filter: executor batching, fallback and cleanup", () => TestFilterExecutor(catalogs));
         Run("scroll: row shift decision", TestRowMotion);
@@ -47,6 +48,7 @@ internal static class Program
         await RunAsync("action: executor caches the scan per job", () => TestActionExecutorScanCache());
         Run("json: wire shapes and snake_case statuses", TestWireJson);
         Run("settings: origin policy", TestOriginPolicy);
+        Run("updates: GitHub release parsing and version compare", TestAppUpdate);
         Run("diagnostics: failure state, screenshot, log and export", TestFailureDiagnostics);
         Run("capture: default backend stays on proven GDI capture", TestDefaultCaptureMode);
         Run("equip: UI text parsing, prompt probe and capture OCR", () => TestEquipUi(catalogs));
@@ -59,6 +61,7 @@ internal static class Program
 
         await RunAsync("server: health, CORS, preflight, idle status", TestServerBasics);
         await RunAsync("server: lock job lifecycle and result summary", TestLockJobLifecycle);
+        await RunAsync("server: merged lock + discard triage job lifecycle", TestMergedTriageJobLifecycle);
         await RunAsync("server: busy -> 409 and running progress", TestBusyAndProgress);
         await RunAsync("server: disabled -> 503", TestDisabled);
         await RunAsync("server: validation and JSON errors -> 400", TestServerValidationErrors);
@@ -315,6 +318,14 @@ internal static class Program
             new LockRequest { Unlock = new() { MakeDisc("u") } }, catalogs).Count, "valid unlock only");
         AssertEqual(0, JobValidation.ValidateLock(
             new LockRequest { Lock = new() { MakeDisc("a") }, Unlock = new() { MakeDisc("b") } }, catalogs).Count, "lock + unlock");
+        AssertEqual(0, JobValidation.ValidateLock(
+            new LockRequest
+            {
+                Lock = new() { MakeDisc("a") },
+                Unlock = new() { MakeDisc("b") },
+                Dismantle = new() { MakeDisc("d", locked: false) },
+                Unmark = new() { MakeDisc("u") },
+            }, catalogs).Count, "merged lock + unlock + dismantle + unmark");
         AssertEqual(0, JobValidation.ValidateDismantle(new DismantleRequest { Dismantle = new() { MakeDisc("d", locked: false) } }, catalogs).Count, "valid dismantle");
         AssertEqual(0, JobValidation.ValidateDismantle(
             new DismantleRequest { Dismantle = new() { MakeDisc("d", locked: false) }, Unmark = new() { MakeDisc("u", locked: true) } }, catalogs).Count,
@@ -344,6 +355,12 @@ internal static class Program
         AssertContains(string.Join(";", JobValidation.ValidateLock(
             new LockRequest { Lock = new() { MakeDisc("same") }, Unlock = new() { MakeDisc("same") } }, catalogs)),
             "duplicate instruction id", "duplicate id across lists");
+        AssertContains(string.Join(";", JobValidation.ValidateLock(
+            new LockRequest { Lock = new() { MakeDisc("same") }, Dismantle = new() { MakeDisc("same") } }, catalogs)),
+            "duplicate instruction id", "duplicate id across lock and dismantle");
+        AssertContains(string.Join(";", JobValidation.ValidateLock(
+            new LockRequest { Lock = new() { MakeDisc("a") }, Dismantle = new() { MakeDisc("d", locked: true) } }, catalogs)),
+            "locked discs cannot be marked as discarded", "merged dismantle rejects lock true");
 
         // Field rules.
         DiscDto Bad(Action<DiscDto> mutate)
@@ -1018,6 +1035,7 @@ internal static class Program
         AssertEqual(8, warehouseFilter.SetDialog.TotalRows, "set dialog total rows (32 sets)");
         AssertEqual(148, warehouseFilter.Drawer.OpenPoint[0], "warehouse filter button X");
         AssertEqual(207, agentFilter.Drawer.OpenPoint[0], "agent filter button X");
+        AssertTrue(agent.Rectangles.ContainsKey("agentGuidesButton"), "agent profile has Agent Guides detection area");
         AssertEqual(32, warehouseFilter.SetDialog.TotalRows * warehouseFilter.SetDialog.Columns, "set dialog holds 32 sets");
     }
 
@@ -1263,6 +1281,18 @@ internal static class Program
             AssertTrue(Math.Abs(thumb.Height - 300) < 2, $"thumb height {thumb.Height:F2}");
             AssertTrue(WarehouseScrollMotion.IsAtTop(new WarehouseScrollbarThumb(238, 603), 242), "top thumb is at top");
             AssertTrue(!WarehouseScrollMotion.IsAtTop(thumb, 242), "middle thumb is not at top");
+
+            // Capturing only the scrollbar track strip must produce the same measurement.
+            AssertTrue(WarehouseScrollbarProbe.TryGetTrackPixelRect(profile, frame.Size, out var trackRect), "track strip rect available");
+            AssertTrue(trackRect.Width <= 20 && trackRect.Height < frame.Height, $"track strip is narrow ({trackRect.Width}x{trackRect.Height})");
+            using (var crop = frame.Clone(trackRect, frame.PixelFormat))
+            using (var probe = new ProbeFrame(crop, trackRect, frame.Size, profile.StandardScreen))
+            {
+                AssertTrue(WarehouseScrollbarProbe.TryRead(probe, profile, out var croppedThumb, out var croppedError), $"cropped thumb detected ({croppedError})");
+                AssertTrue(
+                    Math.Abs(croppedThumb.Top - thumb.Top) < 0.01 && Math.Abs(croppedThumb.Bottom - thumb.Bottom) < 0.01,
+                    $"cropped thumb equals full-frame thumb ({croppedThumb.Top:F2}/{croppedThumb.Bottom:F2})");
+            }
         }
 
         using (var empty = new Bitmap(1920, 1080))
@@ -1738,18 +1768,63 @@ internal static class Program
             }
         }
 
+        public int SelectCalls;
+
+        /// <summary>Returns a non-matching disc for the next N re-selects (simulates a stale panel).</summary>
+        public int SelectMismatchFirst;
+
+        /// <summary>Ignores the on-the-go callback to exercise the post-scan re-select path.</summary>
+        public bool DisableOnTheGo;
+
         public virtual Task<WarehouseScanReport> ScanAsync(
             CancellationToken cancellationToken,
             Func<ScannedDisc, bool>? shouldStop = null,
-            bool filtered = false)
+            bool filtered = false,
+            Func<ScannedDisc, CancellationToken, Task<bool>>? onScanned = null)
         {
             ScanCalls++;
             ScanFilteredFlags.Add(filtered);
-            return Task.FromResult(Report);
+            return ScanCoreAsync(cancellationToken, shouldStop, onScanned);
+        }
+
+        private async Task<WarehouseScanReport> ScanCoreAsync(
+            CancellationToken cancellationToken,
+            Func<ScannedDisc, bool>? shouldStop,
+            Func<ScannedDisc, CancellationToken, Task<bool>>? onScanned)
+        {
+            if (DisableOnTheGo)
+            {
+                return Report;
+            }
+
+            var discs = new List<ScannedDisc>();
+            foreach (var disc in Report.Discs)
+            {
+                discs.Add(disc);
+                if (onScanned is not null)
+                {
+                    await onScanned(disc, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (shouldStop is not null && shouldStop(disc))
+                {
+                    break;
+                }
+            }
+
+            return Report with { Discs = discs };
         }
 
         public Task<ScannedDisc?> SelectTileAsync(int index, CancellationToken cancellationToken)
         {
+            SelectCalls++;
+            if (SelectMismatchFirst > 0)
+            {
+                SelectMismatchFirst--;
+                return Task.FromResult<ScannedDisc?>(ToEntry(index, new ObservedDisc(
+                    "OtherSet", "1", "S", 0, "atk", Array.Empty<ObservedSubstat>())));
+            }
+
             if (SelectFails || index < 0 || index >= Live.Count)
             {
                 return Task.FromResult<ScannedDisc?>(null);
@@ -1758,7 +1833,13 @@ internal static class Program
             return Task.FromResult<ScannedDisc?>(ToEntry(index, Live[index]));
         }
 
-        public Task<ScannedDisc?> PressKeyAsync(char key, int index, CancellationToken cancellationToken)
+        public Task<ScannedDisc?> PressKeyAsync(char key, int index, CancellationToken cancellationToken) =>
+            PressCore(key, index);
+
+        public Task<ScannedDisc?> PressSelectedKeyAsync(char key, int index, CancellationToken cancellationToken) =>
+            PressCore(key, index);
+
+        private Task<ScannedDisc?> PressCore(char key, int index)
         {
             Keys.Add(key);
             if (PressFails || index < 0 || index >= Live.Count)
@@ -1853,11 +1934,16 @@ internal static class Program
             (await Run(JobAction.Dismantle, discardedReport, alreadyDismantle)).Outcome, "already discarded");
         AssertEqual(0, alreadyDismantle.Keys.Count, "already discarded presses nothing");
 
+        // A locked disc is unlocked with T and then marked with R (never R on a locked disc).
         var lockedDismantle = new FakeActionSource(lockedReport);
-        var refused = await Run(JobAction.Dismantle, lockedReport, lockedDismantle);
-        AssertEqual(InstructionOutcome.UiError, refused.Outcome, "locked disc never dismantled");
-        AssertContains(refused.Message ?? "", "refusing", "locked dismantle message");
-        AssertEqual(0, lockedDismantle.Keys.Count, "locked dismantle presses nothing");
+        var unlockedThenDiscarded = await Run(JobAction.Dismantle, lockedReport, lockedDismantle);
+        AssertEqual(InstructionOutcome.Success, unlockedThenDiscarded.Outcome, "locked disc is unlocked then dismantled");
+        AssertEqual("T,R", string.Join(",", lockedDismantle.Keys), "locked dismantle presses T then R");
+        AssertTrue(!lockedDismantle.Live[0].Locked && lockedDismantle.Live[0].Discarded, "locked disc unlocked and discarded");
+        AssertContains(unlockedThenDiscarded.Message ?? "", "pressed T then R", "locked dismantle message notes both keys");
+
+        var lockedDryRun = await Run(JobAction.Dismantle, lockedReport, new FakeActionSource(lockedReport), dryRun: true);
+        AssertContains(lockedDryRun.Message ?? "", "would press T then R", "locked dismantle dry-run key hint");
 
         var unmarkSource = new FakeActionSource(discardedReport);
         var unmarkResult = await Run(JobAction.Unmark, discardedReport, unmarkSource);
@@ -1876,20 +1962,174 @@ internal static class Program
         AssertContains(dryRun.Message ?? "", "Dry run", "dry run prefix");
         AssertContains(dryRun.Message ?? "", "would press T", "dry run key hint");
 
-        var ignoring = new FakeActionSource(unlockedReport) { PressIgnoresKey = true };
+        var ignoring = new FakeActionSource(unlockedReport) { PressIgnoresKey = true, DisableOnTheGo = true };
         var retry = await Run(JobAction.Lock, unlockedReport, ignoring);
         AssertEqual(InstructionOutcome.UiError, retry.Outcome, "unverified press fails after retries");
         AssertEqual(2, ignoring.Keys.Count, "retry presses once more");
 
-        var selectFails = new FakeActionSource(unlockedReport) { SelectFails = true };
+        var selectFails = new FakeActionSource(unlockedReport) { SelectFails = true, DisableOnTheGo = true };
         var reRead = await Run(JobAction.Lock, unlockedReport, selectFails);
         AssertEqual(InstructionOutcome.OcrError, reRead.Outcome, "failed re-read is ocr_error");
+        AssertEqual(2, selectFails.SelectCalls, "failed re-read is retried once");
         AssertEqual(0, selectFails.Keys.Count, "failed re-read presses nothing");
 
-        var pressFails = new FakeActionSource(unlockedReport) { PressFails = true };
+        // A stale panel that does not match the instruction is re-selected once and then succeeds.
+        var mismatch = new FakeActionSource(unlockedReport) { SelectMismatchFirst = 1, DisableOnTheGo = true };
+        var mismatchResult = await Run(JobAction.Lock, unlockedReport, mismatch);
+        AssertEqual(InstructionOutcome.Success, mismatchResult.Outcome, "panel mismatch is retried after re-select");
+        AssertEqual(2, mismatch.SelectCalls, "panel mismatch triggers a second re-select");
+        AssertEqual(1, mismatch.Keys.Count, "panel mismatch presses only after the matching re-read");
+
+        var pressFails = new FakeActionSource(unlockedReport) { PressFails = true, DisableOnTheGo = true };
         var pressNull = await Run(JobAction.Lock, unlockedReport, pressFails);
         AssertEqual(InstructionOutcome.UiError, pressNull.Outcome, "null post-press fails after retries");
         AssertEqual(2, pressFails.Keys.Count, "null post-press retry presses once more");
+
+        // On-the-go: the matching disc is acted on while the scan reads it, the scan stops as
+        // soon as every target is resolved, and no tile is re-selected afterwards.
+        var discA = MakeDisc("og-a");
+        var discB = MakeDisc("og-b", mainStatKey: "atk_");
+        var onTheGoReport = new WarehouseScanReport(
+            WarehouseScanFailure.None,
+            null,
+            3,
+            3000,
+            new[]
+            {
+                ScannedEntry(discA, 0, locked: false),
+                ScannedEntry(MakeDisc("og-other", mainStatKey: "hp_"), 1, locked: false),
+                ScannedEntry(discB, 2, locked: false),
+                ScannedEntry(MakeDisc("og-late", mainStatKey: "def_"), 3, locked: false),
+            });
+        var onTheGoInstructions = new[]
+        {
+            new JobInstruction("og-a", JobAction.Lock, discA, string.Empty),
+            new JobInstruction("og-b", JobAction.Lock, discB, string.Empty),
+        };
+        var onTheGoSource = new FakeActionSource(onTheGoReport);
+        using (var executor = new WarehouseActionExecutor(onTheGoSource))
+        {
+            var firstOnTheGo = await executor.ExecuteAsync(
+                onTheGoInstructions[0],
+                new InstructionExecutionContext("job-otg", 0, 2, false, onTheGoInstructions),
+                CancellationToken.None);
+            AssertEqual(InstructionOutcome.Success, firstOnTheGo.Outcome, "on-the-go first target locked");
+            AssertEqual(2, onTheGoSource.Keys.Count, "on-the-go actions ran during the batch scan for both targets");
+            AssertEqual(0, onTheGoSource.SelectCalls, "on-the-go pressed without re-selecting a tile");
+            AssertTrue(onTheGoSource.Live[0].Locked && onTheGoSource.Live[2].Locked, "both targets locked during the scan");
+
+            var secondOnTheGo = await executor.ExecuteAsync(
+                onTheGoInstructions[1],
+                new InstructionExecutionContext("job-otg", 1, 2, false, onTheGoInstructions),
+                CancellationToken.None);
+            AssertEqual(InstructionOutcome.Success, secondOnTheGo.Outcome, "on-the-go second target resolved from the scan");
+            AssertEqual(1, onTheGoSource.ScanCalls, "one scan for the batch");
+            AssertEqual(2, onTheGoSource.Keys.Count, "exactly one key per target");
+            AssertEqual(0, onTheGoSource.SelectCalls, "second instruction did not re-select a tile");
+            AssertTrue(onTheGoSource.Live[0].Locked && onTheGoSource.Live[2].Locked, "both targets locked in game");
+        }
+
+        // Merged triage job: lock and discard instructions act in the same scan. A locked
+        // discard target gets T then R on its selected tile.
+        var mergeLock = MakeDisc("mg-lock");
+        var mergeDiscard = MakeDisc("mg-discard", mainStatKey: "atk_");
+        var mergeReport = new WarehouseScanReport(
+            WarehouseScanFailure.None,
+            null,
+            2,
+            3000,
+            new[]
+            {
+                ScannedEntry(mergeLock, 0, locked: false),
+                ScannedEntry(mergeDiscard, 1, locked: true),
+            });
+        var mergeInstructions = new[]
+        {
+            new JobInstruction("mg-lock", JobAction.Lock, mergeLock, string.Empty),
+            new JobInstruction("mg-discard", JobAction.Dismantle, mergeDiscard, string.Empty),
+        };
+        var mergeSource = new FakeActionSource(mergeReport);
+        using (var executor = new WarehouseActionExecutor(mergeSource))
+        {
+            var mergeLockResult = await executor.ExecuteAsync(
+                mergeInstructions[0],
+                new InstructionExecutionContext("job-merge", 0, 2, false, mergeInstructions),
+                CancellationToken.None);
+            AssertEqual(InstructionOutcome.Success, mergeLockResult.Outcome, "merged lock succeeds during the scan");
+            var mergeDiscardResult = await executor.ExecuteAsync(
+                mergeInstructions[1],
+                new InstructionExecutionContext("job-merge", 1, 2, false, mergeInstructions),
+                CancellationToken.None);
+            AssertEqual(InstructionOutcome.Success, mergeDiscardResult.Outcome, "merged discard succeeds during the same scan");
+            AssertEqual(1, mergeSource.ScanCalls, "merged lock and discard share one scan");
+            AssertEqual(0, mergeSource.SelectCalls, "merged actions press without re-selecting tiles");
+            AssertEqual("T,T,R", string.Join(",", mergeSource.Keys), "merged presses lock T then unlock T and discard R");
+            AssertTrue(mergeSource.Live[0].Locked, "merged lock target locked");
+            AssertTrue(!mergeSource.Live[1].Locked && mergeSource.Live[1].Discarded, "merged discard target unlocked and discarded");
+        }
+
+        // Duplicate discs: two instructions with the same fingerprint must act on two separate
+        // tiles. The second duplicate is not reported as already correct on the first tile.
+        var dup = MakeDisc("dup");
+        var dupReport = new WarehouseScanReport(
+            WarehouseScanFailure.None,
+            null,
+            2,
+            3000,
+            new[]
+            {
+                ScannedEntry(dup, 0, locked: false),
+                ScannedEntry(dup, 1, locked: false),
+            });
+        var dupInstructions = new[]
+        {
+            new JobInstruction("dup-1", JobAction.Lock, dup, string.Empty),
+            new JobInstruction("dup-2", JobAction.Lock, dup, string.Empty),
+        };
+        var dupSource = new FakeActionSource(dupReport);
+        using (var executor = new WarehouseActionExecutor(dupSource))
+        {
+            var dupFirst = await executor.ExecuteAsync(
+                dupInstructions[0],
+                new InstructionExecutionContext("job-dup", 0, 2, false, dupInstructions),
+                CancellationToken.None);
+            var dupSecond = await executor.ExecuteAsync(
+                dupInstructions[1],
+                new InstructionExecutionContext("job-dup", 1, 2, false, dupInstructions),
+                CancellationToken.None);
+            AssertEqual(InstructionOutcome.Success, dupFirst.Outcome, "duplicate lock first succeeds");
+            AssertEqual(InstructionOutcome.Success, dupSecond.Outcome, "duplicate lock second locks the other tile");
+            AssertEqual("T,T", string.Join(",", dupSource.Keys), "duplicate lock presses T twice");
+            AssertEqual(1, dupSource.ScanCalls, "duplicate lock uses one scan");
+            AssertEqual(0, dupSource.SelectCalls, "duplicate lock does not re-select tiles");
+            AssertTrue(dupSource.Live[0].Locked && dupSource.Live[1].Locked, "both duplicate tiles locked");
+        }
+
+        // Same duplicate case through the post-scan re-select path: each tile is claimed once.
+        var dupPostSource = new FakeActionSource(dupReport) { DisableOnTheGo = true };
+        using (var executor = new WarehouseActionExecutor(dupPostSource))
+        {
+            var postFirst = await executor.ExecuteAsync(
+                dupInstructions[0],
+                new InstructionExecutionContext("job-dup-post", 0, 2, false, dupInstructions),
+                CancellationToken.None);
+            var postSecond = await executor.ExecuteAsync(
+                dupInstructions[1],
+                new InstructionExecutionContext("job-dup-post", 1, 2, false, dupInstructions),
+                CancellationToken.None);
+            AssertEqual(InstructionOutcome.Success, postFirst.Outcome, "post-scan duplicate first succeeds");
+            AssertEqual(InstructionOutcome.Success, postSecond.Outcome, "post-scan duplicate second locks the other tile");
+            AssertEqual("T,T", string.Join(",", dupPostSource.Keys), "post-scan duplicate presses T twice");
+            AssertEqual(1, dupPostSource.ScanCalls, "post-scan duplicate uses one scan");
+            AssertTrue(dupPostSource.Live[0].Locked && dupPostSource.Live[1].Locked, "post-scan both duplicate tiles locked");
+        }
+
+        // On-the-go press that cannot be verified: the post-scan path re-selects and retries.
+        var retryOnTheGoSource = new FakeActionSource(unlockedReport) { PressIgnoresKey = true };
+        var retryOnTheGo = await Run(JobAction.Lock, unlockedReport, retryOnTheGoSource);
+        AssertEqual(InstructionOutcome.UiError, retryOnTheGo.Outcome, "unverified on-the-go press falls back and fails after retries");
+        AssertTrue(retryOnTheGoSource.Keys.Count == 3, $"one on-the-go press plus two re-select presses ({retryOnTheGoSource.Keys.Count})");
+        AssertEqual(2, retryOnTheGoSource.SelectCalls, "fallback path re-selected twice");
 
         var other = MakeDisc("other", mainStatKey: "atk_");
         var notFoundReport = new WarehouseScanReport(
@@ -1944,7 +2184,7 @@ internal static class Program
             CancellationToken.None).ConfigureAwait(false);
 
         AssertEqual(InstructionOutcome.Success, first.Outcome, "first lock succeeds");
-        AssertEqual(InstructionOutcome.AlreadyCorrect, second.Outcome, "second lock is already correct after the first");
+        AssertEqual(InstructionOutcome.NotFound, second.Outcome, "second instruction does not reuse the claimed tile");
         AssertEqual(1, source.ScanCalls, "one scan per job");
         AssertEqual(1, source.Keys.Count, "only one key press for the state change");
     }
@@ -2049,6 +2289,15 @@ internal static class Program
         AssertEqual(1, allBatch.Count, "single batch when cap covers all sets");
         AssertTrue(allBatch[0].SkipFilter, "full catalog + all partitions skips filter");
         AssertTrue(!allBatch[0].HasFilter, "skipped batch has no filter");
+        AssertEqual(0, allBatch[0].Partitions.Length, "all six partitions are dropped from the batch");
+
+        // Six partitions with a few sets: the set filter stays, but no slot button is selected.
+        var sixSlots = Enumerable.Range(1, 6)
+            .Select(n => Instr($"p{n}", "AlphaSet", n.ToString()))
+            .ToArray();
+        var sixBatch = DriveDiscFilterPlanner.BuildWarehouseBatches(sixSlots, 4, 32);
+        AssertEqual(0, sixBatch[0].Partitions.Length, "all six slots select no partition");
+        AssertTrue(sixBatch[0].HasFilter, "set filter still narrows the list with all slots");
 
         // Agent equipment applies only the set portion.
         var agentRequest = DriveDiscFilterPlanner.ForAgentSet("WoodpeckerElectro");
@@ -2183,10 +2432,88 @@ internal static class Program
         AssertTrue(!FilterProbe.IsCellOccupied(occupied, profile, 0, 1), "untouched neighboring cell stays empty");
     }
 
+    private static void TestProbeRegionMapping()
+    {
+        var profile = ScanProfileFile.Load().ResolveRequired("warehouse-en-1920x1080");
+        const int width = 192;
+        const int height = 108;
+        var redPoint = new[] { 300, 300 };
+        var partitionPoint = new[] { 500, 500 };
+        var markRect = new[] { 700, 700, 760, 740 };
+        var activeRect = new[] { 1000, 200, 1070, 270 };
+        using var full = new Bitmap(width, height);
+        using (var graphics = Graphics.FromImage(full))
+        {
+            graphics.Clear(Color.Black);
+            FillStandard(FilterProbe.RectAround(redPoint, FilterProbe.CloseButtonHalfWidth, FilterProbe.CloseButtonHalfHeight),
+                Color.FromArgb(220, 40, 40));
+            FillStandard(FilterProbe.RectAround(partitionPoint, FilterProbe.SelectedButtonHalfWidth, FilterProbe.SelectedButtonHalfHeight),
+                Color.FromArgb(0, 139, 255));
+            FillStandard(markRect, Color.FromArgb(254, 222, 0));
+            FillStandard(activeRect, Color.FromArgb(0, 139, 255));
+
+            void FillStandard(int[] rect, Color color)
+            {
+                var sx = width / 1920.0;
+                var sy = height / 1080.0;
+                var left = (int)Math.Floor(rect[0] * sx);
+                var top = (int)Math.Floor(rect[1] * sy);
+                var right = (int)Math.Ceiling(rect[2] * sx);
+                var bottom = (int)Math.Ceiling(rect[3] * sy);
+                using var brush = new SolidBrush(color);
+                graphics.FillRectangle(brush, left, top, Math.Max(1, right - left), Math.Max(1, bottom - top));
+            }
+        }
+
+        var fullSize = new Size(width, height);
+
+        // Cropped probe frame covering only the red button region.
+        var redStandard = FilterProbe.RectAround(redPoint, FilterProbe.CloseButtonHalfWidth, FilterProbe.CloseButtonHalfHeight);
+        var redPixels = FilterProbe.ScaleRect(profile, fullSize, Rectangle.FromLTRB(redStandard[0], redStandard[1], redStandard[2], redStandard[3]));
+        using (var crop = full.Clone(redPixels, full.PixelFormat))
+        using (var frame = new ProbeFrame(crop, redPixels, fullSize, profile.StandardScreen))
+        {
+            AssertTrue(FilterProbe.IsRedButton(full, profile, redPoint), "full frame red button detected");
+            AssertTrue(FilterProbe.IsRedButton(frame, profile, redPoint), "region frame red button detected");
+            AssertTrue(frame.Width < width || frame.Height < height, $"red probe captured a smaller region ({frame.Width}x{frame.Height})");
+            AssertTrue(!FilterProbe.IsRedButton(frame, profile, new[] { 1500, 900 }), "region frame rejects non-red point");
+            AssertEqual(Rectangle.Empty, frame.MapRect(markRect), "rect outside captured region does not map");
+        }
+
+        // Each probe type must give the same answer from a cropped region as from the full frame.
+        var partitionStandard = FilterProbe.RectAround(partitionPoint, FilterProbe.SelectedButtonHalfWidth, FilterProbe.SelectedButtonHalfHeight);
+        var partitionPixels = FilterProbe.ScaleRect(profile, fullSize, Rectangle.FromLTRB(partitionStandard[0], partitionStandard[1], partitionStandard[2], partitionStandard[3]));
+        using (var crop = full.Clone(partitionPixels, full.PixelFormat))
+        using (var frame = new ProbeFrame(crop, partitionPixels, fullSize, profile.StandardScreen))
+        {
+            AssertTrue(FilterProbe.IsButtonSelected(full, profile, partitionPoint), "full frame selected button detected");
+            AssertTrue(FilterProbe.IsButtonSelected(frame, profile, partitionPoint), "region frame selected button detected");
+            AssertTrue(!FilterProbe.IsButtonSelected(frame, profile, redPoint), "region frame rejects unselected point");
+        }
+
+        var markPixels = FilterProbe.ScaleRect(profile, fullSize, Rectangle.FromLTRB(markRect[0], markRect[1], markRect[2], markRect[3]));
+        using (var crop = full.Clone(markPixels, full.PixelFormat))
+        using (var frame = new ProbeFrame(crop, markPixels, fullSize, profile.StandardScreen))
+        {
+            AssertTrue(FilterProbe.IsSetMarkSelected(full, profile, markRect), "full frame set mark detected");
+            AssertTrue(FilterProbe.IsSetMarkSelected(frame, profile, markRect), "region frame set mark detected");
+            AssertTrue(FilterProbe.BlueFraction(frame, profile, markRect) < FilterProbe.BlueMinimumFraction, "region frame does not report blue on yellow mark");
+        }
+
+        var activePixels = FilterProbe.ScaleRect(profile, fullSize, Rectangle.FromLTRB(activeRect[0], activeRect[1], activeRect[2], activeRect[3]));
+        using (var crop = full.Clone(activePixels, full.PixelFormat))
+        using (var frame = new ProbeFrame(crop, activePixels, fullSize, profile.StandardScreen))
+        {
+            AssertTrue(FilterProbe.IsFilterButtonActive(full, profile, activeRect), "full frame active filter detected");
+            AssertTrue(FilterProbe.IsFilterButtonActive(frame, profile, activeRect), "region frame active filter detected");
+            AssertTrue(FilterProbe.BlueFraction(frame, profile, activeRect) > 0.5, "region frame blue fraction matches blue fill");
+        }
+    }
+
     private sealed class FakeFilterDevice : IFilterDevice
     {
-        private const int FrameWidth = 192;
-        private const int FrameHeight = 108;
+        public const int FrameWidth = 192;
+        public const int FrameHeight = 108;
         private readonly ScanProfile _profile;
         private readonly GameCatalogs _catalogs;
         private readonly List<string> _keys;
@@ -2200,7 +2527,113 @@ internal static class Program
         public bool Blank;
         public bool IgnoreControls;
         public bool StuckActive;
+        public bool AgentGuidesVisible;
         public int ScrollRow;
+
+        public bool IsAgentGuidesVisible() => AgentGuidesVisible;
+
+        /// <summary>Action keys whose next click(s) are dropped (simulates a click the game missed).</summary>
+        public readonly Dictionary<string, int> DropNextClicks = new(StringComparer.Ordinal);
+
+        /// <summary>Clicking one tile also selects another (simulates a tile already marked before its turn).</summary>
+        public readonly Dictionary<string, string> ClickAlsoSelects = new(StringComparer.Ordinal);
+
+        /// <summary>Number of injected delay ticks a state change stays invisible for (simulates UI lag).</summary>
+        public int VisibleDelayPolls;
+
+        /// <summary>Delay ticks after Confirm before the drawer's selected-set rows render.</summary>
+        public int SelectedRowsDelayPolls;
+        public int CaptureCalls;
+        public int DelayCalls;
+
+        private int _lagPollsRemaining;
+        private bool _lagPending;
+        private bool _selectedRowsVisible = true;
+        private int _selectedRowsPollsRemaining;
+        private bool _visDrawerOpen;
+        private bool _visDialogOpen;
+        private bool _visApplied;
+        private bool _visBlank;
+        private bool _visStuckActive;
+        private int[] _visPartitions = Array.Empty<int>();
+        private string[] _visSets = Array.Empty<string>();
+        private string[] _visSelectedRows = Array.Empty<string>();
+        private int _visScrollRow;
+
+        private void MarkChanged()
+        {
+            if (VisibleDelayPolls <= 0)
+            {
+                CopyVisible();
+                _lagPending = false;
+                _lagPollsRemaining = 0;
+                return;
+            }
+
+            // A state change becomes visible only after the injected delay advances
+            // VisibleDelayPolls times: tests stay fast because the delay is virtual.
+            _lagPending = true;
+            _lagPollsRemaining = VisibleDelayPolls;
+        }
+
+        /// <summary>
+        /// Virtual delay hook passed to the controller. It advances the simulated UI state one
+        /// poll per call and completes synchronously so the whole suite stays fast and deterministic.
+        /// </summary>
+        public Task DelayAsync(int milliseconds, CancellationToken cancellationToken)
+        {
+            _ = milliseconds;
+            cancellationToken.ThrowIfCancellationRequested();
+            DelayCalls++;
+            if (_lagPending && VisibleDelayPolls > 0)
+            {
+                _lagPollsRemaining--;
+                if (_lagPollsRemaining <= 0)
+                {
+                    CopyVisible();
+                    _lagPending = false;
+                    _lagPollsRemaining = 0;
+                }
+            }
+
+            if (!_selectedRowsVisible && SelectedRowsDelayPolls > 0)
+            {
+                _selectedRowsPollsRemaining--;
+                if (_selectedRowsPollsRemaining <= 0)
+                {
+                    _selectedRowsVisible = true;
+                    if (!_lagPending)
+                    {
+                        CopyVisible();
+                    }
+                }
+            }
+
+            return Task.CompletedTask;
+        }
+
+        private void SyncVisible()
+        {
+            if (VisibleDelayPolls <= 0)
+            {
+                CopyVisible();
+                _lagPending = false;
+                _lagPollsRemaining = 0;
+            }
+        }
+
+        private void CopyVisible()
+        {
+            _visDrawerOpen = DrawerOpen;
+            _visDialogOpen = DialogOpen;
+            _visApplied = Applied;
+            _visBlank = Blank;
+            _visStuckActive = StuckActive;
+            _visPartitions = SelectedPartitions.ToArray();
+            _visSets = SelectedSets.ToArray();
+            _visSelectedRows = _selectedRowsVisible ? SelectedSets.ToArray() : Array.Empty<string>();
+            _visScrollRow = ScrollRow;
+        }
 
         public FakeFilterDevice(FilterContext context, ScanProfile warehouse, ScanProfile agent, GameCatalogs catalogs)
         {
@@ -2216,27 +2649,57 @@ internal static class Program
         {
             SelectedSets.Add(setKey);
             Applied = true;
+            MarkChanged();
+        }
+
+        public readonly List<Rectangle> RegionCaptures = new();
+
+        public ProbeFrame CaptureRegion(int[] standardRect)
+        {
+            var standard = new Rectangle(0, 0, _profile.StandardScreen[0], _profile.StandardScreen[1]);
+            var bounds = Rectangle.Intersect(
+                Rectangle.FromLTRB(
+                    Math.Min(standardRect[0], standardRect[2]),
+                    Math.Min(standardRect[1], standardRect[3]),
+                    Math.Max(standardRect[0], standardRect[2]),
+                    Math.Max(standardRect[1], standardRect[3])),
+                standard);
+            if (bounds.Width <= 0 || bounds.Height <= 0)
+            {
+                bounds = new Rectangle(0, 0, 1, 1);
+            }
+
+            var pixel = FilterProbe.ScaleRect(_profile, new Size(FrameWidth, FrameHeight), bounds);
+            RegionCaptures.Add(pixel);
+            using var full = Capture();
+            var crop = full.Clone(pixel, full.PixelFormat);
+            return new ProbeFrame(crop, pixel, new Size(FrameWidth, FrameHeight), _profile.StandardScreen);
         }
 
         public Bitmap Capture()
         {
+            CaptureCalls++;
+            SyncVisible();
             var frame = new Bitmap(FrameWidth, FrameHeight);
             using var graphics = Graphics.FromImage(frame);
             graphics.Clear(Color.Black);
-            if (Blank)
+            if (_visBlank)
             {
                 return frame;
             }
 
+            // A real game frame always has lit UI content; blank captures are modelled by the
+            // early black return above so the frame-sanity check distinguishes the two.
+            graphics.Clear(Color.FromArgb(30, 32, 38));
             var blue = Color.FromArgb(0, 139, 255);
             var red = Color.FromArgb(220, 40, 40);
             var yellow = Color.FromArgb(254, 222, 0);
 
-            if (DialogOpen)
+            if (_visDialogOpen)
             {
                 // Tile bodies make scroll motion visible in the dialog grid pixels; the shade
                 // depends on the tile position so a scrolled page shows different pixels.
-                foreach (var (row, column, key) in VisibleTiles())
+                foreach (var (row, column, key) in VisibleTiles(_visScrollRow))
                 {
                     var topLeft = CellTopLeft(row, column);
                     var shade = 30 + (_keys.IndexOf(key) * 6);
@@ -2244,7 +2707,7 @@ internal static class Program
                         topLeft[0] + 8, topLeft[1] + 8,
                         topLeft[0] + Dialog.CellWidth - 8, topLeft[1] + Dialog.CellHeight - 8,
                         Color.FromArgb(shade, shade, shade));
-                    if (!SelectedSets.Contains(key))
+                    if (!_visSets.Contains(key))
                     {
                         continue;
                     }
@@ -2258,7 +2721,7 @@ internal static class Program
 
             // The drawer sits behind the Filter Sets dialog, so its selected rows are hidden
             // while the dialog is open and must not cover dialog tile marks.
-            for (var index = 0; index < SelectedSets.Count && !DialogOpen; index++)
+            for (var index = 0; index < _visSelectedRows.Length && !_visDialogOpen; index++)
             {
                 var rows = Drawer.SetSelectedRowsRect;
                 var top = rows[1] + (index * Drawer.SelectedRowPitch);
@@ -2267,7 +2730,7 @@ internal static class Program
 
             for (var index = 0; index < Drawer.PartitionPoints.Count; index++)
             {
-                if (!SelectedPartitions.Contains(index + 1))
+                if (!_visPartitions.Contains(index + 1))
                 {
                     continue;
                 }
@@ -2278,13 +2741,13 @@ internal static class Program
                     point[0] + FilterProbe.SelectedButtonHalfWidth, point[1] + FilterProbe.SelectedButtonHalfHeight, blue);
             }
 
-            if (StuckActive || (Applied && !Blank))
+            if (_visStuckActive || (_visApplied && !_visBlank))
             {
                 var active = Drawer.ActiveProbeRect;
                 FillStandard(graphics, active[0], active[1], active[2], active[3], blue);
             }
 
-            if (DrawerOpen)
+            if (_visDrawerOpen)
             {
                 var point = Drawer.ClosePoint;
                 FillStandard(graphics,
@@ -2292,7 +2755,7 @@ internal static class Program
                     point[0] + FilterProbe.CloseButtonHalfWidth, point[1] + FilterProbe.CloseButtonHalfHeight, red);
             }
 
-            if (DialogOpen)
+            if (_visDialogOpen)
             {
                 var point = Dialog.ClosePoint;
                 FillStandard(graphics,
@@ -2305,10 +2768,8 @@ internal static class Program
 
         public void Click(int[] standardPoint)
         {
-            if (IgnoredClick(standardPoint))
-            {
-                return;
-            }
+            IgnoredClick(standardPoint);
+            MarkChanged();
         }
 
         private bool IgnoredClick(int[] point)
@@ -2318,30 +2779,40 @@ internal static class Program
                 if (Near(point, Dialog.ClosePoint))
                 {
                     Actions.Add("dialogClose");
-                    if (!IgnoreControls) DialogOpen = false;
+                    if (!IgnoreControls && !ShouldDrop("dialogClose")) DialogOpen = false;
                     return true;
                 }
 
                 if (Near(point, Dialog.ResetPoint))
                 {
                     Actions.Add("dialogReset");
-                    if (!IgnoreControls) SelectedSets.Clear();
+                    if (!IgnoreControls && !ShouldDrop("dialogReset")) SelectedSets.Clear();
                     return true;
                 }
 
                 if (Near(point, Dialog.ConfirmPoint))
                 {
                     Actions.Add("confirm");
-                    if (!IgnoreControls)
+                    if (!IgnoreControls && !ShouldDrop("confirm"))
                     {
                         DialogOpen = false;
                         Applied = SelectedPartitions.Count > 0 || SelectedSets.Count > 0;
+                        if (SelectedRowsDelayPolls > 0)
+                        {
+                            _selectedRowsVisible = false;
+                            _selectedRowsPollsRemaining = SelectedRowsDelayPolls;
+                        }
+                        else
+                        {
+                            _selectedRowsVisible = true;
+                            _selectedRowsPollsRemaining = 0;
+                        }
                     }
 
                     return true;
                 }
 
-                foreach (var (row, column, key) in VisibleTiles())
+                foreach (var (row, column, key) in VisibleTiles(ScrollRow))
                 {
                     var topLeft = CellTopLeft(row, column);
                     var center = new[]
@@ -2352,11 +2823,16 @@ internal static class Program
                     if (Near(point, center))
                     {
                         Actions.Add($"tile:{key}");
-                        if (!IgnoreControls)
+                        if (!IgnoreControls && !ShouldDrop($"tile:{key}"))
                         {
                             if (!SelectedSets.Remove(key))
                             {
                                 SelectedSets.Add(key);
+                            }
+
+                            if (ClickAlsoSelects.TryGetValue(key, out var alsoSelected) && !SelectedSets.Contains(alsoSelected))
+                            {
+                                SelectedSets.Add(alsoSelected);
                             }
                         }
 
@@ -2371,25 +2847,27 @@ internal static class Program
             if (Near(point, Drawer.OpenPoint))
             {
                 Actions.Add("open");
-                if (!IgnoreControls) DrawerOpen = true;
+                if (!IgnoreControls && !ShouldDrop("open")) DrawerOpen = true;
                 return true;
             }
 
             if (Near(point, Drawer.ClosePoint))
             {
                 Actions.Add("close");
-                if (!IgnoreControls) DrawerOpen = false;
+                if (!IgnoreControls && !ShouldDrop("close")) DrawerOpen = false;
                 return true;
             }
 
             if (Near(point, Drawer.ResetPoint))
             {
                 Actions.Add("reset");
-                if (!IgnoreControls)
+                if (!IgnoreControls && !ShouldDrop("reset"))
                 {
                     SelectedPartitions.Clear();
                     SelectedSets.Clear();
                     Applied = false;
+                    _selectedRowsVisible = true;
+                    _selectedRowsPollsRemaining = 0;
                 }
 
                 return true;
@@ -2398,7 +2876,7 @@ internal static class Program
             if (Near(point, Drawer.SetSelectPoint))
             {
                 Actions.Add("setSelect");
-                if (!IgnoreControls)
+                if (!IgnoreControls && !ShouldDrop("setSelect"))
                 {
                     DialogOpen = true;
                     ScrollRow = 0;
@@ -2413,7 +2891,7 @@ internal static class Program
                 {
                     var partition = index + 1;
                     Actions.Add($"partition:{partition}");
-                    if (!IgnoreControls && !SelectedPartitions.Remove(partition))
+                    if (!IgnoreControls && !ShouldDrop($"partition:{partition}") && !SelectedPartitions.Remove(partition))
                     {
                         SelectedPartitions.Add(partition);
                     }
@@ -2426,23 +2904,45 @@ internal static class Program
             return true;
         }
 
+        private bool ShouldDrop(string action)
+        {
+            if (!DropNextClicks.TryGetValue(action, out var remaining) || remaining <= 0)
+            {
+                return false;
+            }
+
+            if (remaining == 1)
+            {
+                DropNextClicks.Remove(action);
+            }
+            else
+            {
+                DropNextClicks[action] = remaining - 1;
+            }
+
+            return true;
+        }
+
         public void Wheel(int[] standardPoint, int delta)
         {
             Actions.Add($"wheel:{delta}");
-            if (IgnoreControls)
+            if (!IgnoreControls)
             {
-                return;
+                var maxScroll = Math.Max(0, Dialog.TotalRows - Dialog.VisibleRows);
+                ScrollRow = delta > 0 ? Math.Max(0, ScrollRow - 1) : Math.Min(maxScroll, ScrollRow + 1);
             }
 
-            var maxScroll = Math.Max(0, Dialog.TotalRows - Dialog.VisibleRows);
-            ScrollRow = delta > 0 ? Math.Max(0, ScrollRow - 1) : Math.Min(maxScroll, ScrollRow + 1);
+            MarkChanged();
         }
 
         public IReadOnlyList<Rectangle> FindNameLines(Bitmap frame, Rectangle standardNameRect) =>
             Array.Empty<Rectangle>();
 
+        public int RecognizeCalls;
+
         public IReadOnlyList<string> Recognize(Bitmap frame, IReadOnlyList<Rectangle> standardRects)
         {
+            RecognizeCalls++;
             var results = new List<string>();
             foreach (var rect in standardRects)
             {
@@ -2454,9 +2954,9 @@ internal static class Program
 
         private string RecognizeOne(Rectangle rect)
         {
-            if (DialogOpen)
+            if (_visDialogOpen)
             {
-                foreach (var (row, column, key) in VisibleTiles())
+                foreach (var (row, column, key) in VisibleTiles(_visScrollRow))
                 {
                     if (SameRect(rect, TileNameRect(row, column)))
                     {
@@ -2465,14 +2965,14 @@ internal static class Program
                 }
             }
 
-            for (var index = 0; index < SelectedSets.Count; index++)
+            for (var index = 0; index < _visSelectedRows.Length; index++)
             {
                 var rows = Drawer.SetSelectedRowsRect;
                 var top = rows[1] + (index * Drawer.SelectedRowPitch);
                 var rowRect = new Rectangle(rows[0], top, rows[2] - rows[0], Math.Max(1, rows[3] - rows[1]));
                 if (SameRect(rect, rowRect))
                 {
-                    var key = SelectedSets[index];
+                    var key = _visSelectedRows[index];
                     return $"{_catalogs.DiscSetName(key) ?? key} - DEF×17";
                 }
             }
@@ -2480,13 +2980,13 @@ internal static class Program
             return string.Empty;
         }
 
-        private IEnumerable<(int Row, int Column, string Key)> VisibleTiles()
+        private IEnumerable<(int Row, int Column, string Key)> VisibleTiles(int scrollRow)
         {
             for (var row = 0; row < Dialog.VisibleRows; row++)
             {
                 for (var column = 0; column < Dialog.Columns; column++)
                 {
-                    var index = ((ScrollRow + row) * Dialog.Columns) + column;
+                    var index = ((scrollRow + row) * Dialog.Columns) + column;
                     if (index >= 0 && index < _keys.Count)
                     {
                         yield return (row, column, _keys[index]);
@@ -2546,12 +3046,12 @@ internal static class Program
         var profiles = ScanProfileFile.Load();
         var warehouse = profiles.ResolveRequired("warehouse-en-1920x1080");
         var agent = profiles.ResolveRequired("agent-en-1920x1080");
-        Task NoDelay(int ms, CancellationToken ct) => Task.CompletedTask;
 
         // Warehouse: reset pre-existing filter, partitions before sets, verify, then close.
         var device = new FakeFilterDevice(FilterContext.Warehouse, warehouse, agent, catalogs);
         device.SeedActive("HormonePunk");
-        var controller = new DriveDiscFilterController(device, warehouse, agent, catalogs, delay: NoDelay);
+        var telemetry = new WaitTelemetry();
+        var controller = new DriveDiscFilterController(device, warehouse, agent, catalogs, delay: device.DelayAsync, telemetry: telemetry);
         var applied = await controller.ApplyAsync(
             FilterContext.Warehouse,
             new[] { "WoodpeckerElectro", "MonumentOfTheStar" },
@@ -2563,6 +3063,10 @@ internal static class Program
         AssertEqual("MonumentOfTheStar,WoodpeckerElectro", string.Join(",", device.SelectedSets.OrderBy(s => s, StringComparer.Ordinal)), "selected sets sorted");
         AssertTrue(device.Applied, "filter is active after apply");
         AssertTrue(!device.DrawerOpen && !device.DialogOpen, "drawer and dialog closed after apply");
+        AssertTrue(device.RegionCaptures.Count > 0, "controller probes use region captures");
+        AssertTrue(
+            device.RegionCaptures.All(region => region.Width * region.Height < FakeFilterDevice.FrameWidth * FakeFilterDevice.FrameHeight / 2),
+            $"controller probe captures stay small (largest {device.RegionCaptures.Max(region => region.Width * region.Height)} px)");
         var openIndex = device.Actions.IndexOf("open");
         var resetIndex = device.Actions.IndexOf("reset");
         var firstPartitionIndex = device.Actions.FindIndex(a => a.StartsWith("partition:", StringComparison.Ordinal));
@@ -2582,9 +3086,34 @@ internal static class Program
         AssertTrue(!device.Applied && device.SelectedSets.Count == 0 && device.SelectedPartitions.Count == 0, "reset clears partitions and sets");
         AssertTrue(!device.DrawerOpen && !device.DialogOpen, "drawer closed after reset");
 
+        // All six partitions match every disc: no partition buttons are clicked.
+        var allPartitionDevice = new FakeFilterDevice(FilterContext.Warehouse, warehouse, agent, catalogs);
+        var allPartitionController = new DriveDiscFilterController(
+            allPartitionDevice, warehouse, agent, catalogs, delay: allPartitionDevice.DelayAsync);
+        var allPartitionsApplied = await allPartitionController.ApplyAsync(
+            FilterContext.Warehouse,
+            new[] { "WoodpeckerElectro" },
+            new[] { 1, 2, 3, 4, 5, 6 },
+            CancellationToken.None);
+        AssertTrue(allPartitionsApplied.Applied, $"all-partitions request applies: {allPartitionsApplied.Message}");
+        AssertEqual(0, allPartitionDevice.SelectedPartitions.Count, "all six partitions select none");
+        AssertTrue(
+            !allPartitionDevice.Actions.Any(a => a.StartsWith("partition:", StringComparison.Ordinal)),
+            "all six partitions click no slot button");
+
+        var observedWaits = telemetry.Snapshot();
+        AssertTrue(
+            observedWaits.Any(timing => timing.Action == "filter.drawer.open" && timing.Polls > 0 && !timing.TimedOut),
+            "telemetry records the drawer-open wait with poll count");
+        AssertTrue(
+            observedWaits.Any(timing => timing.Action == "filter.partitions.select" && timing.Polls > 0),
+            "telemetry records the partition-selection wait");
+        AssertTrue(observedWaits.Any(timing => timing.Action == "filter.sets.select"), "telemetry records the set-selection wait");
+        AssertTrue(observedWaits.All(timing => !timing.TimedOut), "successful apply records no timed-out wait");
+
         // All catalog sets (all-sets test): select every set across all dialog pages.
         var allDevice = new FakeFilterDevice(FilterContext.Agent, warehouse, agent, catalogs);
-        var allController = new DriveDiscFilterController(allDevice, warehouse, agent, catalogs, delay: NoDelay)
+        var allController = new DriveDiscFilterController(allDevice, warehouse, agent, catalogs, delay: allDevice.DelayAsync)
         {
             SkipSelectedRowVerification = true,
         };
@@ -2601,7 +3130,7 @@ internal static class Program
 
         // Agent: set portion only, no partition clicks.
         var agentDevice = new FakeFilterDevice(FilterContext.Agent, warehouse, agent, catalogs);
-        var agentController = new DriveDiscFilterController(agentDevice, warehouse, agent, catalogs, delay: NoDelay);
+        var agentController = new DriveDiscFilterController(agentDevice, warehouse, agent, catalogs, delay: agentDevice.DelayAsync);
         var agentApplied = await agentController.ApplyAsync(
             FilterContext.Agent, new[] { "WoodpeckerElectro" }, Array.Empty<int>(), CancellationToken.None);
         AssertTrue(agentApplied.Applied, $"agent filter applies: {agentApplied.Message}");
@@ -2610,15 +3139,27 @@ internal static class Program
         AssertTrue(await agentController.ResetAsync(FilterContext.Agent, CancellationToken.None), "agent reset verifies empty");
         AssertTrue(!agentDevice.Applied, "agent filter cleared");
 
+        // Agent Guides visible at the shared filter-button position: never click that point.
+        var guidesDevice = new FakeFilterDevice(FilterContext.Agent, warehouse, agent, catalogs)
+        {
+            AgentGuidesVisible = true,
+        };
+        var guidesController = new DriveDiscFilterController(guidesDevice, warehouse, agent, catalogs, delay: guidesDevice.DelayAsync);
+        var guidesApplied = await guidesController.ApplyAsync(
+            FilterContext.Agent, new[] { "WoodpeckerElectro" }, Array.Empty<int>(), CancellationToken.None);
+        AssertTrue(!guidesApplied.Applied, "Agent Guides blocks agent filter apply");
+        AssertTrue(!guidesDevice.Actions.Contains("open"), "Agent Guides visible: drawer open was not clicked");
+        AssertTrue(!guidesDevice.Actions.Contains("click:unknown"), "Agent Guides visible: no stray click");
+
         // No filter requested: reset path verifies empty and succeeds.
         var emptyDevice = new FakeFilterDevice(FilterContext.Warehouse, warehouse, agent, catalogs);
-        var emptyController = new DriveDiscFilterController(emptyDevice, warehouse, agent, catalogs, delay: NoDelay);
+        var emptyController = new DriveDiscFilterController(emptyDevice, warehouse, agent, catalogs, delay: emptyDevice.DelayAsync);
         var noFilter = await emptyController.ApplyAsync(FilterContext.Warehouse, Array.Empty<string>(), Array.Empty<int>(), CancellationToken.None);
         AssertTrue(noFilter.Applied, $"empty request resets and succeeds: {noFilter.Message}");
 
         // Unknown set stops before any click.
         var unknownDevice = new FakeFilterDevice(FilterContext.Warehouse, warehouse, agent, catalogs);
-        var unknownController = new DriveDiscFilterController(unknownDevice, warehouse, agent, catalogs, delay: NoDelay);
+        var unknownController = new DriveDiscFilterController(unknownDevice, warehouse, agent, catalogs, delay: unknownDevice.DelayAsync);
         var unknown = await unknownController.ApplyAsync(
             FilterContext.Warehouse, new[] { "TotallyUnknownSet" }, Array.Empty<int>(), CancellationToken.None);
         AssertTrue(!unknown.Applied, "unknown set fails");
@@ -2631,19 +3172,192 @@ internal static class Program
             IgnoreControls = true,
             StuckActive = true,
         };
-        var stuckController = new DriveDiscFilterController(stuckDevice, warehouse, agent, catalogs, delay: NoDelay);
+        var stuckController = new DriveDiscFilterController(stuckDevice, warehouse, agent, catalogs, delay: stuckDevice.DelayAsync);
         var stuck = await stuckController.ApplyAsync(
             FilterContext.Warehouse, new[] { "WoodpeckerElectro" }, new[] { 1 }, CancellationToken.None);
         AssertTrue(!stuck.Applied, "stuck active filter fails apply");
         AssertTrue(!stuck.EmptyFilterVerified, "stuck active filter cannot verify empty state");
 
-        // Apply failure on a blank screen: no active filter indicator, reset fast path verifies empty -> fallback allowed.
+        // Apply failure on a blank screen: a blank capture is never trusted as a verified empty
+        // filter state, so the unfiltered fallback is forbidden.
         var blankDevice = new FakeFilterDevice(FilterContext.Warehouse, warehouse, agent, catalogs) { Blank = true };
-        var blankController = new DriveDiscFilterController(blankDevice, warehouse, agent, catalogs, delay: NoDelay);
+        var blankController = new DriveDiscFilterController(blankDevice, warehouse, agent, catalogs, delay: blankDevice.DelayAsync);
         var blank = await blankController.ApplyAsync(
             FilterContext.Warehouse, new[] { "WoodpeckerElectro" }, new[] { 1 }, CancellationToken.None);
         AssertTrue(!blank.Applied, "blank screen fails apply");
-        AssertTrue(blank.EmptyFilterVerified, "blank screen verifies no active filter -> unfiltered fallback allowed");
+        AssertTrue(!blank.EmptyFilterVerified, "blank capture is not trusted as a verified empty filter");
+        AssertTrue(!await blankController.ResetAsync(FilterContext.Warehouse, CancellationToken.None), "blank capture reset cannot verify empty");
+
+        // Selected-set rows use the measured drawer pitch (58 px for 1920x1080); the old 47 px
+        // pitch read rows 3 and 4 at the wrong band and failed verification.
+        AssertEqual(58, warehouse.Filter!.Drawer.SelectedRowPitch, "warehouse selected-set row pitch");
+        AssertEqual(58, agent.Filter!.Drawer.SelectedRowPitch, "agent selected-set row pitch");
+        var rowLayout = await new DriveDiscFilterController(
+            new FakeFilterDevice(FilterContext.Warehouse, warehouse, agent, catalogs),
+            warehouse,
+            agent,
+            catalogs,
+            delay: (_, _) => Task.CompletedTask).ApplyAsync(
+                FilterContext.Warehouse,
+                new[] { "ThornedRose", "WoodpeckerElectro", "PufferElectro", "InfernoMetal" },
+                Array.Empty<int>(),
+                CancellationToken.None);
+        AssertTrue(rowLayout.Applied, $"four selected-set rows verify with the 58 px pitch: {rowLayout.Message}");
+
+        // Slow UI: every state change stays invisible for a few probes; the event-driven waits
+        // keep polling and still succeed without a fixed settle sleep.
+        var slowDevice = new FakeFilterDevice(FilterContext.Warehouse, warehouse, agent, catalogs)
+        {
+            VisibleDelayPolls = 3,
+        };
+        var slowController = new DriveDiscFilterController(slowDevice, warehouse, agent, catalogs, delay: slowDevice.DelayAsync);
+        var slowApplied = await slowController.ApplyAsync(
+            FilterContext.Warehouse,
+            new[] { "WoodpeckerElectro", "MonumentOfTheStar" },
+            new[] { 2, 1 },
+            CancellationToken.None);
+        AssertTrue(slowApplied.Applied, $"slow UI filter applies: {slowApplied.Message}");
+        AssertEqual("1,2", string.Join(",", slowDevice.SelectedPartitions.OrderBy(p => p)), "slow UI selected partitions");
+        AssertEqual("MonumentOfTheStar,WoodpeckerElectro", string.Join(",", slowDevice.SelectedSets.OrderBy(s => s, StringComparer.Ordinal)), "slow UI selected sets");
+        AssertTrue(slowDevice.DelayCalls > 0, $"slow UI state advanced through the injected delay ({slowDevice.DelayCalls} ticks)");
+        AssertTrue(slowDevice.CaptureCalls > 20, $"slow UI was polled repeatedly ({slowDevice.CaptureCalls} captures)");
+
+        // Selected-set rows can render after the drawer close button is already visible; row
+        // verification must keep polling instead of failing on the first frame after Confirm.
+        var rowLagDevice = new FakeFilterDevice(FilterContext.Agent, warehouse, agent, catalogs)
+        {
+            SelectedRowsDelayPolls = 5,
+        };
+        var rowLagController = new DriveDiscFilterController(rowLagDevice, warehouse, agent, catalogs, delay: rowLagDevice.DelayAsync);
+        var rowLagApplied = await rowLagController.ApplyAsync(
+            FilterContext.Agent,
+            new[] { "BloodwingNocturne" },
+            Array.Empty<int>(),
+            CancellationToken.None);
+        AssertTrue(rowLagApplied.Applied, $"delayed selected-set rows still verify: {rowLagApplied.Message}");
+        AssertEqual("BloodwingNocturne", string.Join(",", rowLagDevice.SelectedSets), "delayed selected-set row remains selected");
+        AssertTrue(rowLagDevice.DelayCalls >= 5, $"row verification polled through the render delay ({rowLagDevice.DelayCalls} ticks)");
+
+        // A dropped Confirm or drawer Close click is re-sent when the state change is not observed.
+        var droppedButtonDevice = new FakeFilterDevice(FilterContext.Agent, warehouse, agent, catalogs);
+        droppedButtonDevice.DropNextClicks["confirm"] = 1;
+        droppedButtonDevice.DropNextClicks["close"] = 1;
+        var droppedButtonTelemetry = new WaitTelemetry();
+        var droppedButtonController = new DriveDiscFilterController(
+            droppedButtonDevice,
+            warehouse,
+            agent,
+            catalogs,
+            delay: droppedButtonDevice.DelayAsync,
+            telemetry: droppedButtonTelemetry);
+        var droppedButtonApplied = await droppedButtonController.ApplyAsync(
+            FilterContext.Agent,
+            new[] { "WoodpeckerElectro" },
+            Array.Empty<int>(),
+            CancellationToken.None);
+        AssertTrue(droppedButtonApplied.Applied, $"dropped Confirm/Close clicks are repaired: {droppedButtonApplied.Message}");
+        AssertEqual(2, droppedButtonDevice.Actions.Count(a => a == "confirm"), "dropped confirm click retried");
+        AssertEqual(2, droppedButtonDevice.Actions.Count(a => a == "close"), "dropped close click retried");
+        AssertTrue(
+            droppedButtonTelemetry.Snapshot().Any(timing => timing.Action == "filter.dialog.confirm" && timing.TimedOut),
+            "dropped confirm click records a timed-out wait before retry");
+        AssertTrue(
+            droppedButtonTelemetry.Snapshot().Any(timing => timing.Action == "filter.drawer.close" && timing.TimedOut),
+            "dropped close click records a timed-out wait before retry");
+
+        // UI that never catches up within the action timeout fails cleanly and falls back to reset.
+        var stalledDevice = new FakeFilterDevice(FilterContext.Warehouse, warehouse, agent, catalogs)
+        {
+            VisibleDelayPolls = 1000,
+        };
+        var stalledTelemetry = new WaitTelemetry();
+        var stalledController = new DriveDiscFilterController(stalledDevice, warehouse, agent, catalogs, delay: stalledDevice.DelayAsync, telemetry: stalledTelemetry);
+        var stalled = await stalledController.ApplyAsync(
+            FilterContext.Warehouse, new[] { "WoodpeckerElectro" }, new[] { 1 }, CancellationToken.None);
+        AssertTrue(!stalled.Applied, "stalled UI fails apply");
+        AssertTrue(stalled.EmptyFilterVerified, "stalled UI resets back to an empty filter");
+        AssertTrue(stalledDevice.DelayCalls > 0, "stalled UI polls through the injected delay");
+        AssertTrue(
+            stalledTelemetry.Snapshot().Any(timing => timing.TimedOut),
+            "stalled UI records a timed-out wait in telemetry");
+        AssertTrue(
+            stalledTelemetry.Snapshot().All(timing => timing.Action.StartsWith("filter.", StringComparison.Ordinal)),
+            "filter telemetry actions are named");
+
+        // Batched selections with dropped clicks: the first burst clicks every target, then only
+        // the missed buttons are re-clicked. Buttons that did respond are never toggled again.
+        var dropDevice = new FakeFilterDevice(FilterContext.Warehouse, warehouse, agent, catalogs);
+        dropDevice.DropNextClicks["partition:2"] = 1;
+        dropDevice.DropNextClicks["tile:BranchBladeSong"] = 1;
+        var dropController = new DriveDiscFilterController(dropDevice, warehouse, agent, catalogs, delay: dropDevice.DelayAsync);
+        var repaired = await dropController.ApplyAsync(
+            FilterContext.Warehouse,
+            new[] { "AstralVoice", "BloodwingNocturne", "BranchBladeSong" },
+            new[] { 1, 2, 3 },
+            CancellationToken.None);
+        AssertTrue(repaired.Applied, $"dropped clicks are repaired: {repaired.Message}");
+        AssertEqual("1,2,3", string.Join(",", dropDevice.SelectedPartitions.OrderBy(p => p)), "repaired partitions");
+        AssertEqual(
+            "AstralVoice,BloodwingNocturne,BranchBladeSong",
+            string.Join(",", dropDevice.SelectedSets.OrderBy(s => s, StringComparer.Ordinal)),
+            "repaired sets");
+        AssertEqual(1, dropDevice.Actions.Count(a => a == "partition:1"), "partition 1 clicked once");
+        AssertEqual(2, dropDevice.Actions.Count(a => a == "partition:2"), "partition 2 retried once");
+        AssertEqual(1, dropDevice.Actions.Count(a => a == "partition:3"), "partition 3 clicked once");
+        AssertEqual(1, dropDevice.Actions.Count(a => a == "tile:AstralVoice"), "tile AstralVoice clicked once");
+        AssertEqual(1, dropDevice.Actions.Count(a => a == "tile:BloodwingNocturne"), "tile BloodwingNocturne clicked once");
+        AssertEqual(2, dropDevice.Actions.Count(a => a == "tile:BranchBladeSong"), "tile BranchBladeSong retried once");
+
+        var burstTileIndex = dropDevice.Actions.IndexOf("tile:AstralVoice");
+        AssertEqual("tile:AstralVoice,tile:BloodwingNocturne,tile:BranchBladeSong",
+            string.Join(",", dropDevice.Actions.Skip(burstTileIndex).Take(3)),
+            "first page tiles are clicked as one burst");
+        var burstPartitionIndex = dropDevice.Actions.FindIndex(a => a.StartsWith("partition:", StringComparison.Ordinal));
+        AssertEqual("partition:1,partition:2,partition:3",
+            string.Join(",", dropDevice.Actions.Skip(burstPartitionIndex).Take(3)),
+            "partitions are clicked as one burst");
+
+        // A tile that is already marked before its turn in the burst (here because clicking another
+        // tile also selected it) is never clicked; only the still-unmarked tile is clicked.
+        var alreadyMarkedDevice = new FakeFilterDevice(FilterContext.Warehouse, warehouse, agent, catalogs);
+        alreadyMarkedDevice.ClickAlsoSelects["AstralVoice"] = "BloodwingNocturne";
+        var alreadyMarkedController = new DriveDiscFilterController(alreadyMarkedDevice, warehouse, agent, catalogs, delay: alreadyMarkedDevice.DelayAsync);
+        var alreadyMarked = await alreadyMarkedController.ApplyAsync(
+            FilterContext.Warehouse,
+            new[] { "AstralVoice", "BloodwingNocturne" },
+            Array.Empty<int>(),
+            CancellationToken.None);
+        AssertTrue(alreadyMarked.Applied, $"already-marked tile apply succeeds: {alreadyMarked.Message}");
+        AssertEqual(1, alreadyMarkedDevice.Actions.Count(a => a == "tile:AstralVoice"), "first tile is clicked once");
+        AssertEqual(0, alreadyMarkedDevice.Actions.Count(a => a == "tile:BloodwingNocturne"), "already-marked tile is never re-clicked");
+        AssertEqual(
+            "AstralVoice,BloodwingNocturne",
+            string.Join(",", alreadyMarkedDevice.SelectedSets.OrderBy(s => s, StringComparer.Ordinal)),
+            "both sets end up selected");
+        AssertTrue(await alreadyMarkedController.ResetAsync(FilterContext.Warehouse, CancellationToken.None), "already-marked tile reset verifies empty");
+
+        // A click that is dropped every time is capped and fails cleanly.
+        var deadClickDevice = new FakeFilterDevice(FilterContext.Warehouse, warehouse, agent, catalogs);
+        deadClickDevice.DropNextClicks["partition:1"] = 100;
+        var deadClickTelemetry = new WaitTelemetry();
+        var deadClickController = new DriveDiscFilterController(
+            deadClickDevice,
+            warehouse,
+            agent,
+            catalogs,
+            delay: deadClickDevice.DelayAsync,
+            telemetry: deadClickTelemetry);
+        var deadClick = await deadClickController.ApplyAsync(
+            FilterContext.Warehouse,
+            new[] { "AstralVoice" },
+            new[] { 1 },
+            CancellationToken.None);
+        AssertTrue(!deadClick.Applied, "persistently dropped partition click fails apply");
+        AssertTrue(deadClick.EmptyFilterVerified, "persistently dropped click resets back to an empty filter");
+        AssertEqual(4, deadClickDevice.Actions.Count(a => a == "partition:1"), "partition click attempts are capped");
+        AssertTrue(
+            deadClickTelemetry.Snapshot().Any(timing => timing.Action == "filter.partitions.select" && timing.TimedOut),
+            "persistent failure records the timed-out partition wait");
     }
 
     private sealed class FakeFilterActionSource : FakeActionSource, IWarehouseFilterSource
@@ -2661,9 +3375,10 @@ internal static class Program
         public override Task<WarehouseScanReport> ScanAsync(
             CancellationToken cancellationToken,
             Func<ScannedDisc, bool>? shouldStop = null,
-            bool filtered = false)
+            bool filtered = false,
+            Func<ScannedDisc, CancellationToken, Task<bool>>? onScanned = null)
         {
-            return base.ScanAsync(cancellationToken, shouldStop, filtered);
+            return base.ScanAsync(cancellationToken, shouldStop, filtered, onScanned);
         }
 
         public Task<FilterApplyResult> ApplyFilterAsync(
@@ -2718,7 +3433,7 @@ internal static class Program
 
             var second = await executor.ExecuteAsync(
                 instructions[1], new InstructionExecutionContext("job-filter", 1, 2, false, instructions), CancellationToken.None);
-            AssertEqual(InstructionOutcome.AlreadyCorrect, second.Outcome, "second instruction uses cached scan");
+            AssertEqual(InstructionOutcome.NotFound, second.Outcome, "second instruction uses cached scan and cannot reuse the claimed tile");
             AssertEqual(1, source.ScanCalls, "one scan for the batch");
             AssertEqual(1, source.ApplyCalls, "no second filter apply inside batch");
             AssertEqual(1, source.ClearCalls, "filter cleared after the last instruction");
@@ -2740,7 +3455,8 @@ internal static class Program
             AssertEqual(0, drySource.Keys.Count, "dry run presses no keys");
         }
 
-        // Apply failure with verified empty reset falls back to the normal unfiltered scan.
+        // Apply failure never falls back to scanning the whole unfiltered inventory, even when
+        // the controller reset and verified the empty filter state.
         var fallbackSource = new FakeFilterActionSource(report)
         {
             ApplyResult = FilterApplyResult.Failed("dialog did not open", emptyFilterVerified: true),
@@ -2749,11 +3465,13 @@ internal static class Program
         {
             var single = new[] { new JobInstruction("f1", JobAction.Lock, dto, string.Empty) };
             var result = await executor.ExecuteAsync(
-                single[0], new InstructionExecutionContext("job-fallback", 0, 1, false, single), CancellationToken.None);
-            AssertEqual(InstructionOutcome.Success, result.Outcome, "fallback unfiltered scan succeeds");
-            AssertEqual(1, fallbackSource.ApplyCalls, "apply attempted once");
-            AssertEqual("False", string.Join(",", fallbackSource.ScanFilteredFlags), "fallback scan is unfiltered");
+                single[0], new InstructionExecutionContext("job-apply-fail", 0, 1, false, single), CancellationToken.None);
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "failed filter apply -> ui_error");
+            AssertEqual(5, fallbackSource.ApplyCalls, "apply retried up to the attempt cap");
+            AssertEqual(0, fallbackSource.ScanCalls, "failed filter apply never scans unfiltered");
             AssertEqual(0, fallbackSource.ClearCalls, "failed apply needs no clear");
+            AssertEqual(0, fallbackSource.Keys.Count, "no keys pressed after failed filter apply");
+            AssertContains(result.Message ?? string.Empty, "filter", "ui_error mentions filter");
         }
 
         // Apply failure without verified empty reset: ui_error and no scan.
@@ -2767,6 +3485,7 @@ internal static class Program
             var result = await executor.ExecuteAsync(
                 single[0], new InstructionExecutionContext("job-blocked", 0, 1, false, single), CancellationToken.None);
             AssertEqual(InstructionOutcome.UiError, result.Outcome, "unverified empty filter -> ui_error");
+            AssertEqual(5, blockedSource.ApplyCalls, "unverified empty apply retried up to the attempt cap");
             AssertEqual(0, blockedSource.ScanCalls, "partially filtered list is never scanned");
             AssertEqual(0, blockedSource.Keys.Count, "no keys pressed");
             AssertContains(result.Message ?? string.Empty, "filter", "ui_error mentions filter");
@@ -2914,6 +3633,85 @@ internal static class Program
         AssertTrue(!settings.IsOriginAllowed("https://play.example.com:8443"), "different port denied");
     }
 
+    private static void TestAppUpdate()
+    {
+        AssertTrue(AppUpdate.TryParseTagVersion("v0.2.0", out var tagVersion), "v tag parsed");
+        AssertEqual(new Version(0, 2, 0), tagVersion, "v tag version");
+        AssertTrue(AppUpdate.TryParseTagVersion("0.10", out var shortVersion), "short tag parsed");
+        AssertEqual(new Version(0, 10, 0), shortVersion, "short tag version");
+        AssertTrue(AppUpdate.TryParseTagVersion("v1.2.3-beta.1", out var preVersion), "prerelease tag parsed");
+        AssertEqual(new Version(1, 2, 3), preVersion, "prerelease suffix ignored in version");
+        AssertTrue(!AppUpdate.TryParseTagVersion("latest", out _), "non-version tag rejected");
+        AssertTrue(!AppUpdate.TryParseTagVersion("", out _), "empty tag rejected");
+
+        AssertTrue(AppUpdate.IsNewerVersion(new Version(0, 1, 0), new Version(0, 2, 0)), "newer minor version detected");
+        AssertTrue(AppUpdate.IsNewerVersion(new Version(0, 1, 0), new Version(0, 1, 1)), "newer build version detected");
+        AssertTrue(!AppUpdate.IsNewerVersion(new Version(0, 2, 0), new Version(0, 2, 0)), "same version is not newer");
+        AssertTrue(!AppUpdate.IsNewerVersion(new Version(0, 2, 0), new Version(0, 1, 9)), "older version is not newer");
+
+        AssertTrue(AppUpdate.IsPackageAsset("ZZZManager-0.1.0-win-x64.zip"), "package asset name accepted");
+        AssertTrue(!AppUpdate.IsPackageAsset("ZZZManager-0.1.0-win-x64.zip.sha256"), "checksum asset is not the package");
+        AssertTrue(!AppUpdate.IsPackageAsset("ZZZManager-0.1.0-linux-x64.zip"), "other platform rejected");
+
+        const string releaseJson = """
+        {
+          "tag_name": "v0.2.0",
+          "html_url": "https://github.com/pingwinekZ/ZZZ-Manager-0delay/releases/tag/v0.2.0",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            { "name": "ZZZManager-0.2.0-win-x64.zip.sha256", "browser_download_url": "https://example.invalid/ZZZManager-0.2.0-win-x64.zip.sha256" },
+            { "name": "ZZZManager-0.2.0-win-x64.zip", "browser_download_url": "https://example.invalid/ZZZManager-0.2.0-win-x64.zip" },
+            { "name": "notes.txt", "browser_download_url": "https://example.invalid/notes.txt" }
+          ]
+        }
+        """;
+        var release = AppUpdate.ParseLatestRelease(releaseJson);
+        AssertTrue(release is not null, "release parsed");
+        AssertEqual(new Version(0, 2, 0), release!.Version, "release version");
+        AssertEqual("ZZZManager-0.2.0-win-x64.zip", release.AssetName, "release asset name");
+        AssertEqual("https://example.invalid/ZZZManager-0.2.0-win-x64.zip", release.DownloadUrl, "release download URL");
+        AssertEqual("https://example.invalid/ZZZManager-0.2.0-win-x64.zip.sha256", release.ChecksumUrl, "release checksum URL");
+
+        const string prereleaseJson = """
+        { "tag_name": "v0.3.0", "draft": false, "prerelease": true, "assets": [ { "name": "ZZZManager-0.3.0-win-x64.zip", "browser_download_url": "https://example.invalid/a.zip" } ] }
+        """;
+        AssertTrue(AppUpdate.ParseLatestRelease(prereleaseJson) is null, "prerelease ignored");
+        const string draftJson = """
+        { "tag_name": "v0.3.0", "draft": true, "prerelease": false, "assets": [ { "name": "ZZZManager-0.3.0-win-x64.zip", "browser_download_url": "https://example.invalid/a.zip" } ] }
+        """;
+        AssertTrue(AppUpdate.ParseLatestRelease(draftJson) is null, "draft ignored");
+        const string noAssetJson = """
+        { "tag_name": "v0.3.0", "draft": false, "prerelease": false, "assets": [ { "name": "notes.txt", "browser_download_url": "https://example.invalid/notes.txt" } ] }
+        """;
+        AssertTrue(AppUpdate.ParseLatestRelease(noAssetJson) is null, "release without package asset ignored");
+        AssertTrue(AppUpdate.ParseLatestRelease("not json") is null, "invalid JSON ignored");
+        AssertTrue(AppUpdate.ParseLatestRelease(null) is null, "null JSON ignored");
+
+        const string noChecksumJson = """
+        { "tag_name": "v0.2.0", "draft": false, "prerelease": false, "assets": [ { "name": "ZZZManager-0.2.0-win-x64.zip", "browser_download_url": "https://example.invalid/a.zip" } ] }
+        """;
+        var noChecksum = AppUpdate.ParseLatestRelease(noChecksumJson);
+        AssertTrue(noChecksum is not null && noChecksum.ChecksumUrl is null, "missing checksum asset leaves ChecksumUrl null");
+
+        const string hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        AssertEqual(hash, AppUpdate.ParseSha256(hash + "  ZZZManager-0.2.0-win-x64.zip"), "checksum file parsed");
+        AssertEqual(hash, AppUpdate.ParseSha256("SHA256: " + hash.ToUpperInvariant()), "uppercase checksum parsed and lowered");
+        AssertTrue(AppUpdate.ParseSha256("no hash here") is null, "invalid checksum rejected");
+        AssertTrue(AppUpdate.HashesMatch(hash, hash.ToUpperInvariant()), "hash compare ignores case");
+        AssertTrue(!AppUpdate.HashesMatch(hash, new string('0', 64)), "different hash rejected");
+        AssertTrue(!AppUpdate.HashesMatch(null, hash), "missing expected hash rejected");
+
+        var settings = new ManagerSettings();
+        AssertTrue(settings.AutoUpdate, "AutoUpdate defaults to true");
+        var loaded = JsonSerializer.Deserialize<ManagerSettings>(
+            JsonSerializer.Serialize(new ManagerSettings { AutoUpdate = false }, JsonDefaults.Settings),
+            JsonDefaults.Settings)!;
+        AssertTrue(!loaded.AutoUpdate, "AutoUpdate round-trips through settings JSON");
+        var missing = JsonSerializer.Deserialize<ManagerSettings>("{}", JsonDefaults.Settings)!;
+        AssertTrue(missing.AutoUpdate, "missing AutoUpdate keeps the default on");
+    }
+
     private static void TestDefaultCaptureMode()
     {
         AssertEqual(CaptureMode.Gdi, new ScanOptions().CaptureMode, "default capture mode");
@@ -2924,10 +3722,22 @@ internal static class Program
         var temp = Path.Combine(Path.GetTempPath(), "zzzmanager-diag-test-" + Guid.NewGuid().ToString("N"));
         try
         {
+            var telemetry = new WaitTelemetry();
+            telemetry.Record("filter.drawer.open", 123, 4, timedOut: false);
+            telemetry.Record("filter.partitions.select", 2000, 80, timedOut: true);
+            var telemetryMessages = new List<string>();
+            telemetry.Log = telemetryMessages.Add;
+            telemetry.Record("tune.results.departure", 450, 4, timedOut: false);
+            AssertTrue(
+                telemetryMessages.Any(message => message.Contains("tune.results.departure", StringComparison.Ordinal)
+                    && message.Contains("450 ms", StringComparison.Ordinal)),
+                "telemetry formats observed latency on its log sink");
+
             var diagnostics = new FailureDiagnostics
             {
                 Directory = Path.Combine(temp, "diagnostics"),
-                ProcessName = "NoSuchGameProcess"
+                ProcessName = "NoSuchGameProcess",
+                WaitTelemetry = telemetry,
             };
             var messages = new List<string>();
             diagnostics.Log += message => messages.Add(message);
@@ -2947,9 +3757,16 @@ internal static class Program
             AssertContains(state, "\"status\": \"ui_error\"", "state status");
             AssertContains(state, "panel mismatch", "state message");
             AssertContains(state, "bad-1", "state instruction id");
+            AssertContains(state, "\"observedLatencies\"", "state includes observed latency list");
+            AssertContains(state, "\"action\": \"filter.drawer.open\"", "state records drawer wait action");
+            AssertContains(state, "\"elapsedMs\": 123", "state records observed latency ms");
+            AssertContains(state, "\"polls\": 80", "state records observed poll count");
+            AssertContains(state, "\"timedOut\": true", "state records wait timeout flag");
             var shortLog = File.ReadAllText(files.Single(file => file.EndsWith(".log", StringComparison.OrdinalIgnoreCase)));
             AssertContains(shortLog, "first recent log line", "short log first line");
             AssertContains(shortLog, "second recent log line", "short log second line");
+            AssertContains(shortLog, "Observed wait latencies", "short log includes latency section");
+            AssertContains(shortLog, "wait filter.partitions.select: observed 2000 ms in 80 poll(s) (timeout)", "short log includes timeout wait line");
             AssertTrue(messages.Any(message => message.Contains("Failure details saved", StringComparison.Ordinal)), "save log message");
 
             // OCR failures save state and log even when no game window is available for a screenshot.
@@ -3239,6 +4056,47 @@ internal static class Program
         var statusAfter = await GetJsonAsync(host.Http, "/status");
         AssertEqual("completed", statusAfter.GetProperty("state").GetString(), "completed state visible");
         AssertEqual(jobId, statusAfter.GetProperty("jobId").GetString(), "completed jobId");
+    }
+
+    private static async Task TestMergedTriageJobLifecycle()
+    {
+        var seen = new List<(JobAction Action, string Id)>();
+        using var host = TestHost.Start((instruction, context, ct) =>
+        {
+            lock (seen)
+            {
+                seen.Add((instruction.Action, instruction.Id));
+            }
+
+            return Task.FromResult(InstructionExecutionResult.Success());
+        });
+
+        var merged = new LockRequest
+        {
+            Lock = new() { MakeDisc("m1") },
+            Unlock = new() { MakeDisc("m2") },
+            Dismantle = new() { MakeDisc("m3", locked: false) },
+            Unmark = new() { MakeDisc("m4") },
+        };
+        var post = await SendAsync(host.Http, HttpMethod.Post, "/lock", JsonSerializer.Serialize(merged));
+        AssertEqual(202, post.Status, $"merged triage accepted ({post.Body})");
+        using var accepted = JsonDocument.Parse(post.Body);
+        AssertEqual(4, accepted.RootElement.GetProperty("total").GetInt32(), "merged triage total");
+        var jobId = accepted.RootElement.GetProperty("jobId").GetString()!;
+        await WaitForCompletedAsync(host.Http, jobId);
+        AssertEqual(
+            "Lock:m1,Unlock:m2,Dismantle:m3,Unmark:m4",
+            string.Join(",", seen.Select(entry => $"{entry.Action}:{entry.Id}")),
+            "merged triage instruction order");
+
+        var duplicate = new LockRequest
+        {
+            Lock = new() { MakeDisc("same") },
+            Dismantle = new() { MakeDisc("same") },
+        };
+        var duplicateReply = await SendAsync(host.Http, HttpMethod.Post, "/lock", JsonSerializer.Serialize(duplicate));
+        AssertEqual(400, duplicateReply.Status, "duplicate id across merged lists rejected");
+        AssertContains(duplicateReply.Body, "duplicate instruction id", "duplicate id message");
     }
 
     private static async Task TestBusyAndProgress()
@@ -3751,7 +4609,7 @@ internal static class Program
             var result = await Run(executor, "alice", disc);
             AssertEqual(InstructionOutcome.UiError, result.Outcome, "unverified equip is ui_error");
             AssertContains(result.Message ?? "", "could not be verified", "unverified equip message");
-            AssertEqual(1, noChange.Clicks, "equip clicked once before failing");
+            AssertEqual(3, noChange.Clicks, "equip click retried to the attempt cap before failing");
         }
 
         // 11. Owner-switch prompt does not close after Confirm -> ui_error.
@@ -3761,7 +4619,7 @@ internal static class Program
             var result = await Run(executor, "alice", disc);
             AssertEqual(InstructionOutcome.UiError, result.Outcome, "stuck prompt is ui_error");
             AssertContains(result.Message ?? "", "did not close", "stuck prompt message");
-            AssertEqual(1, stuckPrompt.Confirms, "confirm clicked once");
+            AssertEqual(3, stuckPrompt.Confirms, "confirm retried to the attempt cap");
         }
 
         // 12. Owner-switch prompt closes but the button never becomes Remove -> ui_error.
@@ -3781,7 +4639,7 @@ internal static class Program
             var result = await Run(executor, string.Empty, unequipDisc);
             AssertEqual(InstructionOutcome.UiError, result.Outcome, "unverified unequip is ui_error");
             AssertContains(result.Message ?? "", "instead of Equip", "unequip verification message");
-            AssertEqual(1, removeStuck.Clicks, "Remove clicked once before failing");
+            AssertEqual(3, removeStuck.Clicks, "Remove click retried to the attempt cap before failing");
         }
 
         // 14. With filters disabled the executor does not request or clear the filter.

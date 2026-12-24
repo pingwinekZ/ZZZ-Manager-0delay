@@ -72,12 +72,15 @@ internal static class NativeMethods
     public static extern bool IsIconic(IntPtr hWnd);
 
     private const byte VkMenu = 0x12;
+    private const int SwShow = 5;
+    private const int ForegroundAttempts = 4;
 
     /// <summary>
     /// Brings the window to the foreground even when another app (for example a browser)
     /// currently owns the foreground. Windows blocks a bare SetForegroundWindow from a
-    /// background process, so this attaches to the foreground thread and taps Alt to release
-    /// the foreground lock before retrying.
+    /// background process, so this attaches to the foreground and target threads and taps Alt
+    /// to release the foreground lock before retrying. The activation can finish after a call
+    /// returns, so several attempts are made and each one is verified.
     /// </summary>
     public static bool ForceForegroundWindow(IntPtr hWnd)
     {
@@ -86,46 +89,72 @@ internal static class NativeMethods
             return false;
         }
 
-        if (IsIconic(hWnd))
+        for (var attempt = 0; attempt < ForegroundAttempts; attempt++)
         {
-            ShowWindow(hWnd, SwRestore);
-        }
+            if (GetForegroundWindow() == hWnd)
+            {
+                return true;
+            }
 
-        if (GetForegroundWindow() == hWnd)
-        {
-            return true;
-        }
+            if (attempt > 0)
+            {
+                Thread.Sleep(80);
+            }
 
-        var foreground = GetForegroundWindow();
-        var foregroundThread = foreground == IntPtr.Zero ? 0u : GetWindowThreadProcessId(foreground, out _);
-        var currentThread = GetCurrentThreadId();
-        var attached = foregroundThread != 0 && foregroundThread != currentThread
-            && AttachThreadInput(currentThread, foregroundThread, true);
-        try
-        {
+            // SW_RESTORE also resizes a maximized window; only restore when minimized and
+            // activate in place otherwise.
+            ShowWindow(hWnd, IsIconic(hWnd) ? SwRestore : SwShow);
+            if (attempt > 0)
+            {
+                Thread.Sleep(40);
+            }
+
+            var foreground = GetForegroundWindow();
+            var foregroundThread = foreground == IntPtr.Zero ? 0u : GetWindowThreadProcessId(foreground, out _);
+            var targetThread = GetWindowThreadProcessId(hWnd, out _);
+            var currentThread = GetCurrentThreadId();
+            var attachedForeground = foregroundThread != 0 && foregroundThread != currentThread
+                && AttachThreadInput(currentThread, foregroundThread, true);
+            var attachedTarget = targetThread != 0 && targetThread != currentThread && targetThread != foregroundThread
+                && AttachThreadInput(currentThread, targetThread, true);
+            try
+            {
+                BringWindowToTop(hWnd);
+                SetForegroundWindow(hWnd);
+                SetFocus(hWnd);
+            }
+            finally
+            {
+                if (attachedTarget)
+                {
+                    AttachThreadInput(currentThread, targetThread, false);
+                }
+
+                if (attachedForeground)
+                {
+                    AttachThreadInput(currentThread, foregroundThread, false);
+                }
+            }
+
+            if (GetForegroundWindow() == hWnd)
+            {
+                return true;
+            }
+
+            // Foreground lock: a synthetic Alt key press lets this process take the foreground.
+            keybd_event(VkMenu, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(20);
+            keybd_event(VkMenu, 0, KeyEventFKeyUp, UIntPtr.Zero);
+            Thread.Sleep(30);
             BringWindowToTop(hWnd);
             SetForegroundWindow(hWnd);
-            SetFocus(hWnd);
-        }
-        finally
-        {
-            if (attached)
+            Thread.Sleep(40);
+            if (GetForegroundWindow() == hWnd)
             {
-                AttachThreadInput(currentThread, foregroundThread, false);
+                return true;
             }
         }
 
-        if (GetForegroundWindow() == hWnd)
-        {
-            return true;
-        }
-
-        // Foreground lock: a synthetic Alt key press lets this process take the foreground.
-        keybd_event(VkMenu, 0, 0, UIntPtr.Zero);
-        keybd_event(VkMenu, 0, KeyEventFKeyUp, UIntPtr.Zero);
-        ShowWindow(hWnd, SwRestore);
-        BringWindowToTop(hWnd);
-        SetForegroundWindow(hWnd);
         return GetForegroundWindow() == hWnd;
     }
 

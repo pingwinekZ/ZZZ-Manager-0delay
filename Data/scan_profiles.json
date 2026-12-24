@@ -165,7 +165,7 @@
           "resetPoint": [ 1411, 1029 ],
           "setSelectPoint": [ 1564, 322 ],
           "setSelectedRowsRect": [ 1295, 357, 1832, 397 ],
-          "selectedRowPitch": 47,
+          "selectedRowPitch": 58,
           "activeColor": [ 255, 0, 139, 255 ],
           "selectedColor": [ 255, 0, 139, 255 ],
           "partitionPoints": [
@@ -322,6 +322,7 @@
         "characterMenuBase": [ 1090, 788, 1220, 845 ],
         "characterMenuSkills": [ 1105, 868, 1245, 926 ],
         "characterMenuEquipment": [ 1095, 948, 1305, 1014 ],
+        "agentGuidesButton": [ 178, 18, 500, 94 ],
         "worldCameraHint": [ 65, 955, 240, 1005 ],
         "worldShortcutHint": [ 65, 1012, 340, 1060 ]
       },
@@ -439,7 +440,7 @@
           "resetPoint": [ 1411, 1029 ],
           "setSelectPoint": [ 1564, 322 ],
           "setSelectedRowsRect": [ 1295, 357, 1832, 397 ],
-          "selectedRowPitch": 47,
+          "selectedRowPitch": 58,
           "activeColor": [ 255, 0, 139, 255 ],
           "selectedColor": [ 255, 0, 139, 255 ],
           "partitionPoints": []

@@ -130,6 +130,7 @@ public sealed class MainForm : Form
     private readonly GameEquipmentActionSource _equipmentSource;
     private readonly ManagerInstructionExecutor _instructionExecutor;
     private readonly ManagerServer _managerServer;
+    private readonly WaitTelemetry _waitTelemetry = new();
     private readonly FailureDiagnostics _diagnostics = new();
     private readonly HttpClient _serverHttp = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     {
@@ -165,20 +166,20 @@ public sealed class MainForm : Form
         _managerSettings = ManagerSettings.Load();
         _catalogs = GameCatalogs.LoadDefault();
         var scanOptions = new ScanOptions();
-        _actionSource = new GameWarehouseActionSource(scanOptions, _catalogs, AppendManagerLog);
+        _actionSource = new GameWarehouseActionSource(scanOptions, _catalogs, AppendManagerLog, _waitTelemetry);
         _actionExecutor = new WarehouseActionExecutor(_actionSource)
         {
             MaxSelectedSets = _profile.Filter?.MaxSelectedSets ?? DriveDiscFilterPlanner.DefaultMaxSelectedSets,
             TotalCatalogSets = _catalogs.DiscSetNames.Count,
             UseInGameFilters = _managerSettings.UseInGameFilters,
         };
-        _equipmentSource = new GameEquipmentActionSource(scanOptions, _catalogs, AppendManagerLog);
+        _equipmentSource = new GameEquipmentActionSource(scanOptions, _catalogs, AppendManagerLog, _waitTelemetry);
         _equipmentExecutor = new EquipmentActionExecutor(_equipmentSource)
         {
             UseInGameFilters = _managerSettings.UseInGameFilters,
             Log = AppendManagerLog,
         };
-        _tuneSource = new GameTuneActionSource(scanOptions, _catalogs, AppendManagerLog);
+        _tuneSource = new GameTuneActionSource(scanOptions, _catalogs, AppendManagerLog, _waitTelemetry);
         _tuneExecutor = new DriveDiscTuneExecutor(_tuneSource)
         {
             Log = AppendManagerLog,
@@ -189,10 +190,23 @@ public sealed class MainForm : Form
         _jobEngine.Log += AppendManagerLog;
         _managerServer.Log += AppendManagerLog;
         _diagnostics.ProcessName = DefaultProcessName;
+        _diagnostics.WaitTelemetry = _waitTelemetry;
         _diagnostics.Log += AppendManagerLog;
         _jobEngine.InstructionFailed += failure => _diagnostics.CaptureFailure(failure);
         _zodFeed.Log += AppendManagerLog;
         _zodFeed.Start();
+
+        try
+        {
+            if (Icon.ExtractAssociatedIcon(AppInfo.ExecutablePath) is { } appIcon)
+            {
+                Icon = appIcon;
+            }
+        }
+        catch
+        {
+            // Keep the default window icon if the executable icon cannot be read.
+        }
 
         Text = BaseTitle;
         StartPosition = FormStartPosition.CenterScreen;
@@ -3003,7 +3017,7 @@ public sealed class MainForm : Form
                 window.BringToFront();
 
                 var device = new GameFilterDevice(window, activeProfile, recognizer);
-                var controller = new DriveDiscFilterController(device, warehouseProfile, agentProfile, _catalogs, AppendManagerLog)
+                var controller = new DriveDiscFilterController(device, warehouseProfile, agentProfile, _catalogs, AppendManagerLog, telemetry: _waitTelemetry)
                 {
                     SkipSelectedRowVerification = allSets,
                 };

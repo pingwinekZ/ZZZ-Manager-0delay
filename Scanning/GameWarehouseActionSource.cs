@@ -8,6 +8,7 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
     private readonly ScanOptions _options;
     private readonly GameCatalogs _catalogs;
     private readonly Action<string>? _log;
+    private readonly WaitTelemetry? _telemetry;
     private readonly object _gate = new();
     private GameWindow? _window;
     private PaddleOcrRecognizer? _recognizer;
@@ -16,24 +17,32 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
     private GameScreenNavigator? _navigator;
     private bool _disposed;
 
-    public GameWarehouseActionSource(ScanOptions options, GameCatalogs catalogs, Action<string>? log = null)
+    public GameWarehouseActionSource(
+        ScanOptions options,
+        GameCatalogs catalogs,
+        Action<string>? log = null,
+        WaitTelemetry? telemetry = null)
     {
         _options = options;
         _catalogs = catalogs;
         _log = log;
+        _telemetry = telemetry;
     }
 
     public async Task<WarehouseScanReport> ScanAsync(
         CancellationToken cancellationToken,
         Func<ScannedDisc, bool>? shouldStop = null,
-        bool filtered = false)
+        bool filtered = false,
+        Func<ScannedDisc, CancellationToken, Task<bool>>? onScanned = null)
     {
         var scanner = GetScanner();
         try
         {
             if (_options.BringToFront && _window is not null && !_window.BringToFront())
             {
-                Log("warehouse: warning: the game window did not come to the foreground; input may not reach the game");
+                const string message = "The game window did not come to the foreground; no input was sent.";
+                Log($"warehouse: warning: {message}");
+                return WarehouseScanReport.Failed(WarehouseScanFailure.UiError, message);
             }
 
             await Task.Delay(200, cancellationToken).ConfigureAwait(false);
@@ -43,7 +52,7 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
                 return WarehouseScanReport.Failed(WarehouseScanFailure.UiError, navError);
             }
 
-            return await scanner.ScanAsync(cancellationToken, shouldStop, filtered).ConfigureAwait(false);
+            return await scanner.ScanAsync(cancellationToken, shouldStop, filtered, onScanned).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -64,6 +73,16 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
         try
         {
             var controller = GetScannerAndFilter(out _);
+            if (_options.BringToFront && _window is not null && !_window.BringToFront())
+            {
+                Log("warehouse filter: warning: the game window did not come to the foreground; the filter was not applied.");
+                return FilterApplyResult.Failed(
+                    "The game window did not come to the foreground; the filter was not applied.",
+                    false);
+            }
+
+            // Let the activation settle so the filter clicks reach the game window.
+            await Task.Delay(200, cancellationToken).ConfigureAwait(false);
             return await controller.ApplyAsync(FilterContext.Warehouse, sets, partitions, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -141,6 +160,23 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
         }
     }
 
+    public Task<ScannedDisc?> PressSelectedKeyAsync(char key, int index, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return GetScanner().PressKeyOnSelectionAsync(key, index, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log($"Warehouse action: could not press {key} on selected tile #{index + 1}: {ex.Message}");
+            return Task.FromResult<ScannedDisc?>(null);
+        }
+    }
+
     private WarehouseScanner GetScanner()
     {
         GetScannerAndFilter(out var scanner);
@@ -176,9 +212,9 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
 
             var window = GameWindow.Find(_options.ProcessName);
             window.ConfigureCaptureMode(_options.CaptureMode, _log);
-            if (_options.BringToFront)
+            if (_options.BringToFront && !window.BringToFront())
             {
-                window.BringToFront();
+                Log("warehouse: warning: the game window did not come to the foreground during initialization.");
             }
 
             _recognizer = new PaddleOcrRecognizer(AppPaths.ModelFile, AppPaths.CharacterDictFile, intraOpThreads: 2);
@@ -197,7 +233,8 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
                 warehouseProfile,
                 agentProfile,
                 _catalogs,
-                _log);
+                _log,
+                telemetry: _telemetry);
             _navigator = new GameScreenNavigator(window, agentProfile, warehouseProfile, _catalogs, _recognizer, _log);
             _window = window;
             scanner = _scanner;

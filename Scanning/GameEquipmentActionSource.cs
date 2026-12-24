@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using ZZZManager.Calibration;
 using ZZZManager.Core;
@@ -15,10 +16,14 @@ namespace ZZZManager.Scanning;
 public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposable
 {
     private const int MaxAgentArrowSteps = 80;
+    private const int ScreenResponseTimeoutMs = 3500;
+    private const int MaxOpenAttempts = 4;
+    private const int ScreenPollMs = 120;
 
     private readonly ScanOptions _options;
     private readonly GameCatalogs _catalogs;
     private readonly Action<string>? _log;
+    private readonly WaitTelemetry? _telemetry;
     private readonly object _gate = new();
     private GameWindow? _window;
     private ScanProfile? _profile;
@@ -32,11 +37,16 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
     private bool _slotListOpen;
     private bool _filterActive;
 
-    public GameEquipmentActionSource(ScanOptions options, GameCatalogs catalogs, Action<string>? log = null)
+    public GameEquipmentActionSource(
+        ScanOptions options,
+        GameCatalogs catalogs,
+        Action<string>? log = null,
+        WaitTelemetry? telemetry = null)
     {
         _options = options;
         _catalogs = catalogs;
         _log = log;
+        _telemetry = telemetry;
     }
 
     public async Task<EquipTargetResult> FindTargetAsync(
@@ -51,6 +61,20 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
             var scanner = GetScanner();
             EnsureGameForeground();
             var reuseSession = string.Equals(_sessionAgent, agentKey, StringComparison.OrdinalIgnoreCase) && _slotListOpen;
+            if (reuseSession)
+            {
+                // The user can back out of the character screen between jobs (for example to the
+                // world screen). Never act on a cached slot-list session without observing that
+                // the slot list is still on screen; otherwise clicks land on whatever is shown.
+                var current = await GetNavigator().DetectAsync(cancellationToken).ConfigureAwait(false);
+                if (current.Kind != GameScreenKind.SlotList)
+                {
+                    Log($"equip: cached slot list session is stale (current screen: {current.Kind}); re-navigating");
+                    ResetSession();
+                    reuseSession = false;
+                }
+            }
+
             if (!reuseSession)
             {
                 var navError = await EnsureAgentOnScreenAsync(agentKey, cancellationToken).ConfigureAwait(false);
@@ -234,7 +258,10 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
                     }
 
                     baseClicks++;
-                    await Task.Delay(800, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenAsync(
+                        "equip.screen.base_stats",
+                        screen => screen.Kind == GameScreenKind.AgentDetails,
+                        cancellationToken).ConfigureAwait(false);
                     break;
                 case GameScreenKind.EquipmentOverview:
                     Log("equip: clicking Base Stats tab to read the agent name");
@@ -243,18 +270,27 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
                         return "profile is missing baseStatsTab point";
                     }
 
-                    await Task.Delay(400, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenAsync(
+                        "equip.screen.agent_details",
+                        screen => screen.Kind == GameScreenKind.AgentDetails,
+                        cancellationToken).ConfigureAwait(false);
                     break;
                 case GameScreenKind.SlotList:
                     Log("equip: returning from the slot list (ESC)");
                     _window!.PressEscape();
                     _slotListOpen = false;
-                    await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenAsync(
+                        "equip.screen.leave_slot_list",
+                        screen => screen.Kind != GameScreenKind.SlotList,
+                        cancellationToken).ConfigureAwait(false);
                     break;
                 case GameScreenKind.Storage:
                     Log("equip: leaving Drive Disc storage (ESC) to reach the in-game screen");
                     _window!.PressEscape();
-                    await Task.Delay(600, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenAsync(
+                        "equip.screen.leave_storage",
+                        screen => screen.Kind != GameScreenKind.Storage,
+                        cancellationToken).ConfigureAwait(false);
                     break;
                 case GameScreenKind.InGame:
                     if (cPresses >= 2)
@@ -265,7 +301,11 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
                     Log("equip: opening the character screen (C)");
                     _window!.PressKey('C');
                     cPresses++;
-                    await Task.Delay(800, cancellationToken).ConfigureAwait(false);
+                    await WaitForScreenAsync(
+                        "equip.screen.character_menu",
+                        screen => screen.Kind is GameScreenKind.CharacterMenu or GameScreenKind.AgentDetails,
+                        cancellationToken,
+                        timeoutMs: 3500).ConfigureAwait(false);
                     break;
                 default:
                     unknownReads++;
@@ -303,9 +343,9 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
             if (key is null)
             {
                 consecutiveFails++;
-                if (consecutiveFails >= 8)
+                if (consecutiveFails >= 12)
                 {
-                    return "agent name header was unreadable for 8 agent switches in a row";
+                    return "agent name header was unreadable for 12 agent switches in a row";
                 }
 
                 continue;
@@ -336,7 +376,7 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
                 if (string.Equals(key, current, StringComparison.OrdinalIgnoreCase))
                 {
                     sameStreak++;
-                    if (sameStreak >= 2)
+                    if (sameStreak >= 3)
                     {
                         return $"agent '{targetAgentKey}' not found in the agent bar after {step} step(s) (stopped at '{key}'; the agent may not be owned)";
                     }
@@ -369,7 +409,7 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
         }
 
         var text = string.Empty;
-        for (var attempt = 0; attempt < 2; attempt++)
+        for (var attempt = 0; attempt < 4; attempt++)
         {
             if (attempt > 0)
             {
@@ -399,9 +439,65 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
             throw new InvalidOperationException("profile is missing equipmentTab point");
         }
 
-        Log("equip: clicking Equipment tab");
-        return await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
-            _window!, profile, ToScreenPoint(tabPoint), UiPanelWaits.EquipmentTabProbe, cancellationToken).ConfigureAwait(false);
+        for (var attempt = 1; attempt <= MaxOpenAttempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Log($"equip: clicking Equipment tab (attempt {attempt}/{MaxOpenAttempts})");
+            if (await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
+                _window!, profile, ToScreenPoint(tabPoint), UiPanelWaits.EquipmentTabProbe, cancellationToken).ConfigureAwait(false))
+            {
+                return true;
+            }
+
+            if (attempt < MaxOpenAttempts)
+            {
+                Log("equip: Equipment tab did not change the panel; retrying the click");
+                await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<GameScreenState> WaitForScreenAsync(
+        string action,
+        Func<GameScreenState, bool> accept,
+        CancellationToken cancellationToken,
+        int timeoutMs = ScreenResponseTimeoutMs)
+    {
+        var watch = Stopwatch.StartNew();
+        var polls = 0;
+        GameScreenState state;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            polls++;
+            state = await GetNavigator().DetectAsync(cancellationToken).ConfigureAwait(false);
+            if (accept(state))
+            {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: false);
+                return state;
+            }
+
+            if (watch.ElapsedMilliseconds >= timeoutMs)
+            {
+                RecordWait(action, watch.ElapsedMilliseconds, polls, timedOut: true);
+                return state;
+            }
+
+            await Task.Delay(ScreenPollMs, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private void RecordWait(string action, long elapsedMs, int polls, bool timedOut)
+    {
+        try
+        {
+            _telemetry?.Record(action, elapsedMs, polls, timedOut);
+        }
+        catch
+        {
+        }
     }
 
     private async Task<bool> OpenSlotListAsync(int slotNumber, CancellationToken cancellationToken)
@@ -420,11 +516,11 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
 
         var gridProbe = Rectangle.FromLTRB(gridCoords[0], gridCoords[1], gridCoords[2], gridCoords[3]);
         var listOpened = false;
-        for (var attempt = 0; attempt < 2 && !listOpened; attempt++)
+        for (var attempt = 0; attempt < MaxOpenAttempts && !listOpened; attempt++)
         {
             if (attempt > 0)
             {
-                Log($"equip: slot {slotNumber} disc list still closed, retrying slot click");
+                Log($"equip: slot {slotNumber} disc list still closed, retrying slot click ({attempt + 1}/{MaxOpenAttempts})");
                 await Task.Delay(300, cancellationToken).ConfigureAwait(false);
             }
 
@@ -501,8 +597,14 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
             var agentProfile = profiles.Find("agent-en-1920x1080")
                 ?? throw new InvalidOperationException("Layout profile agent-en-1920x1080 is required for equip execution.");
             var warehouseProfile = profiles.Find("warehouse-en-1920x1080") ?? agentProfile;
-            var device = new GameFilterDevice(window, warehouseProfile, recognizer);
-            var filterController = new DriveDiscFilterController(device, warehouseProfile, agentProfile, _catalogs, _log);
+            var device = new GameFilterDevice(window, agentProfile, recognizer);
+            var filterController = new DriveDiscFilterController(
+                device,
+                warehouseProfile,
+                agentProfile,
+                _catalogs,
+                _log,
+                telemetry: _telemetry);
             var scanner = new EquipmentScanner(window, agentProfile, _catalogs, recognizer, _log, filterController);
             _recognizer = recognizer;
             _profile = agentProfile;

@@ -149,20 +149,15 @@ public sealed class GameWarehouseScanSource : IFilteredWarehouseScanSource
             var controller = new DriveDiscFilterController(device, profile, agentProfile, _catalogs, _log);
             var applied = await controller.ApplyAsync(FilterContext.Warehouse, sets, partitions, cancellationToken)
                 .ConfigureAwait(false);
-            if (!applied.Applied && !applied.EmptyFilterVerified)
+            if (!applied.Applied)
             {
                 return WarehouseScanReport.Failed(
                     WarehouseScanFailure.UiError,
-                    $"Filter could not be applied and the empty filter state could not be verified: {applied.Message}");
+                    $"Filter could not be applied: {applied.Message}");
             }
 
-            filterApplied = applied.Applied;
-            if (!applied.Applied)
-            {
-                _log?.Invoke($"Filter apply failed ({applied.Message}); scanning unfiltered after verified reset.");
-            }
-
-            return await scanner.ScanAsync(cancellationToken, null, applied.Applied).ConfigureAwait(false);
+            filterApplied = true;
+            return await scanner.ScanAsync(cancellationToken, null, true).ConfigureAwait(false);
         }
         finally
         {
@@ -317,12 +312,18 @@ public static class WarehouseVerifier
         WarehouseScanReport report,
         DiscDto expected,
         DiscActionIntent intent,
-        string? targetLocation = null)
+        string? targetLocation = null,
+        Func<int, bool>? allowIndex = null)
     {
         ScannedDisc? firstMatch = null;
         foreach (var entry in report.Discs)
         {
             if (entry.Observation is null || !DiscMatcher.Matches(expected, entry.Observation))
+            {
+                continue;
+            }
+
+            if (allowIndex is not null && !allowIndex(entry.Index))
             {
                 continue;
             }
