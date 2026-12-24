@@ -111,7 +111,7 @@ Default port `8765` (configurable in the app and in the site's triage settings).
 | `GET /health` | — | `{ "status": "ok", "enabled": bool, "busy": bool, "gameAlive": bool }` |
 | `GET /status` | — | `{"state":"idle"}` or `{"state":"running","jobId":...,"progress":{"completed":n,"total":n,"phase":"..."}}` or `{"state":"completed","jobId":...,"summary":{...}}` |
 | `GET /result?jobId=` | — | `{"results":[{"id":...,"status":...,"message":...}],"summary":{...}}`; unknown job → `404` |
-| `POST /lock` | `{"lock":[DiscDto],"unlock":[DiscDto]}` | `202 {"jobId":...,"total":n}` |
+| `POST /lock` | `{"lock":[DiscDto],"unlock":[DiscDto],"dismantle":[DiscDto],"unmark":[DiscDto]}` | `202 {"jobId":...,"total":n}` |
 | `POST /dismantle` | `{"dismantle":[DiscDto]}` | `202 {"jobId":...,"total":n}` |
 | `POST /equip` | `{"equip":[{"disc":DiscDto,"location":agentKey}]}` | `202 {"jobId":...,"total":n}` |
 | `POST /tune` | `{"tune":[TuneInstruction]}` | `202 {"jobId":...,"total":n}` |
@@ -170,10 +170,13 @@ type TuneInstruction = {
 
 - Unique `id` per job; slot `1`–`6`; rarity `S`/`A`/`B`; level within the rarity cap; 1–4 substats;
   no duplicate substat keys; no substat equal to the main stat; non-empty set/main-stat keys.
-- `/lock`: at least one list may be empty, both empty is rejected.
-- `/dismantle`: no `lock: true` discs from the site; the app still refuses a disc it sees as locked in
-  game (`ui_error`, no key press) because the site unlocks first in a preceding `/lock` job.
-  The site never sends `unmark`; optionally accept an `unmark` list for clearing the mark.
+- `/lock`: at least one list may be empty, all empty is rejected. Optional `dismantle`/`unmark`
+  lists merge triage locks and discards into one job (one filter, one scan); ids are unique across
+  all lists.
+- `/dismantle` (and the merged `dismantle` list): no `lock: true` discs from the site. A disc the
+  app sees as locked in game is unlocked with T (verified) and then marked with R; R is never sent
+  to a locked disc. The site never sends `unmark`; optionally accept an `unmark` list for clearing
+  the mark.
 - `/equip`: `location` must resolve to a known agent key; empty means unequip.
 - `/tune`: at least one instruction; unique `id`; known set key; `slotKey` `1`-`6`, empty or `random`;
   optional `mainStatKey`: for partitions 4-6 empty means a random main stat, otherwise it must be an
@@ -312,7 +315,7 @@ after each key.
 | M3 | `T`/`R` executor with post-press verification; `/lock` and `/dismantle` work end to end; tested from the site's Disc management page. |
 | M4 | `/equip` recognition: agent-name OCR and agent-bar cycling, Equipment tab, slot list filtering/paging, tile/preview matching. |
 | M5 | `/equip` execution: Equip/Replace, owner-switch prompt, unequip, slot verification; tested from the site's Equip in Game button. |
-| M6 | Hardening (loopback Host check, strict origins, connection cap, atomic settings, crash log), packaging (`scripts/package.ps1`, self-contained win-x64 zip + SHA-256), docs (`MANAGER_API.md`, README/PLAN updates), live validation against the deployed site. Hardening, packaging and docs are done; live validation against the deployed site is pending. |
+| M6 | Hardening (loopback Host check, strict origins, connection cap, atomic settings, crash log), packaging (`scripts/package.ps1`, framework-dependent win-x64 zip + SHA-256; .NET 10 Desktop Runtime required), docs (`MANAGER_API.md`, README/PLAN updates), live validation against the deployed site. Hardening, packaging and docs are done; live validation against the deployed site is pending. |
 
 ## 10. Risks and open points
 
@@ -328,7 +331,7 @@ after each key.
 ## 11. Next steps
 
 M0–M5 and the `/tune` Return flow are done and live-validated. M6 hardening, packaging
-(`scripts/package.ps1`, self-contained win-x64 zip) and docs (`MANAGER_API.md`) are done.
+(`scripts/package.ps1`, framework-dependent win-x64 zip) and docs (`MANAGER_API.md`) are done.
 Next: run the deployed-site validation checklist in [MANAGER_API.md](MANAGER_API.md) — configure
 the deployed site origin, run real `/lock`, `/dismantle`, `/equip` and `/tune` jobs from the live
 site — and confirm `/tune` `after: "again"` in the live game.

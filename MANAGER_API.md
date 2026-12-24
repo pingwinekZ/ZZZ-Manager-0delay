@@ -11,7 +11,9 @@ boundaries and troubleshooting. For build and calibration details see [README.md
 
 ## 1. Install and run (release package)
 
-End users need the release zip, not the .NET SDK or a compiler.
+End users need the release zip and the .NET 10 Desktop Runtime (x64), not the .NET SDK or a
+compiler. Install the runtime from https://dotnet.microsoft.com/download/dotnet/10.0 (`.NET Desktop
+Runtime 10.0` on Windows x64) before the first start.
 
 1. Build or download `ZZZManager-<version>-win-x64.zip` and its `.sha256` file.
 2. Check the checksum (optional):
@@ -24,14 +26,15 @@ End users need the release zip, not the .NET SDK or a compiler.
    `Program Files`; settings and logs are stored next to the executable.
 4. Run `ZZZManager.exe`.
 
-The package is self-contained (`win-x64`) and includes the PP-OCRv5 model, `Data\scan_profiles.json`,
-the English catalogs and the docs. The binary is not code-signed, so Windows SmartScreen may show a
+The package is framework-dependent (`win-x64`) and includes the PP-OCRv5 model, `Data\scan_profiles.json`,
+the English catalogs and the docs. It runs on the installed .NET 10 Desktop Runtime (x64). The binary is not code-signed, so Windows SmartScreen may show a
 warning; choose **More info → Run anyway** only if you trust the source. No installer, admin rights
 or Windows Firewall rule are needed because the server listens on loopback only.
 
 Requirements:
 
 - Windows 10/11 x64.
+- .NET 10 Desktop Runtime (x64).
 - English game UI at 1920×1080 (windowed or borderless).
 - ZZZ Manager must run at the same or higher integrity level as the game. If the game runs as
   administrator, run ZZZ Manager as administrator too; otherwise Windows blocks input to the game.
@@ -43,7 +46,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
 The script verifies the pinned OCR model (downloads it when missing), runs the unit tests,
-publishes a self-contained win-x64 build, removes debug files, checks the required payload, copies
+publishes a framework-dependent win-x64 build, removes debug files, checks the required payload, copies
 the docs, runs `ZZZManager.exe --preflight` and writes:
 
 - `dist\ZZZManager-<version>-win-x64.zip`
@@ -108,13 +111,17 @@ except result statuses and summary counters, which use the snake_case names belo
 | `GET /health` | — | `200 {"status":"ok","enabled":bool,"busy":bool,"gameAlive":bool}` |
 | `GET /status` | — | `200` job state: idle, running or completed (see below) |
 | `GET /result?jobId=<id>` | — | `200 {"results":[...],"summary":{...}}`; unknown id `404` |
-| `POST /lock` | `{"lock":[DiscDto],"unlock":[DiscDto]}` | `202 {"jobId":"...","total":n}` |
+| `POST /lock` | `{"lock":[DiscDto],"unlock":[DiscDto],"dismantle":[DiscDto],"unmark":[DiscDto]}` | `202 {"jobId":"...","total":n}` |
 | `POST /dismantle` | `{"dismantle":[DiscDto]}` | `202 {"jobId":"...","total":n}` |
 | `POST /equip` | `{"equip":[{"disc":DiscDto,"location":"agentKey"}]}` | `202 {"jobId":"...","total":n}` |
 | `POST /tune` | `{"tune":[TuneInstruction]}` | `202 {"jobId":"...","total":n}` |
 
-`/lock` requires at least one entry across `lock` and `unlock`. `/dismantle` also accepts an
-optional `unmark` list for clearing a discard mark; the website does not send it.
+`/lock` requires at least one entry across `lock`, `unlock`, `dismantle` and `unmark`.
+`dismantle` and `unmark` are optional: the website merges triage locks and discards into one
+`/lock` job so both act during the same filtered scan. A discard target that is locked in game is
+unlocked with T and then marked with R (never R on a locked disc). Instruction ids must be unique
+across all four lists. `/dismantle` also accepts an optional `unmark` list; the website does not
+send it.
 
 ### `DiscDto`
 

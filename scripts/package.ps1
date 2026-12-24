@@ -1,11 +1,11 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Builds the self-contained Windows x64 release package for ZZZ Manager.
+    Builds the framework-dependent Windows x64 release package for ZZZ Manager.
 
 .DESCRIPTION
-    Verifies the pinned OCR model, runs the unit tests, publishes a self-contained win-x64
-    build (no .NET runtime needed on the user's PC), prunes debug/runtime files, checks the
+    Verifies the pinned OCR model, runs the unit tests, publishes a framework-dependent win-x64
+    build (the user needs the .NET 10 Desktop Runtime x64), prunes debug files, checks the
     required payload, copies the docs and creates a versioned zip plus SHA-256 file under dist\.
 
 .PARAMETER Configuration
@@ -74,17 +74,17 @@ if (-not $SkipTests) {
     )
 }
 
-# 3. Publish self-contained win-x64.
+# 3. Publish framework-dependent win-x64 (needs the .NET 10 Desktop Runtime x64).
 if (Test-Path -LiteralPath $packageDir) {
     Remove-Item -LiteralPath $packageDir -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
 
-Invoke-Checked 'Publish self-contained build' 'dotnet' @(
+Invoke-Checked 'Publish framework-dependent build' 'dotnet' @(
     'publish', $projectPath,
     '-c', $Configuration,
     '-r', $Runtime,
-    '--self-contained', 'true',
+    '--self-contained', 'false',
     '-p:NuGetAudit=false',
     '-p:DebugType=None',
     '-p:DebugSymbols=false',
@@ -112,6 +112,9 @@ Get-ChildItem -LiteralPath $packageDir -Filter '*.pdb' -File -Recurse -ErrorActi
 # 5. Verify the required runtime payload is present.
 $required = @(
     'ZZZManager.exe',
+    'ZZZManager.dll',
+    'Microsoft.ML.OnnxRuntime.dll',
+    'onnxruntime.dll',
     'Data\scan_profiles.json',
     'Data\catalogs\agent_full_names.json',
     'Data\catalogs\character_names_en.json',

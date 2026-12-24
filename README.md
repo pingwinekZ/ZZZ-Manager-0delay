@@ -60,10 +60,12 @@ deployed website is the remaining M6 item.
 - **T/R action executor (M3)**: `/lock` and `/dismantle` jobs open Drive Disc storage when needed
   (`B` from the in-game screen; known menus are left with `ESC` first), scan the storage once per
   job, then press T (lock / unlock) or R (mark discarded / clear the discard mark) on the
-  matched tile, re-read the detail panel and verify the resulting lock/discard state. A failed
-  verification retries once and then reports `ui_error`; a locked disc is never sent R; a tile that
-  cannot be re-read before or after the press reports `ocr_error`; a cancelled scan reports
-  `aborted`. The executor re-selects the tile by inventory index (scrollbar-verified scrolling to
+  matched tile, re-read the detail panel and verify the resulting lock/discard state. `/lock` also
+  accepts optional `dismantle`/`unmark` lists so triage locks and discards run in one job, one
+  filter and one scan; a locked discard target is unlocked with T and then marked with R (a
+  locked disc is never sent R). A failed verification retries once and then reports `ui_error`; a
+  tile that cannot be re-read before or after the press reports `ocr_error`; a cancelled scan
+  reports `aborted`. The executor re-selects the tile by inventory index (scrollbar-verified scrolling to
   the row, never an edge-row click) so actions work after the list has moved.
 - **Equip executor (M5)**: `/equip` instructions route to `EquipmentActionExecutor` through
   `ManagerInstructionExecutor` (the warehouse executor still handles lock/dismantle). It can start
@@ -96,13 +98,16 @@ deployed website is the remaining M6 item.
   live-confirmed yet.
 - **In-game Drive Disc filters**: `Scanning/DriveDiscFilterController.cs` is the only code
   that clicks filter controls. Warehouse jobs group instructions into contiguous batches (up to 4
-  sets, union of partitions/sets), reset and verify the drawer, select partitions, then select
+  sets, union of partitions/sets; all 6 partitions = no partition buttons selected), reset and
+  verify the drawer, select partitions, then select
   sets in the shared Filter Sets dialog by OCR name, scan the filtered list once per batch, and
   clear the filter after the batch (also on failure/cancellation). Filtered walking detects
   occupied tiles, handles empty/one-page/partial-row lists and assigns filtered-list indices.
   Agent equipment applies only the set portion after the slot list opens and skips empty cells.
-  If apply fails the filter is reset and the scan falls back to the unfiltered list only when the
-  empty state is verified (otherwise `ui_error`). Dry runs never change filters. Enabled by
+  If apply fails the filter is reset and the job returns `ui_error`; it never falls back to an
+  unfiltered inventory scan. The game window is brought to the foreground before the filter is
+  applied and before the scan starts; if that fails the job stops without input. Dry runs never
+  change filters. Enabled by
   default; turn it off with **Use in-game filters** in the Manager settings/`UseInGameFilters`.
   Test the filter with `--filter-test` (or `--all-sets`) and `--scan-verify --filter-set`. The Manager
   tab has an **In-game Drive Disc filter test** group with the same test (context, sets,
@@ -128,8 +133,8 @@ deployed website is the remaining M6 item.
   (`UserMainForm`: server controls, allowed website address, status, cancel button, activity log
   with the diagnostics buttons, with a Catppuccin Mocha dark theme); the full
   calibration, capture, OCR, filter/tune test and HTTP test tools remain in Debug builds
-  (`MainForm`). `scripts/package.ps1` builds a self-contained `win-x64` release zip with the OCR
-  model, data and docs plus a SHA-256 file; [MANAGER_API.md](MANAGER_API.md) documents the API,
+  (`MainForm`). `scripts/package.ps1` builds a framework-dependent `win-x64` release zip with the
+  OCR model, data and docs plus a SHA-256 file; [MANAGER_API.md](MANAGER_API.md) documents the API,
   deployed-site setup, security and validation checklist.
 - **ZOD live feed client (M2)**: connects to `ws://127.0.0.1:23313/ws`, reconnects every 5 s and
   keeps the latest snapshot as in-app context (Manager status line; never used instead of
@@ -140,7 +145,7 @@ deployed website is the remaining M6 item.
 ## Requirements
 
 - Windows 10/11 x64
-- Release package: no .NET runtime or SDK needed (self-contained `win-x64`)
+- Release package: .NET 10 Desktop Runtime (x64) is required (framework-dependent `win-x64`); no .NET SDK needed
 - Building from source: .NET SDK 10.0 (`net10.0-windows`, Windows Forms) and PowerShell
 - The game running in English at 1920×1080 (windowed or borderless) for calibration captures and
   live jobs
@@ -153,7 +158,7 @@ deployed website is the remaining M6 item.
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
-The script verifies/downloads the OCR model, runs the unit tests, publishes a self-contained
+The script verifies/downloads the OCR model, runs the unit tests, publishes a framework-dependent
 `win-x64` build and writes `dist\ZZZManager-<version>-win-x64.zip` plus a `.sha256` checksum.
 Use `-SkipTests` only for local quick builds. Extract the zip to a writable folder (not
 `Program Files`) and run `ZZZManager.exe`; the package includes the OCR model, data and docs.
@@ -298,7 +303,7 @@ ZZZManager.exe --tune --set <key> [--slot <1-6|random>] [--mainstat <key>] [--su
 | `tests/ZZZManager.Tests/` | Dependency-free console test runner for the Core + Server layers. |
 | `Resources/models/` | PP-OCRv5 ONNX model (downloaded, gitignored) and character dictionary. |
 | `scripts/fetch-ocr-model.ps1` | Pinned model download + SHA-256 verification. |
-| `scripts/package.ps1` | Self-contained win-x64 release build, checks and zip + SHA-256 output. |
+| `scripts/package.ps1` | Framework-dependent win-x64 release build, checks and zip + SHA-256 output. |
 | `calibration/` | Notes for the capture folder (captures themselves are gitignored). |
 
 ## Attribution and license
