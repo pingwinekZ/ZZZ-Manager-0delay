@@ -175,6 +175,39 @@ public static class TuneUiText
         return compactMatch.Success ? int.Parse(compactMatch.Groups[1].Value) : null;
     }
 
+    /// <summary>
+    /// Parses a non-negative balance or cost number from OCR text. Accepts digits separated by
+    /// spaces (leading zeros are ignored, as on the top-bar balances); returns null for any
+    /// other character or when the number is too long.
+    /// </summary>
+    public static long? ParseNumber(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        var digits = new StringBuilder();
+        foreach (var ch in text.Trim())
+        {
+            if (ch is >= '0' and <= '9')
+            {
+                digits.Append(ch);
+            }
+            else if (!char.IsWhiteSpace(ch) && ch != ',')
+            {
+                return null;
+            }
+        }
+
+        if (digits.Length is < 1 or > 9)
+        {
+            return null;
+        }
+
+        return long.TryParse(digits.ToString(), out var value) ? value : null;
+    }
+
     /// <summary>English button label shown in the game's Stats Selection grids for a stat key.</summary>
     public static string StatDisplayLabel(GameCatalogs catalogs, string key)
     {

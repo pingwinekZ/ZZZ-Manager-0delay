@@ -274,6 +274,44 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
         return Task.FromResult<string?>(null);
     }
 
+    public Task<TuneCostSnapshot?> ReadCostAsync(int count, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        EnsureInit();
+        var tune = Tune;
+        var costRect = count == 10 ? tune.TuneCost10Rect : tune.TuneCost01Rect;
+        var hasBalance = tune.CurrencyBalanceRect.Length >= 4;
+        var hasCost = costRect.Length >= 4;
+        if (!hasBalance && !hasCost)
+        {
+            return Task.FromResult<TuneCostSnapshot?>(null);
+        }
+
+        using var frame = _device!.Capture();
+        var rects = new List<Rectangle>();
+        if (hasBalance)
+        {
+            rects.Add(Rect(tune.CurrencyBalanceRect));
+        }
+
+        if (hasCost)
+        {
+            rects.Add(Rect(costRect));
+        }
+
+        var texts = _device.Recognize(frame, rects);
+        var balanceText = hasBalance && texts.Count > 0 ? texts[0] : string.Empty;
+        var costIndex = hasBalance ? 1 : 0;
+        var costText = hasCost && texts.Count > costIndex ? texts[costIndex] : string.Empty;
+        var snapshot = new TuneCostSnapshot(
+            TuneUiText.ParseNumber(balanceText),
+            TuneUiText.ParseNumber(costText),
+            balanceText.Trim(),
+            costText.Trim());
+        Log($"tune: currency balance '{snapshot.BalanceText}', Tune x{(count == 10 ? "10" : "01")} cost '{snapshot.CostText}'");
+        return Task.FromResult<TuneCostSnapshot?>(snapshot);
+    }
+
     public async Task<TuneStepResult> SelectPartitionAsync(int slotNumber, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

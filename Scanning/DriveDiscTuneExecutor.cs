@@ -19,6 +19,13 @@ public sealed record TuneStepResult(TuneOutcome Outcome, string? Message = null)
     public static TuneStepResult OcrError(string message) => new(TuneOutcome.OcrError, message);
 }
 
+/// <summary>
+/// Material balance and Tune cost shown on the Drive Disc Customization main screen. The
+/// balance is the tuning currency in the top bar; the cost is the number on the Tune x01/x10
+/// button. Null values mean OCR could not read that number.
+/// </summary>
+public sealed record TuneCostSnapshot(long? CurrencyBalance, long? Cost, string BalanceText, string CostText);
+
 /// <summary>Screens used while creating a disc in Drive Disc Customization.</summary>
 public enum TuneScreenKind
 {
@@ -50,6 +57,12 @@ public interface ITuneActionSource
 
     /// <summary>Reads the current tuning orientation set key from the main screen card (null when unreadable).</summary>
     Task<string?> ReadCurrentSetAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Reads the tuning currency balance and the Tune x01/x10 cost on the customization main
+    /// screen. Read-only (no input). Returns null when the profile has no cost regions.
+    /// </summary>
+    Task<TuneCostSnapshot?> ReadCostAsync(int count, CancellationToken cancellationToken);
 
     /// <summary>Selects partition 1..6, or resets to the random partition when <paramref name="slotNumber"/> is 0.</summary>
     Task<TuneStepResult> SelectPartitionAsync(int slotNumber, CancellationToken cancellationToken);
@@ -154,8 +167,35 @@ public sealed class DriveDiscTuneExecutor : IInstructionExecutor, IDisposable
         var description = $"{setKey}, {slotName}, main {mainStat}, substats [{string.Join(",", substats)}], Tune x{instruction.TuneCount:00}, after={after}";
         if (context.DryRun)
         {
-            Log?.Invoke($"tune: dry-run: would create {description}; no game input was sent");
-            return InstructionExecutionResult.Success($"dry-run: would create {description}; no game input was sent.");
+            // Cost check: when the Drive Disc Customization main screen is already shown, read
+            // the Tune cost and currency balance. No game input is sent.
+            var costNote = "; cost check unavailable";
+            try
+            {
+                var kind = await _source.DetectScreenAsync(cancellationToken).ConfigureAwait(false);
+                if (kind == TuneScreenKind.CustomizationMain)
+                {
+                    var cost = await _source.ReadCostAsync(instruction.TuneCount, cancellationToken).ConfigureAwait(false);
+                    costNote = cost is null
+                        ? "; cost check unavailable (profile has no cost regions)"
+                        : $"; {DescribeCost(cost, instruction.TuneCount)}";
+                }
+                else
+                {
+                    costNote = $"; cost check skipped (screen is {kind}, not Drive Disc Customization)";
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                costNote = $"; cost check failed: {ex.Message}";
+            }
+
+            Log?.Invoke($"tune: dry-run: would create {description}{costNote}; no game input was sent");
+            return InstructionExecutionResult.Success($"dry-run: would create {description}{costNote}; no game input was sent.");
         }
 
         try
@@ -223,6 +263,28 @@ public sealed class DriveDiscTuneExecutor : IInstructionExecutor, IDisposable
                 }
             }
 
+            // Cost check before spending: read the tuning currency balance and the Tune cost
+            // shown on the main screen. A readable shortfall stops before Tune is pressed.
+            var costNote = string.Empty;
+            var cost = await _source.ReadCostAsync(instruction.TuneCount, cancellationToken).ConfigureAwait(false);
+            if (cost is not null)
+            {
+                if (cost.CurrencyBalance is { } balance && cost.Cost is { } price)
+                {
+                    if (balance < price)
+                    {
+                        return InstructionExecutionResult.UiError(
+                            $"not enough tuning materials: balance {balance}, Tune x{instruction.TuneCount:00} costs {price}; Tune was not pressed.");
+                    }
+
+                    costNote = $" cost {price} (balance before {balance});";
+                }
+                else
+                {
+                    Log?.Invoke($"tune: cost or balance could not be read (cost '{cost.CostText}', balance '{cost.BalanceText}'); continuing");
+                }
+            }
+
             var tune = await _source.PressTuneAsync(instruction.TuneCount, cancellationToken).ConfigureAwait(false);
             if (!tune.Ok)
             {
@@ -237,7 +299,7 @@ public sealed class DriveDiscTuneExecutor : IInstructionExecutor, IDisposable
 
             Log?.Invoke($"tune: created {description}; results verified and pressed {(after == "again" ? "Tune Again" : "Return")}");
             return InstructionExecutionResult.Success(
-                $"Tuned {setKey}, {slotName}, Tune x{instruction.TuneCount:00}; Tuning Results verified; pressed {(after == "again" ? "Tune Again" : "Return")}.");
+                $"Tuned {setKey}, {slotName}, Tune x{instruction.TuneCount:00};{costNote} Tuning Results verified; pressed {(after == "again" ? "Tune Again" : "Return")}.");
         }
         catch (OperationCanceledException)
         {
@@ -248,6 +310,13 @@ public sealed class DriveDiscTuneExecutor : IInstructionExecutor, IDisposable
             Log?.Invoke($"tune: failed: {ex.Message}");
             return InstructionExecutionResult.UiError($"tune failed: {ex.Message}");
         }
+    }
+
+    private static string DescribeCost(TuneCostSnapshot cost, int count)
+    {
+        var price = cost.Cost?.ToString() ?? $"unreadable ('{cost.CostText}')";
+        var balance = cost.CurrencyBalance?.ToString() ?? $"unreadable ('{cost.BalanceText}')";
+        return $"Tune x{count:00} cost {price}, tuning currency balance {balance}";
     }
 
     private static InstructionExecutionResult Fail(TuneStepResult result)
