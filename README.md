@@ -24,6 +24,18 @@ or create, and want the game changes done automatically.
 - **Drive Disc Customization (tuning).** Creates a disc from the website by choosing the set,
   partition, main stat, sub-stats and Tune x01 or Tune x10, then clicks Skip, checks the Tuning
   Results screen and presses Return or Tune Again.
+- **Upgrade discs (Enhance).** Opens the Enhance menu from the agent Equipment screen for any disc of the slot (equipped or not),
+  uses **Add until next stage** and **Upgrade** to raise the disc to the next stage level (every
+  stage is 3 levels: 3, 6, 9, 12, 15) or to the target level, checks the new level, and reports a
+  disc at its level cap as already correct. This uses your EXP materials and Credits.
+- **Dismantle discarded discs.** Opens the Dismantle Drive Discs screen from the warehouse or
+  from the Drive Disc creation menu, clicks **Quick Select**, **Select all discarded** and
+  **Confirm**, clicks **Dismantle**, confirms the S-Rank prompt and the **Obtained** screen, and
+  checks that no discs stay selected. This removes every disc marked as discarded (it cannot be
+  undone) and returns it for materials.
+- **Material and cost checks.** Tuning and upgrading report the material cost and the balance
+  read from the game, and stop before spending when the balance is below the cost. The manager
+  health page (`/health`) lists which actions are ready, for example when the game is not open.
 - **In-game Drive Disc filters.** For large jobs the app selects the matching sets (and
   partitions) in the game's filter dialog, scans only the filtered list, and clears the filter
   when the job ends. You can turn this off in the app.

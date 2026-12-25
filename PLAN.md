@@ -1,6 +1,6 @@
 # ZZZ Manager — Implementation Plan
 
-Status: M0-M5 are implemented and live-validated; Drive Disc Customization (`POST /tune`) is implemented and live-validated for the Return flow (`after: "again"` is not live-confirmed yet); M6 hardening, packaging and docs are implemented (`MANAGER_API.md`, `scripts/package.ps1`); live validation against the deployed website remains. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
+Status: M0-M5 are implemented and live-validated; Drive Disc Customization (`POST /tune`) is implemented and live-validated for the Return flow (`after: "again"` is not live-confirmed yet); disc upgrading (`POST /upgrade`, Enhance menu from the agent Equipment screen) and dismantling discarded discs (`POST /dismantle-discarded`, Quick Select from the warehouse or the Drive Disc creation menu) are implemented and covered by unit tests, live game validation pending; M6 hardening, packaging and docs are implemented (`MANAGER_API.md`, `scripts/package.ps1`); live validation against the deployed website remains. This document is the agreed plan for building the app in `D:\AI\projects\ZZZ-Manager`.
 
 ## 1. Goal
 
@@ -21,7 +21,9 @@ In scope:
 
 - Website HTTP API: `GET /health`, `GET /status`, `GET /result`, `POST /lock`, `POST /dismantle`,
   `POST /equip` (including equip, which needs agent-name scanning and the agent equipment screen),
-  and `POST /tune` (create a disc through Drive Disc Customization).
+  `POST /tune` (create a disc through Drive Disc Customization), `POST /upgrade` (upgrade any
+  disc of a slot, equipped or not, through the Enhance menu on the agent Equipment screen) and
+  `POST /dismantle-discarded` (dismantle every disc marked as discarded through Quick Select).
 - English app UI and English game-UI recognition.
 - 1920×1080 English layout profile first; other resolutions later.
 - Warehouse (Drive Disc storage) scanning: lock, unlock, mark as discarded.
@@ -43,8 +45,9 @@ Out of scope:
 
 - Exporting disc data in any format.
 - The optimizer website code itself (no website changes required).
-- Dismantling/removing discs, upgrading/enhancing discs (other than creating discs through Drive Disc
-  Customization), or any other game action.
+- Any other game action besides lock/unlock/discard, dismantling discarded discs, equip and
+  unequip, creating discs through Drive Disc Customization, and upgrading discs through
+  the Enhance menu (`POST /upgrade`).
 - Arena/Shiyu/other game modes.
 - GUI automation of anything except the disc actions listed above.
 - Reusing the old `zzz_ocr\ZZZManager` code.
@@ -266,6 +269,22 @@ pressed (`ui_error`). Only marks the disc; never opens the dismantle screen or r
    partition / 10-disc result shows only a centered `Return` (no `Tune Again`, so `after: "again"`
    fails closed there). Dry run sends no input at all.
 
+### 6.6 `/dismantle-discarded` (dismantle all marked discs)
+
+1. Ensure the Dismantle Drive Discs screen is open: click `Dismantle` on the Drive Disc Storage
+   (warehouse) screen or on the Drive Disc Customization (creation) main screen, whichever is
+   shown; other known screens are navigated to Drive Disc Storage first (if the storage opens
+   on another tab, for example W-Engine Storage, click the Drive Disc tab and verify the Drive
+   Disc Storage title). Unknown screens fail closed with `ui_error` and no input.
+2. Require the title `Dismantle Drive Discs 0/300` (nothing preselected); otherwise fail closed.
+3. Click `Quick Select`, then `Select all discarded` (verify the blue highlight and the count in
+   `Drive Discs that meet the above conditions: N`; retry the click once when it is dropped). A
+   count of 0 closes the dialog and returns `already_correct`.
+4. Click `Confirm` and verify the Dismantle screen title shows `N/300` selected.
+5. Click `Dismantle`, confirm the prompt (`There are S-Rank Drive Discs among those selected.
+   Dismantle?`) when it appears, confirm `Obtained`, and verify the Dismantle screen shows
+   `0/300` selected afterwards. Return `success`.
+
 ### 6.4 Hotkeys (hardcoded)
 
 Single constant file; defaults to be confirmed from calibration screenshots of the English UI:
@@ -301,8 +320,9 @@ after each key.
 - Calibration mode and screenshot capture tool.
 - Test panel: post real `/lock`, `/dismantle`, `/equip`, `/tune` jobs via a JSON box or pick discs from the live
   ZOD feed; shows the same statuses the website would receive.
-- Manager tab test groups: in-game Drive Disc filter test and Drive Disc Customization (tune) test
-  (set, partition, main stat, count, after, dry run/live; selects no substats on Stats Selection).
+- Manager tab test groups: in-game Drive Disc filter test, Drive Disc Customization (tune) test
+  (set, partition, main stat, count, after, dry run/live; selects no substats on Stats Selection),
+  Enhance (upgrade) test and dismantle test (discarded discs, dry run/live).
 - Dry run performs scanning and verification but presses no keys.
 
 ## 9. Milestones
@@ -334,4 +354,5 @@ M0–M5 and the `/tune` Return flow are done and live-validated. M6 hardening, p
 (`scripts/package.ps1`, framework-dependent win-x64 zip) and docs (`MANAGER_API.md`) are done.
 Next: run the deployed-site validation checklist in [MANAGER_API.md](MANAGER_API.md) — configure
 the deployed site origin, run real `/lock`, `/dismantle`, `/equip` and `/tune` jobs from the live
-site — and confirm `/tune` `after: "again"` in the live game.
+site — and confirm `/tune` `after: "again"`, `/upgrade` and `/dismantle-discarded` in the live
+game.

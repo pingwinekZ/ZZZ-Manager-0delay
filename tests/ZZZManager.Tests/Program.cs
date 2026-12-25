@@ -57,6 +57,15 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         Run("tune: OCR on tuning screen captures", () => TestTuneCaptureOcr(catalogs));
         await RunAsync("tune: executor flow, dry run and failures", TestTuneExecutor);
         await RunAsync("server: tune flow and validation", TestTuneServer);
+        Run("upgrade: UI text parsing and profile layout", () => TestUpgradeUi(catalogs));
+        Run("upgrade: disc match ignores level and optional substats", TestUpgradeMatch);
+        Run("validation: upgrade requests", () => TestUpgradeValidation(catalogs));
+        await RunAsync("upgrade: executor flow, add/upgrade loop, dry run and failures", TestUpgradeExecutor);
+        await RunAsync("server: upgrade flow and validation", TestUpgradeServer);
+        Run("dismantle: UI text parsing and profile layout", TestDismantleUi);
+        Run("validation: dismantle-discarded requests", TestDismantleValidation);
+        await RunAsync("dismantle: discarded-discs flow, dry run and failures", TestDismantleExecutor);
+        await RunAsync("server: dismantle-discarded flow and validation", TestDismantleServer);
         await RunAsync("job engine: failure diagnostics hook", TestJobFailureHook);
 
         await RunAsync("server: health, CORS, preflight, idle status", TestServerBasics);
@@ -3862,11 +3871,12 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         private TestHost(
             ManagerSettings settings,
             IInstructionExecutor executor,
-            Func<bool>? gameAlive)
+            Func<bool>? gameAlive,
+            Func<bool, HealthCapabilities>? capabilityProbe)
         {
             Settings = settings;
             Engine = new JobEngine(executor, GameCatalogs.LoadDefault(), settings);
-            Server = new ManagerServer(Engine, settings, gameAlive ?? (() => true));
+            Server = new ManagerServer(Engine, settings, gameAlive ?? (() => true), capabilityProbe);
             Http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
             {
                 Timeout = TimeSpan.FromSeconds(10),
@@ -3876,11 +3886,12 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         public static TestHost Start(
             Func<JobInstruction, InstructionExecutionContext, CancellationToken, Task<InstructionExecutionResult>> handler,
             Func<bool>? gameAlive = null,
-            Action<ManagerSettings>? configure = null)
+            Action<ManagerSettings>? configure = null,
+            Func<bool, HealthCapabilities>? capabilityProbe = null)
         {
             var settings = new ManagerSettings { Port = 0 };
             configure?.Invoke(settings);
-            var host = new TestHost(settings, new DelegateExecutor(handler), gameAlive);
+            var host = new TestHost(settings, new DelegateExecutor(handler), gameAlive, capabilityProbe);
             host.Server.Start();
             host.Http.BaseAddress = new Uri($"http://127.0.0.1:{host.Server.Port}");
             return host;
@@ -3923,6 +3934,18 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         AssertEqual(true, health.GetProperty("enabled").GetBoolean(), "health enabled");
         AssertEqual(false, health.GetProperty("busy").GetBoolean(), "health busy");
         AssertEqual(true, health.GetProperty("gameAlive").GetBoolean(), "health gameAlive");
+
+        // Capability health: per-action supported/ready flags for tune and upgrade.
+        var capabilities = health.GetProperty("capabilities");
+        AssertEqual(false, capabilities.GetProperty("dryRun").GetBoolean(), "capabilities dryRun");
+        AssertEqual(true, capabilities.GetProperty("ocrReady").ValueKind is JsonValueKind.True or JsonValueKind.False, "capabilities ocrReady flag");
+        var tuneCap = capabilities.GetProperty("tune");
+        var upgradeCap = capabilities.GetProperty("upgrade");
+        AssertEqual(true, tuneCap.GetProperty("supported").GetBoolean(), "tune capability supported");
+        AssertEqual(true, upgradeCap.GetProperty("supported").GetBoolean(), "upgrade capability supported");
+        AssertTrue(tuneCap.TryGetProperty("ready", out var tuneReady) && tuneReady.ValueKind is JsonValueKind.True or JsonValueKind.False, "tune capability ready flag");
+        AssertTrue(upgradeCap.TryGetProperty("ready", out var upgradeReady) && upgradeReady.ValueKind is JsonValueKind.True or JsonValueKind.False, "upgrade capability ready flag");
+        AssertEqual(true, capabilities.GetProperty("dismantleDiscarded").GetProperty("supported").GetBoolean(), "dismantleDiscarded capability supported");
 
         // Allowed CORS origin echoes the header and allows private network.
         var allowed = await SendAsync(host.Http, HttpMethod.Get, "/health", origin: "http://localhost:5173");
@@ -4823,6 +4846,33 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
             gameAlive: () => throw new InvalidOperationException("probe failed"));
         var health = await GetJsonAsync(host2.Http, "/health");
         AssertEqual(false, health.GetProperty("gameAlive").GetBoolean(), "gameAlive false on probe failure");
+
+        // Capability probe results are exposed as-is; dry-run mode is reported in capabilities.
+        using var host3 = TestHost.Start(
+            (instruction, context, ct) => Task.FromResult(InstructionExecutionResult.Success()),
+            gameAlive: () => true,
+            configure: settings => settings.DryRun = true,
+            capabilityProbe: alive => new HealthCapabilities
+            {
+                OcrReady = true,
+                Tune = new ActionCapabilityHealth { Supported = true, Ready = true },
+                Upgrade = new ActionCapabilityHealth { Supported = true, Ready = false, Reason = "OCR model is not ready: test" },
+            });
+        var capHealth = await GetJsonAsync(host3.Http, "/health");
+        var cap3 = capHealth.GetProperty("capabilities");
+        AssertEqual(true, cap3.GetProperty("dryRun").GetBoolean(), "dry-run mode in capabilities");
+        AssertEqual(true, cap3.GetProperty("tune").GetProperty("ready").GetBoolean(), "injected tune ready");
+        AssertEqual(false, cap3.GetProperty("upgrade").GetProperty("ready").GetBoolean(), "injected upgrade not ready");
+        AssertEqual("OCR model is not ready: test", cap3.GetProperty("upgrade").GetProperty("reason").GetString(), "injected upgrade reason");
+
+        // Default probe: with no game window every action is supported but not ready, with a reason.
+        var evaluated = CapabilityProbe.Evaluate(gameAlive: false, dryRun: false);
+        AssertEqual(true, evaluated.Tune.Supported, "default probe tune supported");
+        AssertEqual(true, evaluated.Upgrade.Supported, "default probe upgrade supported");
+        AssertEqual(false, evaluated.Tune.Ready, "default probe tune not ready without game");
+        AssertEqual(false, evaluated.Upgrade.Ready, "default probe upgrade not ready without game");
+        AssertTrue(!string.IsNullOrWhiteSpace(evaluated.Tune.Reason), "default probe tune reason");
+        AssertTrue(!string.IsNullOrWhiteSpace(evaluated.Upgrade.Reason), "default probe upgrade reason");
     }
 
     private static void TestTuneUi(GameCatalogs catalogs)
@@ -4852,6 +4902,12 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         AssertEqual(0, TuneUiText.ParseSubstatCount("0/2"), "substat count 0");
         AssertEqual<int?>(2, TuneUiText.ParseSubstatCount("2 / 2"), "substat count 2");
         AssertEqual<int?>(null, TuneUiText.ParseSubstatCount("nope"), "substat count unreadable");
+        AssertEqual<long?>(144, TuneUiText.ParseNumber("000144"), "parse balance with leading zeros");
+        AssertEqual<long?>(30, TuneUiText.ParseNumber(" 30 "), "parse cost");
+        AssertEqual<long?>(0, TuneUiText.ParseNumber("00000000"), "parse zero balance");
+        AssertEqual<long?>(null, TuneUiText.ParseNumber("U"), "letters are not a number");
+        AssertEqual<long?>(null, TuneUiText.ParseNumber("C3.0"), "noise is not a number");
+        AssertEqual<long?>(null, TuneUiText.ParseNumber(""), "empty is not a number");
 
         AssertEqual("Percent ATK", TuneUiText.StatDisplayLabel(catalogs, "atk_"), "percent atk label");
         AssertEqual("CRIT Rate", TuneUiText.StatDisplayLabel(catalogs, "crit_"), "crit rate label");
@@ -4877,6 +4933,9 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         AssertTrue(profile.Tune is not null, "agent profile has tune layout");
         var tune = profile.Tune!;
         AssertEqual(6, tune.SlotPoints.Count, "tune slot points");
+        AssertEqual(4, tune.CurrencyBalanceRect.Length, "tune currency balance rect");
+        AssertEqual(4, tune.TuneCost01Rect.Length, "tune cost x01 rect");
+        AssertEqual(4, tune.TuneCost10Rect.Length, "tune cost x10 rect");
         AssertEqual(4, tune.TrackDialog.Columns, "track dialog columns");
         AssertEqual(2, tune.Stats.MainColumns, "stats main columns");
         AssertEqual(5, tune.Stats.MainRows, "stats main rows");
@@ -5225,7 +5284,9 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         public TuneStepResult ConfirmStatsResult { get; set; } = TuneStepResult.Success();
         public TuneStepResult PressTuneResult { get; set; } = TuneStepResult.Success();
         public TuneStepResult AfterResult { get; set; } = TuneStepResult.Success();
+        public TuneCostSnapshot? Cost { get; set; } = new(144, 3, "000144", "3");
         public List<string> Calls { get; } = new();
+        public int CostCalls { get; private set; }
         public int SelectSetCalls { get; private set; }
         public int PartitionSlot { get; private set; } = -1;
         public int TuneCount { get; private set; } = -1;
@@ -5245,6 +5306,13 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         {
             Calls.Add("readset");
             return Task.FromResult(CurrentSet);
+        }
+
+        public Task<TuneCostSnapshot?> ReadCostAsync(int count, CancellationToken cancellationToken)
+        {
+            Calls.Add("cost");
+            CostCalls++;
+            return Task.FromResult(Cost is null ? null : Cost with { Cost = count == 10 && Cost.Cost == 3 ? 30 : Cost.Cost });
         }
 
         public Task<TuneStepResult> SelectPartitionAsync(int slotNumber, CancellationToken cancellationToken)
@@ -5329,7 +5397,7 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
             var instruction = new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(), "", 1, "return");
             var result = await Run(executor, instruction);
             AssertEqual(InstructionOutcome.Success, result.Outcome, "tune happy path");
-            AssertEqual("ensure,readset,setset,partition,openstats,mainstat,substats,confirmstats,presstune,after", string.Join(",", source.Calls), "tune call order");
+            AssertEqual("ensure,readset,setset,partition,openstats,mainstat,substats,confirmstats,cost,presstune,after", string.Join(",", source.Calls), "tune call order");
             AssertEqual(1, source.SelectSetCalls, "set selected when current differs");
             AssertEqual(4, source.PartitionSlot, "partition passed");
             AssertEqual("crit_", source.MainStat, "main stat passed");
@@ -5337,6 +5405,7 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
             AssertEqual(1, source.TuneCount, "tune count passed");
             AssertEqual("return", source.After, "after passed");
             AssertContains(result.Message ?? "", "Tuning Results verified", "tune success message");
+            AssertContains(result.Message ?? "", "cost 3 (balance before 144)", "tune success cost report");
         }
 
         // 1b. Partitions 1-3 have a fixed main stat: accepted, but no main-stat cell is clicked.
@@ -5374,14 +5443,35 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
             AssertTrue(!skipSet.Calls.Contains("openstats"), "no stats screen when no stats requested");
         }
 
-        // 3. Dry run sends no game input at all.
+        // 3. Dry run sends no game input; on the customization main screen it reads the cost.
         var dry = new FakeTuneSource();
         using (var executor = new DriveDiscTuneExecutor(dry))
         {
             var result = await Run(executor, new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(), "", 1, "return"), dryRun: true);
             AssertEqual(InstructionOutcome.Success, result.Outcome, "tune dry run");
-            AssertEqual(0, dry.Calls.Count, "dry run makes no source calls");
+            AssertTrue(dry.Calls.All(call => call == "cost"), "dry run makes no input calls");
+            AssertEqual(1, dry.CostCalls, "dry run reads the cost once");
             AssertContains(result.Message ?? "", "dry-run", "dry run message");
+            AssertContains(result.Message ?? "", "Tune x01 cost 3, tuning currency balance 144", "dry run cost report");
+        }
+
+        // 3b. Cost check before Tune: a shortfall stops before Tune is pressed.
+        var shortfall = new FakeTuneSource { Cost = new TuneCostSnapshot(2, 3, "000002", "3") };
+        using (var executor = new DriveDiscTuneExecutor(shortfall))
+        {
+            var result = await Run(executor, new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(), "", 1, "return"));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "insufficient tuning currency is ui_error");
+            AssertTrue(!shortfall.Calls.Contains("presstune"), "no Tune click when the balance is below the cost");
+            AssertContains(result.Message ?? "", "not enough tuning materials", "shortfall message");
+        }
+
+        // 3c. Unreadable cost/balance never blocks Tune and the job still succeeds.
+        var unreadableCost = new FakeTuneSource { Cost = new TuneCostSnapshot(null, null, "?", "?") };
+        using (var executor = new DriveDiscTuneExecutor(unreadableCost))
+        {
+            var result = await Run(executor, new JobInstruction("t1", JobAction.Tune, MakeTuneDisc(), "", 1, "return"));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "unreadable cost still tunes");
+            AssertTrue(unreadableCost.Calls.Contains("presstune"), "Tune pressed when cost is unreadable");
         }
 
         // 4. Failure at set selection stops before partition/tune.
@@ -5479,7 +5569,12 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         AssertEqual(202, post.Status, $"tune accepted ({post.Body})");
         using var accepted = JsonDocument.Parse(post.Body);
         AssertEqual(2, accepted.RootElement.GetProperty("total").GetInt32(), "tune total");
-        await WaitForCompletedAsync(host.Http, accepted.RootElement.GetProperty("jobId").GetString()!);
+        var tuneJobId = accepted.RootElement.GetProperty("jobId").GetString()!;
+        await WaitForCompletedAsync(host.Http, tuneJobId);
+        var tuneResult = await GetJsonAsync(host.Http, $"/result?jobId={Uri.EscapeDataString(tuneJobId)}");
+        var tuneResults = tuneResult.GetProperty("results");
+        AssertEqual("tune-1", tuneResults[0].GetProperty("id").GetString(), "tune result id echoed (1)");
+        AssertEqual("tune-2", tuneResults[1].GetProperty("id").GetString(), "tune result id echoed (2)");
         AssertEqual(2, instructions.Count, "tune instruction count");
         AssertEqual(JobAction.Tune, instructions[0].Action, "tune action");
         AssertEqual("BunnyInWonderland", instructions[0].Disc.SetKey, "tune set");
@@ -5583,6 +5678,1153 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
 
         var getTune = await SendAsync(host.Http, HttpMethod.Get, "/tune");
         AssertEqual(405, getTune.Status, "GET /tune 405");
+    }
+
+    private static void TestUpgradeUi(GameCatalogs catalogs)
+    {
+        AssertTrue(UpgradeUiText.LooksLikeEnhanceButton("Enhance"), "enhance button label");
+        AssertTrue(!UpgradeUiText.LooksLikeEnhanceButton("Replace"), "replace is not enhance");
+        AssertTrue(UpgradeUiText.LooksLikeAddUntilNextStage("Add until next stage"), "add label");
+        AssertTrue(UpgradeUiText.LooksLikeAddUntilNextStage("Add until next\nstage"), "add label split");
+        AssertTrue(!UpgradeUiText.LooksLikeAddUntilNextStage("Upgrade"), "upgrade is not add");
+        AssertTrue(UpgradeUiText.LooksLikeUpgradeButton("Upgrade"), "upgrade label");
+        AssertTrue(!UpgradeUiText.LooksLikeUpgradeButton("Add until next stage"), "add is not upgrade");
+        AssertTrue(!UpgradeUiText.LooksLikeUpgradeButton("The Drive Disc has reached its upgrade limit."), "limit is not upgrade button");
+        AssertTrue(UpgradeUiText.LooksLikeUpgradeLimit("The Drive Disc has reached its upgrade limit."), "limit text");
+        AssertTrue(!UpgradeUiText.LooksLikeUpgradeLimit("Hold to add materials continuously"), "hint is not limit");
+        AssertTrue(UpgradeUiText.LooksLikeUpgradeHint("Hold to add materials continuously"), "hint hold");
+        AssertTrue(UpgradeUiText.LooksLikeUpgradeHint("Randomly boost 4 stat(s)"), "hint boost");
+        AssertTrue(UpgradeUiText.LooksLikeUpgradeHint("1 new stat(s). Randomly boost 5 stat(s)"), "hint new stat");
+        AssertTrue(UpgradeUiText.LooksLikeMax("MAX"), "max text");
+        AssertTrue(!UpgradeUiText.LooksLikeMax("0 / 1440"), "xp is not max");
+        AssertTrue(UpgradeUiText.TryParseLevel("15", out var parsed15) && parsed15 == 15, "parse 15");
+        AssertTrue(UpgradeUiText.TryParseLevel("3", out var parsed3) && parsed3 == 3, "parse 3");
+        AssertTrue(UpgradeUiText.TryParseLevel("0", out var parsed0) && parsed0 == 0, "parse 0");
+        AssertTrue(!UpgradeUiText.TryParseLevel("MAX", out _), "MAX is not a level");
+        AssertTrue(!UpgradeUiText.TryParseLevel("45800", out _), "big number is not a level");
+        AssertTrue(UpgradeUiText.TryParseCounter("243/343", out var c1left, out var c1right) && c1left == 243 && c1right == 343, "parse material counter");
+        AssertTrue(UpgradeUiText.TryParseCounter("12762676/68400Add", out var c2left, out var c2right) && c2left == 12762676 && c2right == 68400, "parse credits counter with OCR noise");
+        AssertTrue(UpgradeUiText.TryParseCounter("12,762,676 / 68,400", out var c3left, out var c3right) && c3left == 12762676 && c3right == 68400, "parse credits counter with separators");
+        AssertTrue(!UpgradeUiText.TryParseCounter("07298", out _, out _), "counter without slash is unreadable");
+        AssertTrue(!UpgradeUiText.TryParseCounter("", out _, out _), "empty counter is unreadable");
+        AssertTrue(UpgradeUiText.TryParseXp("0 / 1440", out var have0, out var need0) && have0 == 0 && need0 == 1440, "parse xp 0");
+        AssertTrue(UpgradeUiText.TryParseXp("45800 / 7200", out var have1, out var need1) && have1 == 45800 && need1 == 7200, "parse xp 45800");
+        AssertTrue(!UpgradeUiText.TryParseXp("MAX", out _, out _), "MAX is not xp");
+        AssertTrue(!UpgradeUiText.LooksLikeUpgradeHint("for"), "short noise text is not a hint");
+        AssertTrue(!UpgradeUiText.LooksLikeUpgradeHint("bed ic ok o t penhe e ou ug"), "slot list noise is not a hint");
+        AssertTrue(!UpgradeUiText.LooksLikeUpgradeMenu("5LW.1575", "LV.15/15", "for"), "slot list screen (after the menu closes) is not the menu");
+        AssertTrue(!UpgradeUiText.LooksLikeUpgradeMenu("poe", "igh Loca v", "bed ic ok o t penhe e ou ug"), "slot list noise is not the menu");
+        AssertTrue(UpgradeUiText.LooksLikeUpgradeMenu("Add until next", "Upgrade", "Hold to add materials continuously"), "menu detectable (two-line Add label OCR)");
+        AssertTrue(UpgradeUiText.LooksLikeUpgradeMenu("Add until next stage", "Upgrade", "Hold to add materials continuously"), "menu detectable");
+        AssertTrue(UpgradeUiText.LooksLikeUpgradeMenu("", "Upgrade", ""), "menu detectable from upgrade button");
+        AssertTrue(!UpgradeUiText.LooksLikeUpgradeMenu("", "", ""), "empty is not menu");
+
+        var title = DiscPanelText.ParseTitle("Woodpecker Electro [6]");
+        AssertEqual(6, title.Slot, "menu title slot");
+        AssertEqual("WoodpeckerElectro", DriveDiscFilterMatcher.MatchSetName(catalogs, title.SetName), "menu title set match");
+
+        var profile = ScanProfileFile.Load().ResolveRequired("agent-en-1920x1080");
+        AssertTrue(profile.Upgrade is not null, "agent profile has upgrade layout");
+        var upgrade = profile.Upgrade!;
+        AssertEqual(4, upgrade.EnhanceButtonRect.Length, "enhance button rect");
+        AssertEqual(4, upgrade.MenuTitleRect.Length, "menu title rect");
+        AssertEqual(4, upgrade.CloseButtonRect.Length, "close button rect");
+        AssertEqual(4, upgrade.LevelRect.Length, "level rect");
+        AssertEqual(4, upgrade.XpRect.Length, "xp rect");
+        AssertEqual(4, upgrade.PreviewLevelRect.Length, "preview level rect");
+        AssertEqual(4, upgrade.StatusRect.Length, "status rect");
+        AssertEqual(4, upgrade.AddButtonRect.Length, "add button rect");
+        AssertEqual(4, upgrade.UpgradeButtonRect.Length, "upgrade button rect");
+        AssertEqual(3, upgrade.MaterialRects.Count, "three material rects");
+        AssertTrue(upgrade.MaterialRects.All(rect => rect.Length == 4), "material rects have 4 values");
+        AssertEqual(4, upgrade.CreditsRect.Length, "credits rect");
+    }
+
+    private static void TestUpgradeMatch()
+    {
+        var expected = new DiscDto
+        {
+            Id = "u1",
+            SetKey = "WoodpeckerElectro",
+            SlotKey = "4",
+            Rarity = "S",
+            Level = 0,
+            MainStatKey = "crit_",
+            Substats = new List<DiscSubstatDto>(),
+            Location = "ZhuYuan",
+        };
+        var observed = new ObservedDisc(
+            "WoodpeckerElectro",
+            "4",
+            "S",
+            12,
+            "crit_",
+            new[] { new ObservedSubstat("atk", 2), new ObservedSubstat("hp_", 1) });
+        AssertTrue(DiscMatcher.MatchesForUpgrade(expected, observed), "set, slot, rarity and main stat match with any level and substats");
+        AssertTrue(!DiscMatcher.MatchesForUpgrade(expected, observed with { SetKey = "ShockstarDisco" }), "other set rejected");
+        AssertTrue(!DiscMatcher.MatchesForUpgrade(expected, observed with { SlotKey = "5" }), "other slot rejected");
+        AssertTrue(!DiscMatcher.MatchesForUpgrade(expected, observed with { Rarity = "A" }), "other rarity rejected");
+        AssertTrue(!DiscMatcher.MatchesForUpgrade(expected, observed with { MainStatKey = "atk_" }), "other main stat rejected");
+
+        var withSubstats = new DiscDto
+        {
+            Id = "u2",
+            SetKey = "WoodpeckerElectro",
+            SlotKey = "4",
+            Rarity = "S",
+            Level = 0,
+            MainStatKey = "crit_",
+            Substats = new List<DiscSubstatDto> { new() { Key = "hp_", Upgrades = 1 }, new() { Key = "atk" } },
+            Location = "ZhuYuan",
+        };
+        AssertTrue(DiscMatcher.MatchesForUpgrade(withSubstats, observed), "same substats (unordered, key-only entry) match");
+        AssertTrue(!DiscMatcher.MatchesForUpgrade(withSubstats, observed with { Substats = new[] { new ObservedSubstat("atk", 2), new ObservedSubstat("hp_", 2) } }), "different substat upgrade count rejected");
+        AssertTrue(!DiscMatcher.MatchesForUpgrade(withSubstats, observed with { Substats = new[] { new ObservedSubstat("atk", 2) } }), "different substat count rejected");
+        AssertTrue(DiscMatcher.MatchesForUpgrade(expected, observed with { Level = 0, Substats = Array.Empty<ObservedSubstat>() }), "empty target substats match a disc with no substats");
+    }
+
+    private static void TestUpgradeValidation(GameCatalogs catalogs)
+    {
+        UpgradeRequest Make(UpgradeInstruction entry) => new() { Upgrade = new() { entry } };
+        DiscDto EquippedDisc(string id = "u1", string slot = "4", string rarity = "S", int level = 3, string location = "ZhuYuan")
+        {
+            var disc = MakeDisc(id, slot, rarity, level, location: location);
+            return disc;
+        }
+
+        AssertEqual(0, JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = EquippedDisc(), Location = "ZhuYuan" }), catalogs).Count, "valid upgrade");
+        AssertEqual(0, JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = EquippedDisc(), Location = "" }), catalogs).Count, "location from disc owner");
+        AssertEqual(0, JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = EquippedDisc(), Location = "ZhuYuan", TargetLevel = 6 }), catalogs).Count, "stage target level");
+        AssertEqual(0, JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = EquippedDisc(rarity: "A"), Location = "ZhuYuan", TargetLevel = 12 }), catalogs).Count, "A-rank max target");
+        AssertEqual(0, JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = EquippedDisc(rarity: "B"), Location = "ZhuYuan", TargetLevel = 9 }), catalogs).Count, "B-rank max target");
+        AssertEqual(0, JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = EquippedDisc(level: 15), Location = "ZhuYuan" }), catalogs).Count, "max disc accepted (already_correct later)");
+
+        AssertContains(string.Join(";", JobValidation.ValidateUpgrade(null, catalogs)), "JSON object", "null upgrade");
+        AssertContains(string.Join(";", JobValidation.ValidateUpgrade(new UpgradeRequest(), catalogs)), "at least one upgrade instruction", "empty upgrade");
+        AssertContains(string.Join(";", JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = null, Location = "ZhuYuan" }), catalogs)), "disc is required", "missing disc");
+        AssertContains(string.Join(";", JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = EquippedDisc(), Location = "NoSuchAgent" }), catalogs)), "unknown location agent key", "unknown agent");
+        AssertContains(string.Join(";", JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = EquippedDisc(location: ""), Location = "" }), catalogs)), "location is required", "missing location");
+        AssertContains(string.Join(";", JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = EquippedDisc(), Location = "ZhuYuan", TargetLevel = 4 }), catalogs)), "not a stage level", "non-stage target");
+        AssertContains(string.Join(";", JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = EquippedDisc(rarity: "A"), Location = "ZhuYuan", TargetLevel = 15 }), catalogs)), "exceeds the A-rank cap of 12", "above rarity cap");
+        AssertContains(string.Join(";", JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = EquippedDisc(), Location = "ZhuYuan", TargetLevel = -3 }), catalogs)), "targetLevel must be 0", "negative target");
+        var dup = new UpgradeRequest
+        {
+            Upgrade = new()
+            {
+                new UpgradeInstruction { Disc = EquippedDisc("same"), Location = "ZhuYuan" },
+                new UpgradeInstruction { Disc = EquippedDisc("same"), Location = "ZhuYuan" },
+            },
+        };
+        AssertContains(string.Join(";", JobValidation.ValidateUpgrade(dup, catalogs)), "duplicate instruction id", "duplicate ids");
+        var badDisc = EquippedDisc();
+        badDisc.SetKey = "";
+        AssertContains(string.Join(";", JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = badDisc, Location = "ZhuYuan" }), catalogs)), "setKey is required", "invalid disc");
+
+        var noSubstats = EquippedDisc();
+        noSubstats.Substats = new();
+        AssertEqual(0, JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = noSubstats, Location = "ZhuYuan" }), catalogs).Count, "substats are optional for upgrade");
+        var unequipped = EquippedDisc(location: "");
+        AssertEqual(0, JobValidation.ValidateUpgrade(Make(new UpgradeInstruction { Disc = unequipped, Location = "ZhuYuan" }), catalogs).Count, "unequipped disc accepted with an agent location");
+    }
+
+    private sealed class FakeUpgradeSource : IUpgradeActionSource
+    {
+        public EquipTargetResult FindResult { get; set; } = EquipTargetResult.FoundResult();
+        public int FindCalls { get; private set; }
+        public string? LastFindAgent { get; private set; }
+        public int LastFindSlot { get; private set; }
+        public bool LastApplyFilter { get; private set; }
+        public EquipActionButton Button { get; set; } = EquipActionButton.Remove;
+        public int Clears { get; private set; }
+        public UpgradeStepResult OpenResult { get; set; } = UpgradeStepResult.Success();
+        public UpgradeStepResult AddResult { get; set; } = UpgradeStepResult.Success();
+        public UpgradeStepResult UpgradeClickResult { get; set; } = UpgradeStepResult.Success();
+        public UpgradeStepResult CloseResult { get; set; } = UpgradeStepResult.Success();
+        public bool MenuOpen { get; set; }
+        public bool MenuClosesAfterUpgrade { get; set; }
+        public bool UpgradeDoesNotRaiseLevel { get; set; }
+        public int AddStep { get; set; } = 3;
+        public int MaterialsLeft { get; set; } = 20;
+        public int MaxLevel { get; set; } = 15;
+        public string TitleText { get; set; } = "Woodpecker Electro [4]";
+        public string? SetKey { get; set; } = "WoodpeckerElectro";
+        public int? SlotNumber { get; set; } = 4;
+        public int CurrentLevel { get; set; } = 3;
+        public int PreviewLevel { get; set; } = 3;
+        public bool AtLimit { get; set; }
+        public string XpText { get; set; } = "0 / 1440";
+        public string StatusText { get; set; } = "Hold to add materials continuously";
+        public string AddButtonText { get; set; } = "Add until next stage";
+        public string UpgradeButtonText { get; set; } = "Upgrade";
+        public List<string> MaterialTexts { get; set; } = new() { "0/343", "0/133", "0/298" };
+        public string CreditsText { get; set; } = "12762676/0";
+        public List<string> Calls { get; } = new();
+        public int OpenCalls { get; private set; }
+        public int AddCalls { get; private set; }
+        public int UpgradeCalls { get; private set; }
+        /// <summary>Fake animation frames read once after the next Add press (preview counting up).</summary>
+        public int[] AddAnimationFrames { get; set; } = Array.Empty<int>();
+        private readonly Queue<int> _animationQueue = new();
+
+        public Task<EquipTargetResult> FindTargetDiscAsync(string agentKey, int slotNumber, DiscDto target, bool applyFilter, CancellationToken cancellationToken)
+        {
+            FindCalls++;
+            LastFindAgent = agentKey;
+            LastFindSlot = slotNumber;
+            LastApplyFilter = applyFilter;
+            return Task.FromResult(FindResult);
+        }
+
+        public Task<EquipActionButton> ReadActionButtonAsync(CancellationToken cancellationToken) => Task.FromResult(Button);
+
+        public Task<bool> ClearFilterAsync(CancellationToken cancellationToken)
+        {
+            Clears++;
+            return Task.FromResult(true);
+        }
+
+        public Task<UpgradeStepResult> OpenEnhanceMenuAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("enhance");
+            OpenCalls++;
+            if (OpenResult.Ok)
+            {
+                MenuOpen = true;
+            }
+
+            return Task.FromResult(OpenResult);
+        }
+
+        public Task<UpgradeMenuSnapshot?> ReadUpgradeMenuAsync(CancellationToken cancellationToken)
+        {
+            if (!MenuOpen)
+            {
+                return Task.FromResult<UpgradeMenuSnapshot?>(null);
+            }
+
+            var preview = _animationQueue.Count > 0 ? _animationQueue.Dequeue() : PreviewLevel;
+            var materials = MaterialTexts
+                .Select(text => UpgradeUiText.TryParseCounter(text, out var selected, out var owned)
+                    ? new UpgradeMaterialCounter(text, selected, owned)
+                    : new UpgradeMaterialCounter(text, null, null))
+                .ToList();
+            long? creditsOwned = null;
+            long? creditsRequired = null;
+            if (UpgradeUiText.TryParseCounter(CreditsText, out var ownedCredits, out var requiredCredits))
+            {
+                creditsOwned = ownedCredits;
+                creditsRequired = requiredCredits;
+            }
+
+            var snapshot = new UpgradeMenuSnapshot(
+                TitleText,
+                SetKey,
+                SlotNumber,
+                CurrentLevel,
+                preview,
+                XpText,
+                StatusText,
+                AddButtonText,
+                UpgradeButtonText,
+                AtLimit,
+                materials,
+                CreditsText,
+                creditsOwned,
+                creditsRequired);
+            return Task.FromResult<UpgradeMenuSnapshot?>(snapshot);
+        }
+
+        public Task<UpgradeStepResult> PressAddUntilNextStageAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("add");
+            AddCalls++;
+            if (!AddResult.Ok)
+            {
+                return Task.FromResult(AddResult);
+            }
+
+            if (MaterialsLeft > 0 && PreviewLevel < MaxLevel)
+            {
+                MaterialsLeft--;
+                PreviewLevel = Math.Min(MaxLevel, PreviewLevel + AddStep);
+                XpText = $"{PreviewLevel * 1000} / 7200";
+                StatusText = "Randomly boost 4 stat(s)";
+                foreach (var frame in AddAnimationFrames)
+                {
+                    _animationQueue.Enqueue(frame);
+                }
+
+                AddAnimationFrames = Array.Empty<int>();
+            }
+
+            return Task.FromResult(UpgradeStepResult.Success());
+        }
+
+        public Task<UpgradeStepResult> PressUpgradeAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("upgrade");
+            UpgradeCalls++;
+            if (!UpgradeClickResult.Ok)
+            {
+                return Task.FromResult(UpgradeClickResult);
+            }
+
+            if (!UpgradeDoesNotRaiseLevel && PreviewLevel > CurrentLevel)
+            {
+                CurrentLevel = PreviewLevel;
+                if (MenuClosesAfterUpgrade)
+                {
+                    MenuOpen = false;
+                    return Task.FromResult(UpgradeStepResult.Success());
+                }
+
+                PreviewLevel = CurrentLevel;
+                XpText = "0 / 1440";
+                StatusText = CurrentLevel >= MaxLevel ? "The Drive Disc has reached its upgrade limit." : "Hold to add materials continuously";
+                AtLimit = CurrentLevel >= MaxLevel;
+            }
+
+            return Task.FromResult(UpgradeStepResult.Success());
+        }
+
+        public Task<UpgradeStepResult> CloseUpgradeMenuAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("close");
+            if (CloseResult.Ok)
+            {
+                MenuOpen = false;
+            }
+
+            return Task.FromResult(CloseResult);
+        }
+    }
+
+    private static async Task TestUpgradeExecutor()
+    {
+        DiscDto MakeUpgradeDisc(string slot = "4", string rarity = "S", int level = 0, string location = "ZhuYuan")
+        {
+            var disc = MakeDisc("up1", slot, rarity, level, location: location);
+            disc.SetKey = "WoodpeckerElectro";
+            return disc;
+        }
+
+        DiscUpgradeExecutor MakeExecutor(FakeUpgradeSource source, bool useFilter = true)
+        {
+            return new DiscUpgradeExecutor(source, (_, _) => Task.CompletedTask)
+            {
+                UseInGameFilters = useFilter,
+                InitialReadTimeoutMs = 40,
+                MenuTimeoutMs = 40,
+                AddChangeTimeoutMs = 20,
+                UpgradeResultTimeoutMs = 30,
+                MenuClosedConfirmMs = 0,
+                PollIntervalMs = 1,
+            };
+        }
+
+        async Task<InstructionExecutionResult> Run(
+            DiscUpgradeExecutor executor,
+            JobInstruction instruction,
+            bool dryRun = false)
+        {
+            return await executor.ExecuteAsync(
+                instruction,
+                new InstructionExecutionContext("job-upgrade", 0, 1, dryRun),
+                CancellationToken.None).ConfigureAwait(false);
+        }
+
+        // 1. Level 0 -> 15: Add until next stage is pressed once per stage, then one Upgrade.
+        var source = new FakeUpgradeSource { CurrentLevel = 0, PreviewLevel = 0, MaterialsLeft = 10 };
+        using (var executor = MakeExecutor(source))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 0), "ZhuYuan"));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "upgrade 0 -> 15 happy path");
+            AssertEqual(5, source.AddCalls, "five Add until next stage presses for five stages");
+            AssertEqual(1, source.UpgradeCalls, "one Upgrade click applies all added materials");
+            AssertEqual(15, source.CurrentLevel, "disc reaches level 15");
+            AssertEqual("enhance,add,add,add,add,add,upgrade,close", string.Join(",", source.Calls), "upgrade call order");
+            AssertEqual(1, source.Clears, "filter cleared after job");
+            AssertContains(result.Message ?? "", "from level 0 to level 15", "upgrade success message");
+            AssertContains(result.Message ?? "", "EXP materials used [0, 0, 0]", "upgrade material consumption report");
+            AssertContains(result.Message ?? "", "Credits used 0", "upgrade credits consumption report");
+        }
+
+        // 2. Explicit stage target: level 3 -> 6 (one Add press, one Upgrade).
+        var stage = new FakeUpgradeSource { CurrentLevel = 3, PreviewLevel = 3 };
+        using (var executor = MakeExecutor(stage))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 3), "ZhuYuan", UpgradeTargetLevel: 6));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "upgrade to next stage");
+            AssertEqual(6, stage.CurrentLevel, "disc reaches next stage level 6");
+            AssertEqual(1, stage.AddCalls, "one Add press for one stage");
+            AssertEqual(1, stage.UpgradeCalls, "one Upgrade click");
+            AssertEqual("enhance,add,upgrade,close", string.Join(",", stage.Calls), "stage call order");
+        }
+
+        // 3. Already at max (level 15): already_correct, no Add/Upgrade click.
+        var maxed = new FakeUpgradeSource { CurrentLevel = 15, PreviewLevel = 15, AtLimit = true, StatusText = "The Drive Disc has reached its upgrade limit.", XpText = "MAX" };
+        using (var executor = MakeExecutor(maxed))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 15), "ZhuYuan"));
+            AssertEqual(InstructionOutcome.AlreadyCorrect, result.Outcome, "max disc is already_correct");
+            AssertEqual(0, maxed.AddCalls, "no Add click on a max disc");
+            AssertEqual(0, maxed.UpgradeCalls, "no Upgrade click on a max disc");
+            AssertEqual("enhance,close", string.Join(",", maxed.Calls), "max disc closes the menu");
+        }
+
+        // 4. Already at the requested target level (disc level 9, target 9).
+        var atTarget = new FakeUpgradeSource { CurrentLevel = 9, PreviewLevel = 9 };
+        using (var executor = MakeExecutor(atTarget))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 9), "ZhuYuan", UpgradeTargetLevel: 9));
+            AssertEqual(InstructionOutcome.AlreadyCorrect, result.Outcome, "disc at target level is already_correct");
+            AssertEqual(0, atTarget.AddCalls, "no Add click when target is reached");
+            AssertEqual(0, atTarget.UpgradeCalls, "no Upgrade click when target is reached");
+        }
+
+        // 5. Location falls back to the disc owner; A-rank disc defaults to its cap of 12.
+        var fallback = new FakeUpgradeSource { CurrentLevel = 3, PreviewLevel = 3, MaxLevel = 12 };
+        using (var executor = MakeExecutor(fallback))
+        {
+            var disc = MakeUpgradeDisc(rarity: "A", level: 3, location: "Ellen");
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, disc, ""));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "owner fallback upgrade");
+            AssertEqual("Ellen", fallback.LastFindAgent, "owner used as location");
+            AssertEqual(12, fallback.CurrentLevel, "A-rank disc reaches its cap of 12");
+            AssertContains(result.Message ?? "", "to level 12", "A-rank upgrade message");
+        }
+
+        // 6. Non-equipped disc (slot list action button shows Replace) can be upgraded too.
+        var notEquipped = new FakeUpgradeSource { Button = EquipActionButton.Replace, CurrentLevel = 3, PreviewLevel = 3 };
+        using (var executor = MakeExecutor(notEquipped))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 3), "ZhuYuan", UpgradeTargetLevel: 6));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "non-equipped disc is upgraded");
+            AssertEqual(1, notEquipped.OpenCalls, "Enhance clicked for a non-equipped disc");
+            AssertEqual(6, notEquipped.CurrentLevel, "non-equipped disc reaches the target level");
+        }
+
+        // 6b. Unreadable action button (no disc selected or OCR failed) -> ocr_error, no Enhance click.
+        var unknownButton = new FakeUpgradeSource { Button = EquipActionButton.Unknown };
+        using (var executor = MakeExecutor(unknownButton))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(), "ZhuYuan"));
+            AssertEqual(InstructionOutcome.OcrError, result.Outcome, "unreadable action button is ocr_error");
+            AssertEqual(0, unknownButton.OpenCalls, "no Enhance click when the action button is unreadable");
+        }
+
+        // 7. Disc not found -> not_found.
+        var notFound = new FakeUpgradeSource { FindResult = EquipTargetResult.NotFound("not in list") };
+        using (var executor = MakeExecutor(notFound))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(), "ZhuYuan"));
+            AssertEqual(InstructionOutcome.NotFound, result.Outcome, "disc not found");
+        }
+
+        // 8. Dry run verifies the equipped disc, opens the Enhance menu read-only for the cost
+        // check, clicks no Add/Upgrade button and closes the menu.
+        var dry = new FakeUpgradeSource();
+        using (var executor = MakeExecutor(dry))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(), "ZhuYuan"), dryRun: true);
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "dry run reports verify-only");
+            AssertEqual(1, dry.OpenCalls, "dry run opens the Enhance menu for the cost check");
+            AssertEqual(0, dry.AddCalls, "dry run clicks no Add button");
+            AssertEqual(0, dry.UpgradeCalls, "dry run clicks no Upgrade button");
+            AssertTrue(dry.Calls.Contains("close"), "dry run closes the Enhance menu");
+            AssertEqual(0, dry.Clears, "dry run does not use the filter");
+            AssertEqual(false, dry.LastApplyFilter, "dry run passes filter off");
+            AssertContains(result.Message ?? "", "Dry run", "dry run message");
+            AssertContains(result.Message ?? "", "EXP materials owned [343, 133, 298]", "dry run material balance");
+            AssertContains(result.Message ?? "", "Credits owned 12762676", "dry run credits balance");
+        }
+
+        // 8b. Cost check before Upgrade: a material shortage stops before Upgrade is clicked.
+        var materialShortage = new FakeUpgradeSource { MaterialTexts = new() { "400/343", "0/133", "0/298" } };
+        using (var executor = MakeExecutor(materialShortage))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(), "ZhuYuan"));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "material shortage is ui_error");
+            AssertEqual(0, materialShortage.UpgradeCalls, "no Upgrade click when a material is short");
+            AssertContains(result.Message ?? "", "not enough materials", "material shortage message");
+            AssertContains(result.Message ?? "", "Upgrade was not clicked", "material shortage no-click note");
+        }
+
+        // 8c. Cost check before Upgrade: a Credits shortage stops before Upgrade is clicked.
+        var creditShortage = new FakeUpgradeSource { CreditsText = "100/68400" };
+        using (var executor = MakeExecutor(creditShortage))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(), "ZhuYuan"));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "credit shortage is ui_error");
+            AssertEqual(0, creditShortage.UpgradeCalls, "no Upgrade click when Credits are short");
+            AssertContains(result.Message ?? "", "Credits need 68400", "credit shortage message");
+        }
+
+        // 9. The Enhance menu shows a different disc (stale fingerprint) -> ui_error, no menu clicks.
+        var wrongDisc = new FakeUpgradeSource { TitleText = "Swing Jazz [6]", SetKey = null, SlotNumber = 6 };
+        using (var executor = MakeExecutor(wrongDisc))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(), "ZhuYuan"));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "wrong disc in Enhance menu is ui_error");
+            AssertEqual(0, wrongDisc.AddCalls, "no Add click on a wrong disc");
+            AssertEqual(0, wrongDisc.UpgradeCalls, "no Upgrade click on a wrong disc");
+            AssertContains(result.Message ?? "", "instead of", "wrong disc message");
+        }
+
+        // 10. No materials: Add clicks do not change the menu -> ui_error before any Upgrade click.
+        var noMaterials = new FakeUpgradeSource { CurrentLevel = 3, PreviewLevel = 3, MaterialsLeft = 0 };
+        using (var executor = MakeExecutor(noMaterials))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 3), "ZhuYuan"));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "no materials is ui_error");
+            AssertEqual(0, noMaterials.UpgradeCalls, "no Upgrade click when no EXP was added");
+            AssertContains(result.Message ?? "", "no EXP materials could be added", "no materials message");
+        }
+
+        // 11. Upgrade click does not raise the level (retried once) -> ui_error.
+        var stuck = new FakeUpgradeSource { UpgradeDoesNotRaiseLevel = true };
+        using (var executor = MakeExecutor(stuck))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 3), "ZhuYuan", UpgradeTargetLevel: 6));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "Upgrade with no level change is ui_error");
+            AssertEqual(2, stuck.UpgradeCalls, "Upgrade click retried once");
+            AssertContains(result.Message ?? "", "did not raise the disc level", "stuck upgrade message");
+        }
+
+        // 12. The game closes the Enhance menu after Upgrade: Enhance is opened again to verify the level.
+        var closes = new FakeUpgradeSource { CurrentLevel = 0, PreviewLevel = 0, MenuClosesAfterUpgrade = true, MaterialsLeft = 1 };
+        using (var executor = MakeExecutor(closes))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 0), "ZhuYuan", UpgradeTargetLevel: 3));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "menu closing after Upgrade is handled");
+            AssertEqual(2, closes.OpenCalls, "Enhance clicked again after menu closed");
+            AssertEqual(3, closes.CurrentLevel, "disc reaches level 3");
+        }
+
+        // 13. Two Upgrade rounds when each Upgrade only applies one stage.
+        var twoRounds = new FakeUpgradeSource { CurrentLevel = 0, PreviewLevel = 0, MaxLevel = 15, AddStep = 3, MaterialsLeft = 10, UpgradeDoesNotRaiseLevel = false };
+        using (var executor = MakeExecutor(twoRounds))
+        {
+            // Target level 3 then continue: simulate a disc at level 3 upgraded to 15 by limiting PreviewLevel progress per press.
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 3), "ZhuYuan", UpgradeTargetLevel: 9));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "0 -> 15 loop with stage targets");
+            AssertEqual(1, twoRounds.UpgradeCalls, "all stages added then one Upgrade when preview reaches target");
+        }
+
+        // 13b. Preview animation frames after Add: the executor waits for the menu to settle
+        //      instead of reading an intermediate number and pressing Add again.
+        var animated = new FakeUpgradeSource { CurrentLevel = 3, PreviewLevel = 3, AddStep = 3, AddAnimationFrames = new[] { 4, 5 } };
+        using (var executor = MakeExecutor(animated))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 3), "ZhuYuan", UpgradeTargetLevel: 9));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "animated preview settles before Upgrade");
+            AssertEqual(9, animated.CurrentLevel, "target 9 reached, no overshoot from animation frames");
+            AssertEqual(2, animated.AddCalls, "two Add presses (3 -> 6 -> 9)");
+            AssertEqual(1, animated.UpgradeCalls, "one Upgrade click");
+        }
+
+        // 13c. Add fills materials above the target level: fail closed before clicking Upgrade.
+        var overshoot = new FakeUpgradeSource { CurrentLevel = 3, PreviewLevel = 3, AddStep = 6 };
+        using (var executor = MakeExecutor(overshoot))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 3), "ZhuYuan", UpgradeTargetLevel: 6));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "preview above target is ui_error");
+            AssertEqual(0, overshoot.UpgradeCalls, "no Upgrade click when preview exceeds target");
+            AssertEqual(3, overshoot.CurrentLevel, "disc level stays unchanged");
+            AssertContains(result.Message ?? "", "above the target level", "overshoot message");
+        }
+
+        // 14. Wrong action fails closed without input.
+        var wrong = new FakeUpgradeSource();
+        using (var executor = MakeExecutor(wrong))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Lock, MakeUpgradeDisc(), "ZhuYuan"));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "wrong action is ui_error");
+            AssertEqual(0, wrong.Calls.Count, "wrong action makes no source calls");
+        }
+
+        // 15. Composite executor routes Upgrade to the upgrade executor.
+        var warehouseStub = new StubInstructionExecutor();
+        var equipmentStub = new StubInstructionExecutor();
+        var tuneStub = new StubInstructionExecutor();
+        var upgradeStub = new StubInstructionExecutor();
+        var composite = new ManagerInstructionExecutor(warehouseStub, equipmentStub, tuneStub, upgradeStub);
+        await composite.ExecuteAsync(
+            new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(), "ZhuYuan"),
+            new InstructionExecutionContext("job-c", 0, 1, false),
+            CancellationToken.None).ConfigureAwait(false);
+        AssertEqual(1, upgradeStub.Calls, "Upgrade routed to the upgrade executor");
+        AssertEqual(0, tuneStub.Calls, "Upgrade not routed to the tune executor");
+        AssertEqual(0, equipmentStub.Calls, "Upgrade not routed to the equip executor");
+        AssertEqual(0, warehouseStub.Calls, "Upgrade not routed to the warehouse executor");
+    }
+
+    private static async Task TestUpgradeServer()
+    {
+        var instructions = new List<JobInstruction>();
+        using var host = TestHost.Start((instruction, context, ct) =>
+        {
+            lock (instructions)
+            {
+                instructions.Add(instruction);
+            }
+
+            return Task.FromResult(InstructionExecutionResult.Success());
+        });
+
+        var disc = MakeDisc("up-1", "4", "S", 3, location: "ZhuYuan");
+        var second = MakeDisc("up-2", "5", "A", 0, location: "Ellen");
+        var request = new UpgradeRequest
+        {
+            Upgrade = new()
+            {
+                new UpgradeInstruction { Disc = disc, Location = "ZhuYuan", TargetLevel = 6 },
+                new UpgradeInstruction { Disc = second, Location = "" },
+            },
+        };
+        var post = await SendAsync(host.Http, HttpMethod.Post, "/upgrade", JsonSerializer.Serialize(request));
+        AssertEqual(202, post.Status, $"upgrade accepted ({post.Body})");
+        using var accepted = JsonDocument.Parse(post.Body);
+        AssertEqual(2, accepted.RootElement.GetProperty("total").GetInt32(), "upgrade total");
+        var upgradeJobId = accepted.RootElement.GetProperty("jobId").GetString()!;
+        await WaitForCompletedAsync(host.Http, upgradeJobId);
+        var upgradeResult = await GetJsonAsync(host.Http, $"/result?jobId={Uri.EscapeDataString(upgradeJobId)}");
+        var upgradeResults = upgradeResult.GetProperty("results");
+        AssertEqual("up-1", upgradeResults[0].GetProperty("id").GetString(), "upgrade result id echoed (1)");
+        AssertEqual("up-2", upgradeResults[1].GetProperty("id").GetString(), "upgrade result id echoed (2)");
+        AssertEqual(2, instructions.Count, "upgrade instruction count");
+        AssertEqual(JobAction.Upgrade, instructions[0].Action, "upgrade action");
+        AssertEqual("ZhuYuan", instructions[0].TargetLocation, "upgrade location");
+        AssertEqual(6, instructions[0].UpgradeTargetLevel, "upgrade target level");
+        AssertEqual("Ellen", instructions[1].TargetLocation, "upgrade location from disc owner");
+        AssertEqual(0, instructions[1].UpgradeTargetLevel, "empty target level means rarity max");
+
+        var badTarget = await SendAsync(host.Http, HttpMethod.Post, "/upgrade",
+            JsonSerializer.Serialize(new UpgradeRequest { Upgrade = new() { new UpgradeInstruction { Disc = MakeDisc("b1", "4", "S", 3, location: "ZhuYuan"), Location = "ZhuYuan", TargetLevel = 5 } } }));
+        AssertEqual(400, badTarget.Status, "non-stage target 400");
+        AssertContains(badTarget.Body, "not a stage level", "non-stage target message");
+
+        var badCap = await SendAsync(host.Http, HttpMethod.Post, "/upgrade",
+            JsonSerializer.Serialize(new UpgradeRequest { Upgrade = new() { new UpgradeInstruction { Disc = MakeDisc("b2", "4", "A", 3, location: "ZhuYuan"), Location = "ZhuYuan", TargetLevel = 15 } } }));
+        AssertEqual(400, badCap.Status, "target above rarity cap 400");
+        AssertContains(badCap.Body, "exceeds the A-rank cap", "rarity cap message");
+
+        var noLocation = await SendAsync(host.Http, HttpMethod.Post, "/upgrade",
+            JsonSerializer.Serialize(new UpgradeRequest { Upgrade = new() { new UpgradeInstruction { Disc = MakeDisc("b3", "4", "S", 3, location: ""), Location = "" } } }));
+        AssertEqual(400, noLocation.Status, "missing location 400");
+        AssertContains(noLocation.Body, "location is required", "missing location message");
+
+        var badAgent = await SendAsync(host.Http, HttpMethod.Post, "/upgrade",
+            JsonSerializer.Serialize(new UpgradeRequest { Upgrade = new() { new UpgradeInstruction { Disc = MakeDisc("b4", "4", "S", 3, location: "ZhuYuan"), Location = "NoSuchAgent" } } }));
+        AssertEqual(400, badAgent.Status, "unknown agent 400");
+        AssertContains(badAgent.Body, "unknown location agent key", "unknown agent message");
+
+        var empty = await SendAsync(host.Http, HttpMethod.Post, "/upgrade", "{}");
+        AssertEqual(400, empty.Status, "empty upgrade 400");
+        AssertContains(empty.Body, "at least one upgrade instruction", "empty upgrade message");
+
+        var getUpgrade = await SendAsync(host.Http, HttpMethod.Get, "/upgrade");
+        AssertEqual(405, getUpgrade.Status, "GET /upgrade 405");
+    }
+
+    private static void TestDismantleUi()
+    {
+        // Storage tab titles: another tab (W-Engine Storage) must not be taken for Drive Disc Storage.
+        AssertTrue(DismantleUiText.LooksLikeStorageTabTitle("W-Engine Storage [312/2000]"), "w-engine storage title");
+        AssertTrue(DismantleUiText.LooksLikeStorageTabTitle("Drive Disc Storage [2003/3000]"), "drive disc storage title");
+        AssertTrue(DismantleUiText.LooksLikeOtherStorageTitle("W-Engine Storage"), "w-engine storage is another tab");
+        AssertTrue(DismantleUiText.LooksLikeOtherStorageTitle("W-Engine Storage [312/2000]"), "w-engine storage with count is another tab");
+        AssertTrue(DismantleUiText.LooksLikeOtherStorageTitle("W-Engine Starage"), "w-engine storage OCR slip");
+        AssertTrue(!DismantleUiText.LooksLikeOtherStorageTitle("Drive Disc Storage [2003/3000]"), "drive disc storage is the target tab");
+        AssertTrue(!DismantleUiText.LooksLikeOtherStorageTitle("Drive Disc Storage"), "drive disc storage (no count) is the target tab");
+        AssertTrue(!DismantleUiText.LooksLikeOtherStorageTitle("Dismantle Drive Discs 0/300"), "dismantle screen is not a storage tab");
+        AssertTrue(!DismantleUiText.LooksLikeOtherStorageTitle("Quick Select"), "quick select is not a storage tab");
+        AssertTrue(!DismantleUiText.LooksLikeOtherStorageTitle(""), "empty is not a storage tab");
+
+        AssertTrue(DismantleUiText.LooksLikeDismantleScreenTitle("Dismantle Drive Discs 19/300", out var sel, out var cap) && sel == 19 && cap == 300, "dismantle title 19/300");
+        AssertTrue(DismantleUiText.LooksLikeDismantleScreenTitle("Dismantle Drive Discs 0/300", out var sel0, out var cap0) && sel0 == 0 && cap0 == 300, "dismantle title 0/300");
+        AssertTrue(!DismantleUiText.LooksLikeDismantleScreenTitle("Drive Disc Storage [2003/3000]", out _, out _), "warehouse title is not the dismantle screen");
+        AssertTrue(!DismantleUiText.LooksLikeDismantleScreenTitle("Dismantle?", out _, out _), "prompt is not the dismantle screen");
+
+        AssertTrue(DismantleUiText.LooksLikeQuickSelectButton("Quick Select"), "quick select label");
+        AssertTrue(DismantleUiText.LooksLikeQuickSelectButton("auick Select("), "quick select OCR slip");
+        AssertTrue(!DismantleUiText.LooksLikeQuickSelectButton("Deselect"), "deselect is not quick select");
+        AssertTrue(!DismantleUiText.LooksLikeQuickSelectButton("Smart Discard"), "smart discard is not quick select");
+
+        AssertTrue(DismantleUiText.LooksLikeDismantleButton("Dismantle"), "dismantle button");
+        AssertTrue(DismantleUiText.LooksLikeDismantleButton("Disnantle"), "dismantle button OCR slip");
+        AssertTrue(DismantleUiText.LooksLikeDismantleButton("Dismant"), "dismantle button cut OCR");
+        AssertTrue(!DismantleUiText.LooksLikeDismantleButton("Quick Select"), "quick select is not dismantle");
+
+        AssertTrue(DismantleUiText.LooksLikeQuickSelectDialogTitle("Quick Select"), "quick select dialog title");
+        AssertTrue(!DismantleUiText.LooksLikeQuickSelectDialogTitle("Deselect"), "deselect is not the dialog title");
+        AssertTrue(DismantleUiText.LooksLikeSelectAllDiscarded("Select all discarded"), "select all discarded label");
+        AssertTrue(DismantleUiText.LooksLikeSelectAllDiscarded("select al icarded"), "select all discarded OCR slip");
+        AssertTrue(DismantleUiText.LooksLikeSelectAllDiscarded("Select al discarded"), "select al discarded OCR slip");
+        AssertTrue(DismantleUiText.LooksLikeSelectAllDiscarded("Select alldiscarded"), "select alldiscarded OCR slip");
+        AssertTrue(DismantleUiText.LooksLikeSelectAllDiscarded("Select all iscarded"), "select all iscarded OCR slip");
+        AssertTrue(!DismantleUiText.LooksLikeSelectAllDiscarded("elect l"), "truncated button text is not accepted");
+        AssertTrue(!DismantleUiText.LooksLikeSelectAllDiscarded("Reset"), "reset is not select all discarded");
+        AssertTrue(!DismantleUiText.LooksLikeSelectAllDiscarded("Drive Discs that meet the above conditions: 0"), "count line is not the button");
+        AssertTrue(DismantleUiText.TryParseConditionCount("Drive Discs that meet the above conditions: 19", out var count19) && count19 == 19, "condition count 19");
+        AssertTrue(DismantleUiText.TryParseConditionCount("Drive Discs that met the above conditions:0", out var count0) && count0 == 0, "condition count 0");
+        AssertTrue(!DismantleUiText.TryParseConditionCount("random", out _), "noise is not a condition count");
+
+        AssertTrue(DismantleUiText.LooksLikeConfirmPrompt("There are S-Rank Drive Discs among those selected.", "Dismantle?"), "S-rank confirm prompt");
+        AssertTrue(!DismantleUiText.LooksLikeConfirmPrompt("ThereareRankDringhseted", ""), "unreadable prompt is rejected");
+        AssertTrue(DismantleUiText.LooksLikeConfirmButton("Confirm"), "confirm button");
+        AssertTrue(DismantleUiText.LooksLikeConfirmButton("confim"), "confirm OCR slip");
+        AssertTrue(DismantleUiText.LooksLikeConfirmButton("confi"), "confirm short OCR slip");
+        AssertTrue(!DismantleUiText.LooksLikeConfirmButton("Cancel"), "cancel is not confirm");
+        AssertTrue(!DismantleUiText.LooksLikeConfirmButton("Reset"), "reset is not confirm");
+        AssertTrue(DismantleUiText.LooksLikeObtainedTitle("Obtained"), "obtained title");
+        AssertTrue(!DismantleUiText.LooksLikeObtainedTitle("Confirm"), "confirm is not obtained");
+
+        var profile = ScanProfileFile.Load().ResolveRequired("dismantle-en-1920x1080");
+        AssertTrue(profile.Dismantle is not null, "dismantle profile has dismantle layout");
+        var layout = profile.Dismantle!;
+        AssertEqual(4, layout.WarehouseDismantleButtonRect.Length, "warehouse dismantle button rect");
+        AssertEqual(4, layout.CreationDismantleButtonRect.Length, "creation dismantle button rect");
+        AssertEqual(4, layout.TitleRect.Length, "title rect");
+        AssertEqual(4, layout.QuickSelectButtonRect.Length, "quick select button rect");
+        AssertEqual(4, layout.DismantleButtonRect.Length, "dismantle button rect");
+        AssertEqual(4, layout.QuickSelectTitleRect.Length, "quick select title rect");
+        AssertEqual(4, layout.SelectAllDiscardedButtonRect.Length, "select all discarded rect");
+        AssertEqual(4, layout.ConditionCountRect.Length, "condition count rect");
+        AssertEqual(4, layout.QuickSelectConfirmButtonRect.Length, "quick select confirm rect");
+        AssertEqual(4, layout.QuickSelectCloseRect.Length, "quick select close rect");
+        AssertEqual(4, layout.ConfirmPromptLine1Rect.Length, "confirm prompt line 1 rect");
+        AssertEqual(4, layout.ConfirmPromptLine2Rect.Length, "confirm prompt line 2 rect");
+        AssertEqual(4, layout.PromptConfirmButtonRect.Length, "prompt confirm rect");
+        AssertEqual(4, layout.ObtainedTitleRect.Length, "obtained title rect");
+        AssertEqual(4, layout.ObtainedConfirmButtonRect.Length, "obtained confirm rect");
+        AssertTrue(layout.SelectedBlueThreshold is > 0.05 and < 0.9, "selected blue threshold in sane range");
+
+        // The Drive Disc tab point used to switch the storage tab lives in the warehouse profile.
+        var warehouse = ScanProfileFile.Load().ResolveRequired("warehouse-en-1920x1080");
+        AssertTrue(warehouse.Points.TryGetValue("driveDiscTab", out var tabPoint) && tabPoint.Length == 2, "warehouse profile has driveDiscTab point");
+        AssertTrue(warehouse.Rectangles.ContainsKey("warehouseTitle"), "warehouse profile has warehouseTitle rect");
+    }
+
+    private static void TestDismantleValidation()
+    {
+        AssertEqual(0, JobValidation.ValidateDismantleDiscarded(new DismantleDiscardedRequest()).Count, "empty object is valid");
+        AssertEqual(0, JobValidation.ValidateDismantleDiscarded(new DismantleDiscardedRequest { Id = "dismantle-1" }).Count, "optional id valid");
+        AssertContains(string.Join(";", JobValidation.ValidateDismantleDiscarded(new DismantleDiscardedRequest { Id = new string('a', 129) })), "at most 128", "long id rejected");
+        AssertContains(string.Join(";", JobValidation.ValidateDismantleDiscarded(null)), "JSON object", "null request rejected");
+    }
+
+    private sealed class FakeDismantleSource : IDismantleActionSource
+    {
+        public DismantleStepResult EnsureResult { get; set; } = DismantleStepResult.Success();
+        public DismantleStepResult QuickSelectResult { get; set; } = DismantleStepResult.Success();
+        public DismantleStepResult SelectAllResult { get; set; } = DismantleStepResult.Success();
+        public DismantleStepResult QuickSelectConfirmResult { get; set; } = DismantleStepResult.Success();
+        public DismantleStepResult DismantleClickResult { get; set; } = DismantleStepResult.Success();
+        public DismantleStepResult PromptConfirmResult { get; set; } = DismantleStepResult.Success();
+        public DismantleStepResult ObtainedConfirmResult { get; set; } = DismantleStepResult.Success();
+        public bool CloseResult { get; set; } = true;
+        public DismantleScreenKind Kind { get; set; } = DismantleScreenKind.DismantleScreen;
+        public int SelectedCount { get; set; }
+        public int DiscardedCount { get; set; } = 19;
+        public bool PromptBeforeObtained { get; set; } = true;
+        public int DropSelectAllClicks { get; set; }
+        public bool DismantleDoesNothing { get; set; }
+        public int EndSelectedCount { get; set; }
+        public bool UnreadableSelectedCount { get; set; }
+        public bool UnreadableCount { get; set; }
+        public List<string> Calls { get; } = new();
+        public int EnsureCalls { get; private set; }
+        public int SelectAllClicks { get; private set; }
+        public int PromptConfirmClicks { get; private set; }
+        public int ObtainedConfirmClicks { get; private set; }
+        public int CloseCalls { get; private set; }
+        public bool SelectAllSelected { get; private set; }
+        public int Count { get; private set; }
+
+        public Task<DismantleScreenKind> DetectScreenAsync(CancellationToken cancellationToken)
+        {
+            return Task.FromResult(Kind);
+        }
+
+        public Task<DismantleStepResult> EnsureDismantleScreenAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("ensure");
+            EnsureCalls++;
+            if (EnsureResult.Ok)
+            {
+                Kind = DismantleScreenKind.DismantleScreen;
+            }
+
+            return Task.FromResult(EnsureResult);
+        }
+
+        public Task<DismantleScreenSnapshot?> ReadDismantleScreenAsync(CancellationToken cancellationToken)
+        {
+            if (Kind != DismantleScreenKind.DismantleScreen)
+            {
+                return Task.FromResult<DismantleScreenSnapshot?>(null);
+            }
+
+            var selected = UnreadableSelectedCount ? (int?)null : SelectedCount;
+            var title = $"Dismantle Drive Discs {SelectedCount}/300";
+            return Task.FromResult<DismantleScreenSnapshot?>(new DismantleScreenSnapshot(title, selected, 300, "Quick Select", "Dismantle"));
+        }
+
+        public Task<QuickSelectSnapshot?> ReadQuickSelectAsync(CancellationToken cancellationToken)
+        {
+            if (Kind != DismantleScreenKind.QuickSelectDialog)
+            {
+                return Task.FromResult<QuickSelectSnapshot?>(null);
+            }
+
+            var count = UnreadableCount ? (int?)null : Count;
+            var countText = UnreadableCount ? "Drive Discs that meet the above conditions:" : $"Drive Discs that meet the above conditions: {Count}";
+            return Task.FromResult<QuickSelectSnapshot?>(new QuickSelectSnapshot("Quick Select", "Select all discarded", countText, count, SelectAllSelected));
+        }
+
+        public Task<DismantleStepResult> ClickQuickSelectAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("quickselect");
+            if (QuickSelectResult.Ok)
+            {
+                Kind = DismantleScreenKind.QuickSelectDialog;
+                SelectAllSelected = false;
+                Count = 0;
+            }
+
+            return Task.FromResult(QuickSelectResult);
+        }
+
+        public Task<DismantleStepResult> ClickSelectAllDiscardedAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("selectall");
+            SelectAllClicks++;
+            if (!SelectAllResult.Ok)
+            {
+                return Task.FromResult(SelectAllResult);
+            }
+
+            if (DropSelectAllClicks > 0)
+            {
+                DropSelectAllClicks--;
+                return Task.FromResult(DismantleStepResult.Success());
+            }
+
+            SelectAllSelected = true;
+            Count = DiscardedCount;
+            return Task.FromResult(DismantleStepResult.Success());
+        }
+
+        public Task<DismantleStepResult> ClickQuickSelectConfirmAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("quickselectconfirm");
+            if (QuickSelectConfirmResult.Ok)
+            {
+                Kind = DismantleScreenKind.DismantleScreen;
+                SelectedCount = Count;
+                SelectAllSelected = false;
+            }
+
+            return Task.FromResult(QuickSelectConfirmResult);
+        }
+
+        public Task<bool> CloseQuickSelectAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("closequickselect");
+            CloseCalls++;
+            if (CloseResult)
+            {
+                Kind = DismantleScreenKind.DismantleScreen;
+                SelectAllSelected = false;
+            }
+
+            return Task.FromResult(CloseResult);
+        }
+
+        public Task<DismantleStepResult> ClickDismantleAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("dismantle");
+            if (DismantleClickResult.Ok && !DismantleDoesNothing)
+            {
+                Kind = PromptBeforeObtained ? DismantleScreenKind.ConfirmPrompt : DismantleScreenKind.ObtainedDialog;
+            }
+
+            return Task.FromResult(DismantleClickResult);
+        }
+
+        public Task<DismantleStepResult> ClickPromptConfirmAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("promptconfirm");
+            PromptConfirmClicks++;
+            if (PromptConfirmResult.Ok)
+            {
+                Kind = DismantleScreenKind.ObtainedDialog;
+            }
+
+            return Task.FromResult(PromptConfirmResult);
+        }
+
+        public Task<DismantleStepResult> ClickObtainedConfirmAsync(CancellationToken cancellationToken)
+        {
+            Calls.Add("obtainedconfirm");
+            ObtainedConfirmClicks++;
+            if (ObtainedConfirmResult.Ok)
+            {
+                Kind = DismantleScreenKind.DismantleScreen;
+                SelectedCount = EndSelectedCount;
+            }
+
+            return Task.FromResult(ObtainedConfirmResult);
+        }
+    }
+
+    private static async Task TestDismantleExecutor()
+    {
+        DiscDismantleExecutor MakeExecutor(FakeDismantleSource source)
+        {
+            return new DiscDismantleExecutor(source, (_, _) => Task.CompletedTask)
+            {
+                PollIntervalMs = 1,
+                ScreenTimeoutMs = 30,
+                DialogTimeoutMs = 30,
+                SelectTimeoutMs = 12,
+                DismantleTimeoutMs = 25,
+                ObtainedTimeoutMs = 25,
+            };
+        }
+
+        async Task<InstructionExecutionResult> Run(
+            DiscDismantleExecutor executor,
+            JobInstruction instruction,
+            bool dryRun = false)
+        {
+            return await executor.ExecuteAsync(
+                instruction,
+                new InstructionExecutionContext("job-dismantle", 0, 1, dryRun),
+                CancellationToken.None).ConfigureAwait(false);
+        }
+
+        JobInstruction Instruction() => new(
+            "dismantle-discarded",
+            JobAction.DismantleDiscarded,
+            new DiscDto { Id = "dismantle-discarded" },
+            string.Empty);
+
+        // 1. Happy path: 19 discarded discs with the S-Rank confirmation prompt.
+        var happy = new FakeDismantleSource { DiscardedCount = 19 };
+        using (var executor = MakeExecutor(happy))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "dismantle happy path");
+            AssertEqual("ensure,quickselect,selectall,quickselectconfirm,dismantle,promptconfirm,obtainedconfirm", string.Join(",", happy.Calls), "dismantle call order");
+            AssertEqual(0, happy.SelectedCount, "dismantle screen ends with 0 selected");
+            AssertEqual(1, happy.PromptConfirmClicks, "S-rank prompt confirmed once");
+            AssertEqual(1, happy.ObtainedConfirmClicks, "Obtained confirmed once");
+            AssertContains(result.Message ?? "", "Dismantled 19", "dismantle success message");
+        }
+
+        // 2. No S-Rank discs: Dismantle goes straight to the Obtained screen.
+        var noPrompt = new FakeDismantleSource { DiscardedCount = 4, PromptBeforeObtained = false };
+        using (var executor = MakeExecutor(noPrompt))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "dismantle without prompt");
+            AssertEqual(0, noPrompt.PromptConfirmClicks, "no prompt confirm click");
+            AssertEqual("ensure,quickselect,selectall,quickselectconfirm,dismantle,obtainedconfirm", string.Join(",", noPrompt.Calls), "dismantle without prompt call order");
+        }
+
+        // 3. Zero discarded discs: already_correct, dialog closed, nothing dismantled.
+        var zero = new FakeDismantleSource { DiscardedCount = 0 };
+        using (var executor = MakeExecutor(zero))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.AlreadyCorrect, result.Outcome, "zero discarded is already_correct");
+            AssertEqual(1, zero.CloseCalls, "Quick Select dialog closed");
+            AssertContains(string.Join(",", zero.Calls), "closequickselect", "dialog close called");
+            AssertTrue(!zero.Calls.Contains("quickselectconfirm") && !zero.Calls.Contains("dismantle"), "no Dismantle click when nothing is discarded");
+            AssertContains(result.Message ?? "", "nothing was dismantled", "zero discarded message");
+        }
+
+        // 4. A dropped Select all discarded click is retried once.
+        var dropped = new FakeDismantleSource { DiscardedCount = 7, DropSelectAllClicks = 1 };
+        using (var executor = MakeExecutor(dropped))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "dropped select-all click retried");
+            AssertEqual(2, dropped.SelectAllClicks, "two Select all discarded clicks");
+        }
+
+        // 5. Select all discarded click never verifies: ui_error and the dialog is closed.
+        var never = new FakeDismantleSource { DiscardedCount = 6, DropSelectAllClicks = 99 };
+        using (var executor = MakeExecutor(never))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "unverified select-all is ui_error");
+            AssertEqual(2, never.SelectAllClicks, "Select all discarded clicked twice");
+            AssertEqual(1, never.CloseCalls, "dialog closed after failure");
+            AssertContains(result.Message ?? "", "could not be verified", "unverified select-all message");
+            AssertTrue(!never.Calls.Contains("dismantle"), "no Dismantle click after unverified select-all");
+        }
+
+        // 6. Discs already selected before starting: fail closed without input.
+        var preselected = new FakeDismantleSource { SelectedCount = 5 };
+        using (var executor = MakeExecutor(preselected))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "preselected discs is ui_error");
+            AssertEqual("ensure", string.Join(",", preselected.Calls), "no clicks with preselected discs");
+            AssertContains(result.Message ?? "", "already shows 5", "preselected message");
+        }
+
+        // 7. Unreadable selected count on the Dismantle Drive Discs title: ocr_error, no clicks.
+        var unreadableTitle = new FakeDismantleSource { UnreadableSelectedCount = true };
+        using (var executor = MakeExecutor(unreadableTitle))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.OcrError, result.Outcome, "unreadable selected count is ocr_error");
+            AssertEqual("ensure", string.Join(",", unreadableTitle.Calls), "no clicks with unreadable title count");
+        }
+
+        // 8. Select all highlighted but the Quick Select count cannot be read: ocr_error, no Confirm click.
+        var unreadableCount = new FakeDismantleSource { DiscardedCount = 3, UnreadableCount = true };
+        using (var executor = MakeExecutor(unreadableCount))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.OcrError, result.Outcome, "unreadable Quick Select count is ocr_error");
+            AssertTrue(!unreadableCount.Calls.Contains("quickselectconfirm"), "no Confirm click with unreadable count");
+        }
+
+        // 9. Dismantle button label missing: ui_error before any click.
+        var noButton = new FakeDismantleSource { DismantleClickResult = DismantleStepResult.UiError("Dismantle button was not found on the Dismantle Drive Discs screen (OCR 'x').") };
+        using (var executor = MakeExecutor(noButton))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "missing Dismantle button is ui_error");
+            AssertEqual(0, noButton.PromptConfirmClicks, "no prompt confirm click");
+            AssertEqual(0, noButton.ObtainedConfirmClicks, "no Obtained confirm click");
+        }
+
+        // 10. Dismantle does nothing (screen stays on the list): ui_error.
+        var stuck = new FakeDismantleSource { DismantleDoesNothing = true };
+        using (var executor = MakeExecutor(stuck))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "Dismantle with no screen change is ui_error");
+            AssertContains(result.Message ?? "", "did not reach the Obtained screen", "stuck dismantle message");
+            AssertEqual(0, stuck.ObtainedConfirmClicks, "no Obtained confirm click");
+        }
+
+        // 11. Prompt Confirm fails: ui_error, no Obtained confirm click.
+        var promptFail = new FakeDismantleSource { PromptConfirmResult = DismantleStepResult.UiError("Confirm button was not found on the dismantle confirmation prompt (OCR 'x').") };
+        using (var executor = MakeExecutor(promptFail))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "prompt confirm failure is ui_error");
+            AssertEqual(0, promptFail.ObtainedConfirmClicks, "no Obtained confirm click after prompt failure");
+        }
+
+        // 12. Obtained Confirm fails: ui_error.
+        var obtainedFail = new FakeDismantleSource { ObtainedConfirmResult = DismantleStepResult.UiError("Obtained screen was not found (OCR 'x').") };
+        using (var executor = MakeExecutor(obtainedFail))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "Obtained confirm failure is ui_error");
+        }
+
+        // 13. Final screen still shows selected discs: ui_error.
+        var leftover = new FakeDismantleSource { EndSelectedCount = 2 };
+        using (var executor = MakeExecutor(leftover))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "leftover selection is ui_error");
+            AssertContains(result.Message ?? "", "still shows 2", "leftover message");
+        }
+
+        // 14. Ensure failure: ui_error, no further input.
+        var ensureFail = new FakeDismantleSource { EnsureResult = DismantleStepResult.UiError("current screen was not recognized") };
+        using (var executor = MakeExecutor(ensureFail))
+        {
+            var result = await Run(executor, Instruction());
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "ensure failure is ui_error");
+            AssertEqual("ensure", string.Join(",", ensureFail.Calls), "no clicks after ensure failure");
+        }
+
+        // 15. Dry run sends no game input and reports the plan.
+        var dry = new FakeDismantleSource();
+        using (var executor = MakeExecutor(dry))
+        {
+            var result = await Run(executor, Instruction(), dryRun: true);
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "dry run reports the plan");
+            AssertEqual(0, dry.EnsureCalls, "dry run does not open the screen");
+            AssertEqual(0, dry.Calls.Count, "dry run makes no source calls");
+            AssertContains(result.Message ?? "", "dry-run", "dry run message");
+        }
+
+        // 16. Wrong action fails closed without input.
+        var wrong = new FakeDismantleSource();
+        using (var executor = MakeExecutor(wrong))
+        {
+            var result = await Run(executor, new JobInstruction("d", JobAction.Dismantle, new DiscDto { Id = "d" }, string.Empty));
+            AssertEqual(InstructionOutcome.UiError, result.Outcome, "wrong action is ui_error");
+            AssertEqual(0, wrong.Calls.Count, "wrong action makes no source calls");
+        }
+
+        // 17. Composite executor routes DismantleDiscarded to the dismantle executor.
+        var warehouseStub = new StubInstructionExecutor();
+        var equipmentStub = new StubInstructionExecutor();
+        var tuneStub = new StubInstructionExecutor();
+        var upgradeStub = new StubInstructionExecutor();
+        var dismantleStub = new StubInstructionExecutor();
+        var composite = new ManagerInstructionExecutor(warehouseStub, equipmentStub, tuneStub, upgradeStub, dismantleStub);
+        await composite.ExecuteAsync(
+            Instruction(),
+            new InstructionExecutionContext("job-c", 0, 1, false),
+            CancellationToken.None).ConfigureAwait(false);
+        AssertEqual(1, dismantleStub.Calls, "DismantleDiscarded routed to the dismantle executor");
+        AssertEqual(0, upgradeStub.Calls, "DismantleDiscarded not routed to the upgrade executor");
+        AssertEqual(0, tuneStub.Calls, "DismantleDiscarded not routed to the tune executor");
+        AssertEqual(0, equipmentStub.Calls, "DismantleDiscarded not routed to the equip executor");
+        AssertEqual(0, warehouseStub.Calls, "DismantleDiscarded not routed to the warehouse executor");
+    }
+
+    private static async Task TestDismantleServer()
+    {
+        var instructions = new List<JobInstruction>();
+        using var host = TestHost.Start((instruction, context, ct) =>
+        {
+            lock (instructions)
+            {
+                instructions.Add(instruction);
+            }
+
+            return Task.FromResult(InstructionExecutionResult.Success());
+        });
+
+        var post = await SendAsync(host.Http, HttpMethod.Post, "/dismantle-discarded", "{}");
+        AssertEqual(202, post.Status, $"dismantle-discarded accepted ({post.Body})");
+        using var accepted = JsonDocument.Parse(post.Body);
+        AssertEqual(1, accepted.RootElement.GetProperty("total").GetInt32(), "dismantle-discarded total");
+        await WaitForCompletedAsync(host.Http, accepted.RootElement.GetProperty("jobId").GetString()!);
+        AssertEqual(1, instructions.Count, "dismantle-discarded instruction count");
+        AssertEqual(JobAction.DismantleDiscarded, instructions[0].Action, "dismantle-discarded action");
+        AssertEqual("dismantle-discarded", instructions[0].Id, "default instruction id");
+
+        var custom = await SendAsync(host.Http, HttpMethod.Post, "/dismantle-discarded", JsonSerializer.Serialize(new DismantleDiscardedRequest { Id = "custom-id" }));
+        AssertEqual(202, custom.Status, "dismantle-discarded with id accepted");
+        using var customAccepted = JsonDocument.Parse(custom.Body);
+        await WaitForCompletedAsync(host.Http, customAccepted.RootElement.GetProperty("jobId").GetString()!);
+        AssertEqual("custom-id", instructions[1].Id, "custom instruction id echoed");
+
+        var longId = await SendAsync(host.Http, HttpMethod.Post, "/dismantle-discarded", JsonSerializer.Serialize(new DismantleDiscardedRequest { Id = new string('a', 129) }));
+        AssertEqual(400, longId.Status, "long id 400");
+        AssertContains(longId.Body, "at most 128", "long id message");
+
+        var emptyBody = await SendAsync(host.Http, HttpMethod.Post, "/dismantle-discarded", "");
+        AssertEqual(400, emptyBody.Status, "empty body 400");
+
+        var get = await SendAsync(host.Http, HttpMethod.Get, "/dismantle-discarded");
+        AssertEqual(405, get.Status, "GET /dismantle-discarded 405");
     }
 
     private static async Task TestPlaceholderExecutor()

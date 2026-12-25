@@ -128,20 +128,57 @@ except result statuses and summary counters, which use the snake_case names belo
 
 | Method and path | Request | Success response |
 |---|---|---|
-| `GET /health` | — | `200 {"status":"ok","enabled":bool,"busy":bool,"gameAlive":bool}` |
+| `GET /health` | — | `200 {"status":"ok","enabled":bool,"busy":bool,"gameAlive":bool,"capabilities":{...}}` |
 | `GET /status` | — | `200` job state: idle, running or completed (see below) |
 | `GET /result?jobId=<id>` | — | `200 {"results":[...],"summary":{...}}`; unknown id `404` |
 | `POST /lock` | `{"lock":[DiscDto],"unlock":[DiscDto],"dismantle":[DiscDto],"unmark":[DiscDto]}` | `202 {"jobId":"...","total":n}` |
 | `POST /dismantle` | `{"dismantle":[DiscDto]}` | `202 {"jobId":"...","total":n}` |
+| `POST /dismantle-discarded` | `{"id":"optional-id"}` (body may be `{}`) | `202 {"jobId":"...","total":1}` |
 | `POST /equip` | `{"equip":[{"disc":DiscDto,"location":"agentKey"}]}` | `202 {"jobId":"...","total":n}` |
 | `POST /tune` | `{"tune":[TuneInstruction]}` | `202 {"jobId":"...","total":n}` |
+| `POST /upgrade` | `{"upgrade":[UpgradeInstruction]}` | `202 {"jobId":"...","total":n}` |
 
 `/lock` requires at least one entry across `lock`, `unlock`, `dismantle` and `unmark`.
 `dismantle` and `unmark` are optional: the website merges triage locks and discards into one
 `/lock` job so both act during the same filtered scan. A discard target that is locked in game is
 unlocked with T and then marked with R (never R on a locked disc). Instruction ids must be unique
 across all four lists. `/dismantle` also accepts an optional `unmark` list; the website does not
-send it.
+send it. `/dismantle` and the merged `dismantle` list only **mark** discs as discarded (game key
+`R`). To actually **destroy** all discs that are marked as discarded, use `/dismantle-discarded`.
+The website does not call `/dismantle-discarded` yet.
+
+### Capability health (`GET /health`)
+
+`/health` also returns `capabilities`. Each action reports whether this manager build supports
+it (`supported`) and whether it can run right now (`ready`), with a `reason` when it cannot.
+`ready` needs the layout profile used by the action, a passing OCR model check and the game
+window. `dryRun` is the current Manager dry-run setting; `ocrReady` is the OCR preflight result.
+
+```json
+{
+  "status": "ok",
+  "enabled": true,
+  "busy": false,
+  "gameAlive": true,
+  "capabilities": {
+    "dryRun": false,
+    "ocrReady": true,
+    "lock": { "supported": true, "ready": true },
+    "dismantle": { "supported": true, "ready": true },
+    "equip": { "supported": true, "ready": true },
+    "tune": { "supported": true, "ready": true },
+    "upgrade": { "supported": true, "ready": false, "reason": "game window not found (open the game)" },
+    "dismantleDiscarded": { "supported": true, "ready": true }
+  }
+}
+```
+
+- `tune` needs `agent-en-1920x1080` with the tune layout; `upgrade` needs the same profile with
+the upgrade layout; `dismantleDiscarded` needs `dismantle-en-1920x1080` with the dismantle layout.
+- `reason` is absent when `ready` is `true`. Use it to show why an action is not available (OCR
+model missing, layout profile missing, or game window not found).
+- Instruction ids are echoed in `results[].id` for every action, including `/tune` (`tune[].id`)
+and `/upgrade` (`upgrade[].disc.id`).
 
 ### `DiscDto`
 
@@ -216,6 +253,112 @@ agent keys are rejected with `400`.
 - `after`: `"return"` (default) or `"again"`. `"again"` requires a `Tune Again` button on the
   results screen (selected-partition results); random-partition results have only `Return` and
   return `ui_error`.
+- `id` is the correlation id and is echoed in `results[].id`.
+- Cost and balance: before pressing Tune, the executor reads the Tune cost on the Tune x01/x10
+  button and the tuning currency balance in the top bar. If both are readable and the balance is
+  below the cost, it returns `ui_error` and does not press Tune. The success message reports the
+  cost and the balance before the tune. Unreadable cost/balance text is logged and does not
+  block the tune.
+- Dry run sends no game input. When the Drive Disc Customization main screen is already shown,
+  it reads the Tune cost and currency balance (read-only) and includes them in the `dry-run`
+  message; on other screens the cost check is skipped and the message says so.
+
+### `UpgradeInstruction`
+
+```json
+{
+  "upgrade": [
+    {
+      "disc": {
+        "id": "up-1",
+        "setKey": "WoodpeckerElectro",
+        "slotKey": "4",
+        "rarity": "S",
+        "level": 3,
+        "mainStatKey": "crit_",
+        "substats": [
+          { "key": "crit_dmg_", "upgrades": 2 },
+          { "key": "atk_", "upgrades": 2 },
+          { "key": "def", "upgrades": 1 },
+          { "key": "hp", "upgrades": 1 }
+        ],
+        "location": "ZhuYuan"
+      },
+      "location": "ZhuYuan",
+      "targetLevel": 15
+    }
+  ]
+}
+```
+
+- Any disc of the slot can be upgraded, equipped or not. `location` is the agent key whose
+  Equipment screen is opened to reach the slot list; when it is empty or absent,
+  `disc.location` is used. If neither is set, the request is rejected with `400`.
+- `targetLevel` is optional. It must be a stage level (a multiple of 3: `3`, `6`, `9`, `12`,
+  `15`) that does not exceed the rarity cap (S = 15, A = 12, B = 9). Empty or `0` means the
+  rarity cap. A disc that is already at or above the target level, or at its level cap, returns
+  `already_correct`.
+- `disc.substats` is optional for upgrade. The executor opens the agent's Equipment slot list
+  and looks for a disc with the same set, slot, rarity and main stat. When substats are given,
+  their count and keys (and upgrades/values when present) must match too. The level is not used
+  to find the disc: the Enhance menu shows the real current level. It clicks **Enhance**,
+  verifies the disc title (set and slot) in the upgrade menu, then presses **Add until next
+  stage** until the preview level reaches the target and presses **Upgrade**. It repeats
+  Add/Upgrade until the current level reaches the target level, checks the new level, closes
+  the menu and returns `success`. EXP materials and Credits are consumed by the game.
+- Material balance and cost checks: the Enhance menu shows three EXP material counters
+  (`selected/owned`, for example `243/343`) and a Credits counter (`owned/required`, for
+  example `12762676/68400`). Before clicking **Upgrade**, the executor checks each readable
+  counter: when a required amount is above the owned balance, it returns `ui_error` and does not
+  click **Upgrade**. The success message reports the EXP materials used and the Credits used
+  (difference between the first and last menu reads). Unreadable counters are reported as such
+  and do not block the upgrade.
+- Dry run finds and selects the disc, opens the Enhance menu read-only to check the costs, reads
+  the disc level and material/Credits balances, closes the menu and stops without clicking
+  **Add until next stage** or **Upgrade** (`ui_error` with a verify-only message that includes
+  the balances, like `/equip` dry run).
+- `disc.id` is the correlation id and is echoed in `results[].id`.
+- The executor waits until the menu stops changing after each click: the XP and level numbers
+  count up during the game's animation, and a half-counted value is never used to decide. If
+  the preview level ends up above the target level, it stops with `ui_error` and does not click
+  **Upgrade** (no overshoot).
+- A disc that is not found, an unreadable action button or level, a different disc in the menu,
+  exhausted EXP materials/Credits, or an Upgrade that does not raise the level returns
+  `ui_error` (or `ocr_error` when OCR cannot read the level or the action button) and sends no
+  further input.
+
+### `DismantleDiscardedRequest`
+
+```json
+{ "id": "dismantle-1" }
+```
+
+`POST /dismantle-discarded` destroys every Drive Disc that is currently marked as discarded. It
+takes no disc list; the body may be `{}` and `id` is optional (default `dismantle-discarded`,
+at most 128 characters). The job has one instruction.
+
+- The executor opens the **Dismantle Drive Discs** screen from the **Dismantle** button in
+  **Drive Disc Storage** (warehouse) or in the **Drive Disc creation menu** (Drive Disc
+  Customization main screen), whichever is shown. Other known screens are navigated to Drive
+  Disc Storage first (press `B` in the in-game world; if storage opens on another tab such as
+  **W-Engine Storage**, it clicks the **Drive Disc** tab and verifies the **Drive Disc Storage**
+  title). Unknown screens return `ui_error` without input.
+- It expects the Dismantle screen to show `0/300` selected. If discs are already selected, it
+  returns `ui_error` and sends no input.
+- Flow: click **Quick Select**, click **Select all discarded** (the button turns blue), verify
+  the count in `Drive Discs that meet the above conditions: N`, click **Confirm** and verify the
+  Dismantle screen title shows the same `N/300` selected, click **Dismantle**, click **Confirm**
+  on the prompt (`There are S-Rank Drive Discs among those selected. Dismantle?`; the prompt is
+  skipped when it does not appear), click **Confirm** on the **Obtained** screen, then verify the
+  Dismantle screen shows `0/300` selected.
+- If the Quick Select count is `0` (no discarded discs), it closes the dialog and returns
+  `already_correct`; nothing is dismantled. This action cannot be undone: the selected discs and
+  their EXP materials are removed from the account.
+- Fail closed: every button label is OCR'd before the click, and each screen change is verified
+  before the next click. A missing button, an unreadable count/title, an unverified Select all
+  discarded click, a different selected count, a missing Obtained screen or a non-zero selection
+  at the end returns `ui_error` or `ocr_error`.
+- Dry run sends no game input at all and returns `success` with a `dry-run` message.
 
 ### Job status and results
 
@@ -259,8 +402,11 @@ counters are `total`, `success`, `already_correct`, `not_found`, `errors`, `abor
   duplicate substat keys, no substat equal to the main stat, non-empty set and main-stat keys.
 - `/dismantle`: rejects discs sent with `lock: true`. If the game shows the disc as locked, the
   executor reports `ui_error` and presses no key.
+- `/dismantle-discarded`: body must be a JSON object; optional `id` at most 128 characters.
 - `/equip`: `location` must resolve to a known agent key or be empty (unequip).
 - `/tune`: rules listed in the `TuneInstruction` section above.
+- `/upgrade`: disc fingerprint rules as for `/lock`, a known agent `location` (or `disc.location`),
+  and an optional `targetLevel` that is a stage level within the rarity cap.
 - Maximum request body: 5 MB. Maximum header size: 64 KB. Request timeout: 20 seconds. Chunked
   request bodies are rejected with `411`.
 - One job at a time. A job is accepted only when the manager is enabled and not busy.
@@ -324,7 +470,8 @@ Run this after installing the release zip or starting the app from the build out
    connect**, keep **Manager enabled** on, set **Dry run** off (or on for a first no-input check),
    and start the server.
 3. Open `http://127.0.0.1:8765/health` in a browser on the same PC. Confirm `"status":"ok"`,
-   `"enabled":true` and `"gameAlive":true` with the game running.
+   `"enabled":true`, `"gameAlive":true` and `capabilities.tune.ready` / `capabilities.upgrade.ready`
+   are `true` with the game running.
 4. Open the deployed site, start a small real job such as locking or unlocking one Drive Disc,
    and allow the browser's local-network permission prompt.
 5. Confirm the site shows the job status and final result, and that the game state matches the
@@ -336,8 +483,9 @@ Run this after installing the release zip or starting the app from the build out
 
 Current status: live validation from the website passed for `/lock`, `/dismantle` and `/equip`
 (M3/M5) and for `/tune` Return (set replace, partition/main stat, Tune x01/x10, Tuning Results,
-Return) on 2026-12-23. Validation from the deployed site and `/tune` `after: "again"` remain to
-be confirmed.
+Return) on 2026-12-23. `/upgrade` and `/dismantle-discarded` are implemented and covered by unit
+tests, but live game validation is still pending. Validation from the deployed site and `/tune`
+`after: "again"` remain to be confirmed.
 
 ## 6. Troubleshooting
 
@@ -367,6 +515,8 @@ ZZZManager.exe --list-shots                 Calibration shot list.
 ZZZManager.exe --scan-verify                Verify-only warehouse scan.
 ZZZManager.exe --equip-execute ...         Run one /equip instruction.
 ZZZManager.exe --tune --set <key> ...      Run one /tune instruction.
+ZZZManager.exe --upgrade --agent <key> ... Run one /upgrade instruction.
+ZZZManager.exe --dismantle-discarded ...  Dismantle all discarded discs (from warehouse or creation menu).
 ZZZManager.exe --filter-test ...           Test the in-game Drive Disc filter.
 ```
 

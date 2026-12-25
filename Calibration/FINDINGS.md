@@ -324,3 +324,93 @@ selected tile is the current set and `Replace` when a different set is selected 
   stat selection, Tune x01/x10, Tuning Results and Return, including the 2400 ms result-button
   wait and the hover-settle click fix. `Tune Again` (`after: "again"`) was not confirmed live;
   the driver now checks that the results screen is left before accepting new results.
+
+## Disc upgrade (Enhance) menu
+
+Screenshots at 1920x1080 English (2026-12-24) show the upgrade flow from the agent Equipment slot
+list. Geometry lives in `Data/scan_profiles.json` under `agent-en-1920x1080.upgrade`.
+- The slot list bottom bar has `Unequip All` (x≈1110–1340), `Replace` (x≈1366–1596, the existing
+  `equipActionButton` rect) and `Enhance` (x≈1622–1853, y≈995–1055) at the bottom right. The
+  Enhance button upgrades the selected disc (equipped or not); the executor matches the target
+  by set, slot, rarity, main stat and optional substats, and reads the bottom action button only
+  to confirm that a disc is selected before clicking Enhance.
+- The Enhance menu is a large dark modal. Title at top-left `<set> [slot]` (e.g. `Swing Jazz [6]`,
+  text x≈252–509, y≈211–241); red X close pill at `[1616,181,1703,238]`.
+- Progress bar pill y≈534–589, x≈917–1648: left cell shows the current level (digits at
+  x≈991–1005, y≈552–571), middle cell shows the XP text (`0 / 1440`, `45800 / 7200`, or `MAX`),
+  right cell shows the level after applying the added materials (digits at x≈1556–1582). A disc
+  at the cap shows `15 | MAX | 15`.
+- Status/hint line pill at y≈784–836 (text y≈793–820): `Hold to add materials continuously`
+  (no materials added), `Randomly boost 4 stat(s)` / `1 new stat(s). Randomly boost 5 stat(s)`
+  (materials added), or `The Drive Disc has reached its upgrade limit.` (level cap; Add and
+  Upgrade are disabled).
+- Bottom row: Credits at x≈1020–1170; `Add until next stage` pill x≈1175–1390, y≈840–892;
+  `Upgrade` pill x≈1422–1636, y≈840–892. Material icons (green/blue/purple) sit above the row
+  with counts `243/243`, `43/133`, `0/298`.
+- Pressing `Add until next stage` selects EXP materials until the next stage: from level 3 with a
+  0 XP bar it fills the bar to the maximum reachable level (screenshots show `45800 / 7200` and
+  right level `15`), and the button can be pressed again for the following stage. `Upgrade` then
+  applies the selected materials and raises the level. The executor presses Add until the right
+  preview level reaches the target level (or the menu stops changing), then Upgrade, verifies the
+  left level rose, and repeats until the target level is reached.
+- Live validation of `POST /upgrade` on the game is still pending.
+
+## Dismantle Drive Discs screens
+
+Screenshots at 1920x1080 English (2026-12-25) show the dismantle flow. Geometry lives in
+`Data/scan_profiles.json` under the `dismantle-en-1920x1080` profile (`dismantle` section).
+- Entry buttons: in **Drive Disc Storage** (warehouse, title `Drive Disc Storage [2003/3000]`) the
+  bottom-left `Dismantle` pill sits at `[190,890,540,980]` (OCR reads `Dismantle`). In the **Drive
+  Disc creation menu** (Drive Disc Customization main screen, `Press the number to select a Drive
+  Disc partition`, `Bunny in Wonderland`) the bottom-left `Dismantle` button is under the `Craft`
+  button at `[40,985,230,1065]` (OCR can read `Disnantle`); the blue icon center is about
+  `(121, 998)`.
+- Dismantle Drive Discs screen: title `Dismantle Drive Discs N/300` at `[150,20,700,90]`; the left
+  number is the selected count. Bottom-left button is `Quick Select` at `[130,995,410,1070]`
+  (`Deselect` after selecting). Bottom-right `Dismantle` button (inside the detail panel) is at
+  `[1570,865,1890,955]`. Top-right `Show Equipped` toggle is not used.
+- Quick Select dialog: title `Quick Select` at `[560,270,920,360]`; red X close at
+  `[1250,265,1360,360]`. `Select all discarded` button at `[660,455,920,512]` (a tighter rect around the label; the wider
+  `[610,445,970,520]` includes the pill edges and OCR often returned only `elect l`); it is gray when not
+  selected (blue fraction 0.0) and bright blue when selected (blue fraction 0.42 in the full
+  button rect). The condition line `Drive Discs that meet the above conditions: N` is at
+  `[610,675,1310,745]` (19 after selecting all discarded, 0 before). `Reset` and `Confirm` buttons
+  at `[640,740,970,830]` and `[960,740,1280,830]` (`Confirm`).
+- After `Confirm`, the Dismantle screen shows the same selected count (`Dismantle Drive Discs
+  19/300`) and the bottom-left button reads `Deselect`.
+- Pressing `Dismantle` shows the prompt `There are S-Rank Drive Discs among those selected.` /
+  `Dismantle?` on two lines at `[470,470,1460,545]` and `[800,520,1120,585]`; `Cancel` and
+  `Confirm` buttons at `[650,595,970,695]` and `[940,590,1270,700]` (`Confirm` OCRs as `confi`).
+- The result screen title `Obtained` is at `[850,380,1080,505]`; its centered `Confirm` button is at
+  `[785,675,1125,785]` (OCRs as `confim`). After confirming, the game returns to the Dismantle
+  Drive Discs screen with 0 selected (expected; confirm live).
+- OCR notes: the `Dismantle` button label OCRs as `Dismant`/`Disnantle` on some screenshots and
+  `Select all discarded` OCRs as `select al icarded`; the text predicates accept these slips.
+- Storage tab: pressing `B` opens storage on its last used tab, which can be another storage
+  (for example the W-Engine Storage screen with title `W-Engine Storage [312/2000]`). The top-right
+  storage tabs are W-Engine (yellow, selected in that screenshot), Drive Disc, and two more;
+  the Drive Disc tab is the second icon, at the warehouse profile point `driveDiscTab`
+  `[1547,170]` (1920x1080). The navigation OCRs the `warehouseTitle` rect, clicks that point when
+  the title is another storage tab, and waits for `Drive Disc Storage`. The Dismantle button is
+  only on the Drive Disc storage tab.
+- Live validation of `POST /dismantle-discarded` on the game is still pending.
+
+## Tune and upgrade cost / balance regions
+
+Calibrated from 1600x900 English screenshots scaled to 1920x1080 and OCR-probed (2026-12-25).
+Geometry is in `Data/scan_profiles.json`.
+- Tune main screen: top bar shows three balances; the rightmost is the tuning currency (icon
+  matches the Tune button cost icon). `tune.currencyBalanceRect` `[1685,16,1815,68]` OCRs
+  `00000144` (parse digits, leading zeros ignored). Tune x01 cost number at
+  `tune.tuneCost01Rect` `[1300,910,1390,975]` OCRs `3`; Tune x10 cost at
+  `tune.tuneCost10Rect` `[1620,915,1710,965]` OCRs `30`. The left two top-bar balances are dim
+  gray and OCR unreliably, so they are not used.
+- Enhance menu: EXP material counters (selected/owned) at `upgrade.materialRects`
+  `[1110,730,1210,770]`, `[1250,730,1345,770]`, `[1370,730,1480,770]` OCR as `0/343`, `0/133`,
+  `0/298` (after Add: `243/343`, `43/133`, `0/298`); the separator can drop out (`07298`) or a
+  digit can misread (`343` -> `243`), so unreadable counters are skipped by the cost check.
+  Credits (owned/required) at `upgrade.creditsRect` `[1020,850,1260,900]` OCR as
+  `12762676/0` or `12762676/68400Add`; the number pair is parsed with a `left/right` pattern.
+- A `MAX` Enhance menu (disc at level 15) has no material counter text; those reads are
+  unreadable and the upgrade returns `already_correct` before any cost check.
+- Live validation of the cost/balance reads on the running game is still pending.
