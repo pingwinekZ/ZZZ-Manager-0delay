@@ -13,9 +13,12 @@ namespace ZZZManager.Scanning;
 /// slot list scan, reads the bottom Equip/Replace/Remove button and the owner-switch prompt, and
 /// keeps no hidden state outside the tracked UI session.
 /// </summary>
-public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposable
+public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgradeActionSource, IDisposable
 {
     private const int MaxAgentArrowSteps = 80;
+    private const int UpgradeMenuTimeoutMs = 4000;
+    private const int UpgradeMenuPollMs = 150;
+    private const int UpgradeMenuCloseTimeoutMs = 3000;
     private const int ScreenResponseTimeoutMs = 3500;
     private const int MaxOpenAttempts = 4;
     private const int ScreenPollMs = 120;
@@ -49,12 +52,24 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
         _telemetry = telemetry;
     }
 
-    public async Task<EquipTargetResult> FindTargetAsync(
+    public Task<EquipTargetResult> FindTargetAsync(
         string agentKey,
         int slotNumber,
         DiscDto target,
         bool applyFilter,
         CancellationToken cancellationToken)
+    {
+        return FindTargetCoreAsync(agentKey, slotNumber, target, applyFilter, cancellationToken, null, null);
+    }
+
+    private async Task<EquipTargetResult> FindTargetCoreAsync(
+        string agentKey,
+        int slotNumber,
+        DiscDto target,
+        bool applyFilter,
+        CancellationToken cancellationToken,
+        Func<DiscDto, ObservedDisc, bool>? matcher,
+        Func<ObservedDisc, CancellationToken, Task<bool>>? confirm)
     {
         try
         {
@@ -116,7 +131,7 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
             _sessionSlot = slotNumber;
             _slotListOpen = true;
 
-            var scan = await scanner.FindDiscInOpenSlotListAsync(target, slotNumber, applyFilter, keepFilterActive: true, cancellationToken)
+            var scan = await scanner.FindDiscInOpenSlotListAsync(target, slotNumber, applyFilter, keepFilterActive: true, cancellationToken, matcher, confirm)
                 .ConfigureAwait(false);
             _filterActive = scan.FilterActive;
             var report = scan.Report;
@@ -224,6 +239,318 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IDisposa
             Log($"equip: in-game set filter reset failed: {ex.Message}");
             return false;
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Disc upgrade (Enhance) support. Reuses the equip flow to reach and select the target disc
+    // and read the action button; the Enhance menu is read and driven with the profile `upgrade` layout.
+
+    public Task<EquipTargetResult> FindTargetDiscAsync(
+        string agentKey,
+        int slotNumber,
+        DiscDto target,
+        bool applyFilter,
+        CancellationToken cancellationToken)
+    {
+        // Any disc of the slot can be upgraded (equipped or not). The disc is matched by set,
+        // slot, rarity, main stat and (when given) substats; the Enhance menu then verifies the
+        // title and shows the real current level.
+        return FindTargetCoreAsync(
+            agentKey,
+            slotNumber,
+            target,
+            applyFilter,
+            cancellationToken,
+            DiscMatcher.MatchesForUpgrade,
+            confirm: null);
+    }
+
+    public async Task<UpgradeStepResult> OpenEnhanceMenuAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var layout = GetUpgradeLayout();
+        if (layout is null || layout.EnhanceButtonRect.Length < 4)
+        {
+            return UpgradeStepResult.UiError("profile is missing the upgrade layout (enhanceButtonRect).");
+        }
+
+        var label = await RecognizeStandardRectAsync(layout.EnhanceButtonRect, 3, cancellationToken).ConfigureAwait(false);
+        if (!UpgradeUiText.LooksLikeEnhanceButton(label))
+        {
+            return UpgradeStepResult.UiError($"Enhance button was not found on the slot list (OCR '{label}').");
+        }
+
+        Log($"upgrade: clicking Enhance at ({Center(layout.EnhanceButtonRect)[0]},{Center(layout.EnhanceButtonRect)[1]})");
+        await ClickPointWithHoverAsync(Center(layout.EnhanceButtonRect), cancellationToken).ConfigureAwait(false);
+
+        var deadline = Environment.TickCount64 + UpgradeMenuTimeoutMs;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var snapshot = await ReadUpgradeMenuAsync(cancellationToken).ConfigureAwait(false);
+            if (snapshot is not null)
+            {
+                return UpgradeStepResult.Success();
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                return UpgradeStepResult.UiError("Enhance upgrade menu did not open after clicking Enhance.");
+            }
+
+            await Task.Delay(UpgradeMenuPollMs, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public Task<UpgradeMenuSnapshot?> ReadUpgradeMenuAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        GetScanner();
+        var profile = _profile!;
+        var layout = profile.Upgrade;
+        if (layout is null
+            || layout.MenuTitleRect.Length < 4
+            || layout.LevelRect.Length < 4
+            || layout.XpRect.Length < 4
+            || layout.PreviewLevelRect.Length < 4
+            || layout.StatusRect.Length < 4
+            || layout.AddButtonRect.Length < 4
+            || layout.UpgradeButtonRect.Length < 4)
+        {
+            return Task.FromResult<UpgradeMenuSnapshot?>(null);
+        }
+
+        var regions = new List<int[]>
+        {
+            layout.MenuTitleRect,
+            layout.LevelRect,
+            layout.XpRect,
+            layout.PreviewLevelRect,
+            layout.StatusRect,
+            layout.AddButtonRect,
+            layout.UpgradeButtonRect,
+        };
+        var materialRects = (layout.MaterialRects ?? new List<int[]>())
+            .Where(rect => rect is not null && rect.Length >= 4)
+            .Take(3)
+            .ToList();
+        regions.AddRange(materialRects);
+        var hasCredits = layout.CreditsRect.Length >= 4;
+        if (hasCredits)
+        {
+            regions.Add(layout.CreditsRect);
+        }
+
+        var texts = RecognizeStandardRects(regions);
+        var titleText = texts[0];
+        var levelText = texts[1];
+        var xpText = texts[2];
+        var previewText = texts[3];
+        var statusText = texts[4];
+        var addText = texts[5];
+        var upgradeText = texts[6];
+
+        if (!UpgradeUiText.LooksLikeUpgradeMenu(addText, upgradeText, statusText))
+        {
+            return Task.FromResult<UpgradeMenuSnapshot?>(null);
+        }
+
+        var parsed = DiscPanelText.ParseTitle(titleText);
+        var setKey = parsed.SetName.Length > 0 ? DriveDiscFilterMatcher.MatchSetName(_catalogs, parsed.SetName) : null;
+        int? currentLevel = UpgradeUiText.TryParseLevel(levelText, out var current) ? current : null;
+        int? previewLevel = UpgradeUiText.TryParseLevel(previewText, out var preview) ? preview : null;
+        var atLimit = UpgradeUiText.LooksLikeUpgradeLimit(statusText) || UpgradeUiText.LooksLikeMax(xpText);
+        var materials = new List<UpgradeMaterialCounter>();
+        for (var i = 0; i < materialRects.Count; i++)
+        {
+            var text = 7 + i < texts.Length ? texts[7 + i] : string.Empty;
+            materials.Add(UpgradeUiText.TryParseCounter(text, out var selected, out var owned)
+                ? new UpgradeMaterialCounter(text.Trim(), selected, owned)
+                : new UpgradeMaterialCounter(text.Trim(), null, null));
+        }
+
+        var creditsText = hasCredits && 7 + materialRects.Count < texts.Length
+            ? texts[7 + materialRects.Count]
+            : string.Empty;
+        long? creditsOwned = null;
+        long? creditsRequired = null;
+        if (hasCredits && UpgradeUiText.TryParseCounter(creditsText, out var ownedCredits, out var requiredCredits))
+        {
+            creditsOwned = ownedCredits;
+            creditsRequired = requiredCredits;
+        }
+
+        var snapshot = new UpgradeMenuSnapshot(
+            titleText,
+            setKey,
+            parsed.Slot,
+            currentLevel,
+            previewLevel,
+            xpText,
+            statusText,
+            addText,
+            upgradeText,
+            atLimit,
+            materials,
+            creditsText.Trim(),
+            creditsOwned,
+            creditsRequired);
+        return Task.FromResult<UpgradeMenuSnapshot?>(snapshot);
+    }
+
+    public async Task<UpgradeStepResult> PressAddUntilNextStageAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var layout = GetUpgradeLayout();
+        if (layout is null || layout.AddButtonRect.Length < 4)
+        {
+            return UpgradeStepResult.UiError("profile is missing the upgrade layout (addButtonRect).");
+        }
+
+        var label = await RecognizeStandardRectAsync(layout.AddButtonRect, 2, cancellationToken).ConfigureAwait(false);
+        if (!UpgradeUiText.LooksLikeAddUntilNextStage(label))
+        {
+            return UpgradeStepResult.UiError($"Add until next stage button was not found in the Enhance menu (OCR '{label}').");
+        }
+
+        await ClickPointWithHoverAsync(Center(layout.AddButtonRect), cancellationToken).ConfigureAwait(false);
+        return UpgradeStepResult.Success();
+    }
+
+    public async Task<UpgradeStepResult> PressUpgradeAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var layout = GetUpgradeLayout();
+        if (layout is null || layout.UpgradeButtonRect.Length < 4)
+        {
+            return UpgradeStepResult.UiError("profile is missing the upgrade layout (upgradeButtonRect).");
+        }
+
+        var label = await RecognizeStandardRectAsync(layout.UpgradeButtonRect, 2, cancellationToken).ConfigureAwait(false);
+        if (!UpgradeUiText.LooksLikeUpgradeButton(label))
+        {
+            return UpgradeStepResult.UiError($"Upgrade button was not found in the Enhance menu (OCR '{label}').");
+        }
+
+        await ClickPointWithHoverAsync(Center(layout.UpgradeButtonRect), cancellationToken).ConfigureAwait(false);
+        return UpgradeStepResult.Success();
+    }
+
+    public async Task<UpgradeStepResult> CloseUpgradeMenuAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var layout = GetUpgradeLayout();
+        if (layout is null || layout.CloseButtonRect.Length < 4)
+        {
+            return UpgradeStepResult.UiError("profile is missing the upgrade layout (closeButtonRect).");
+        }
+
+        for (var attempt = 1; attempt <= 2; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Log($"upgrade: closing the Enhance menu (click {attempt}/2)");
+            await ClickPointWithHoverAsync(Center(layout.CloseButtonRect), cancellationToken).ConfigureAwait(false);
+            var deadline = Environment.TickCount64 + UpgradeMenuCloseTimeoutMs;
+            var missingPolls = 0;
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var snapshot = await ReadUpgradeMenuAsync(cancellationToken).ConfigureAwait(false);
+                if (snapshot is null)
+                {
+                    missingPolls++;
+                    if (missingPolls >= 2)
+                    {
+                        return UpgradeStepResult.Success();
+                    }
+                }
+                else
+                {
+                    missingPolls = 0;
+                }
+
+                if (Environment.TickCount64 >= deadline)
+                {
+                    break;
+                }
+
+                await Task.Delay(UpgradeMenuPollMs, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return UpgradeStepResult.UiError("Enhance upgrade menu did not close after clicking its close button.");
+    }
+
+    private UpgradeLayout? GetUpgradeLayout()
+    {
+        GetScanner();
+        return _profile!.Upgrade;
+    }
+
+    private async Task<string> RecognizeStandardRectAsync(int[] standardRect, int attempts, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        GetScanner();
+        var profile = _profile!;
+        var text = string.Empty;
+        for (var attempt = 0; attempt < Math.Max(1, attempts); attempt++)
+        {
+            if (attempt > 0)
+            {
+                await Task.Delay(120, cancellationToken).ConfigureAwait(false);
+            }
+
+            using var frame = _window!.CaptureFrame(_window.ClientScreenRect);
+            using var bitmap = frame.ToBitmap();
+            var rect = Rectangle.FromLTRB(standardRect[0], standardRect[1], standardRect[2], standardRect[3]);
+            var pixel = FilterProbe.ScaleRect(profile, bitmap.Size, rect);
+            var results = _recognizer!.Recognize(bitmap, new[] { pixel });
+            text = string.Join(" ", results.Select(result => result.Text?.Trim() ?? string.Empty).Where(t => t.Length > 0));
+            if (text.Length > 0)
+            {
+                break;
+            }
+        }
+
+        return text;
+    }
+
+    /// <summary>OCRs several standard-screen rectangles in one capture; one string per rectangle, in order.</summary>
+    private string[] RecognizeStandardRects(IReadOnlyList<int[]> standardRects)
+    {
+        using var frame = _window!.CaptureFrame(_window.ClientScreenRect);
+        using var bitmap = frame.ToBitmap();
+        var profile = _profile!;
+        var pixels = standardRects
+            .Select(rect => FilterProbe.ScaleRect(profile, bitmap.Size, Rectangle.FromLTRB(rect[0], rect[1], rect[2], rect[3])))
+            .ToArray();
+        var results = _recognizer!.Recognize(bitmap, pixels);
+        var texts = new string[standardRects.Count];
+        for (var i = 0; i < texts.Length; i++)
+        {
+            texts[i] = i < results.Count ? (results[i].Text ?? string.Empty).Trim() : string.Empty;
+        }
+
+        return texts;
+    }
+
+    /// <summary>
+    /// Moves the cursor onto the target, waits for the game to process the hover, then clicks with
+    /// a hold long enough to register (same input pattern as the tune screens).
+    /// </summary>
+    private async Task ClickPointWithHoverAsync(int[] standardPoint, CancellationToken cancellationToken)
+    {
+        var profile = GetProfile();
+        var screen = ToScreenPoint(standardPoint);
+        _window!.MoveCursor(screen);
+        await Task.Delay(120, cancellationToken).ConfigureAwait(false);
+        _window.LeftClickCurrent(Math.Max(140, profile.ClickDelayMs));
+        await Task.Delay(80, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static int[] Center(int[] rect)
+    {
+        return [(rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2];
     }
 
     private async Task<string?> EnsureAgentOnScreenAsync(string targetAgentKey, CancellationToken cancellationToken)

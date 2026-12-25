@@ -39,6 +39,7 @@ public sealed class EquipmentScanner
     private const int MaxPages = 100;
     private const int MaxFilterApplyAttempts = 5;
     private const int MaxOpenAttempts = 4;
+    private const int MaxTileClickAttempts = 2;
 
     private readonly GameWindow _window;
     private readonly ScanProfile _profile;
@@ -178,7 +179,9 @@ public sealed class EquipmentScanner
         int slotNumber,
         bool applyFilter,
         bool keepFilterActive,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<DiscDto, ObservedDisc, bool>? matcher = null,
+        Func<ObservedDisc, CancellationToken, Task<bool>>? confirm = null)
     {
         var filterActive = false;
         var leaveActive = false;
@@ -214,7 +217,7 @@ public sealed class EquipmentScanner
                 }
             }
 
-            var report = await ScanDiscPagesAsync(target, slotNumber, cancellationToken).ConfigureAwait(false);
+            var report = await ScanDiscPagesAsync(target, slotNumber, matcher, confirm, cancellationToken).ConfigureAwait(false);
             if (report.Found && filterActive && keepFilterActive)
             {
                 leaveActive = true;
@@ -235,8 +238,20 @@ public sealed class EquipmentScanner
     private async Task<EquipRecognitionReport> ScanDiscPagesAsync(
         DiscDto target,
         int slotNumber,
+        Func<DiscDto, ObservedDisc, bool>? matcher,
+        Func<ObservedDisc, CancellationToken, Task<bool>>? confirm,
         CancellationToken cancellationToken)
     {
+        // The slot list opens with one disc already selected (the equipped disc on the agent
+        // Equipment screen). Read that detail panel first so no tile click is needed when it is
+        // the target; clicking the already-selected tile never changes the panel.
+        var preselected = await TryMatchDetailPanelAsync(target, slotNumber, matcher, confirm, cancellationToken).ConfigureAwait(false);
+        if (preselected is not null)
+        {
+            return new EquipRecognitionReport(EquipRecognitionResult.Found,
+                $"disc found on page 0: {preselected.SetKey}[{preselected.SlotKey}]", preselected);
+        }
+
         var gridCoords = _profile.Rectangles["discGridRect"];
         var gridStandard = Rectangle.FromLTRB(gridCoords[0], gridCoords[1], gridCoords[2], gridCoords[3]);
         var rows = Math.Max(1, _profile.VisibleRows);
@@ -255,7 +270,7 @@ public sealed class EquipmentScanner
 
             // OCR every visible disc tile in the grid: click each tile center, read its detail
             // panel, and match against the target fingerprint.
-            var found = await ScanTilesOnPageAsync(bitmap, target, slotNumber, cancellationToken).ConfigureAwait(false);
+            var found = await ScanTilesOnPageAsync(bitmap, target, slotNumber, matcher, confirm, cancellationToken).ConfigureAwait(false);
             if (found is { } disc)
             {
                 return new EquipRecognitionReport(EquipRecognitionResult.Found,
@@ -286,6 +301,8 @@ public sealed class EquipmentScanner
         Bitmap pageFrame,
         DiscDto target,
         int slotNumber,
+        Func<DiscDto, ObservedDisc, bool>? matcher,
+        Func<ObservedDisc, CancellationToken, Task<bool>>? confirm,
         CancellationToken cancellationToken)
     {
         var columns = Math.Max(1, _profile.VisibleColumns);
@@ -310,7 +327,7 @@ public sealed class EquipmentScanner
                 // divisions drift toward the bottom edge of each tile.
                 var screenTile = ToScreenPoint(FilterProbe.CellCenter(_profile, row, col));
                 var changed = false;
-                for (var clickAttempt = 1; clickAttempt <= MaxOpenAttempts; clickAttempt++)
+                for (var clickAttempt = 1; clickAttempt <= MaxTileClickAttempts; clickAttempt++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     changed = await UiPanelWaits.ClickAndWaitForPanelChangeAsync(
@@ -320,9 +337,9 @@ public sealed class EquipmentScanner
                         break;
                     }
 
-                    if (clickAttempt < MaxOpenAttempts)
+                    if (clickAttempt < MaxTileClickAttempts)
                     {
-                        _log?.Invoke($"equip-recognize: tile row {row} col {col} click did not change the detail panel; retrying ({clickAttempt + 1}/{MaxOpenAttempts})");
+                        _log?.Invoke($"equip-recognize: tile row {row} col {col} click did not change the detail panel; retrying ({clickAttempt + 1}/{MaxTileClickAttempts})");
                         await Task.Delay(Math.Max(60, _profile.ClickDelayMs), cancellationToken).ConfigureAwait(false);
                     }
                 }
@@ -330,45 +347,71 @@ public sealed class EquipmentScanner
                 if (!changed)
                 {
                     // The tile may already be the selected one (the panel is then current), or the
-                    // click was dropped twice. Read the panel anyway so an already-selected target
-                    // is still recognized.
-                    _log?.Invoke($"equip-recognize: tile row {row} col {col} detail panel unchanged after retry; reading it");
+                    // click was dropped. Read the panel anyway so an already-selected disc is still
+                    // recognized.
+                    _log?.Invoke($"equip-recognize: tile row {row} col {col} detail panel unchanged after click; reading it");
                 }
 
-                // The panel can still be mid-refresh after its first stable frame; retry the OCR
-                // when the reading did not parse into a disc.
-                for (var readAttempt = 1; readAttempt <= 4; readAttempt++)
+                var matched = await TryMatchDetailPanelAsync(target, slotNumber, matcher, confirm, cancellationToken).ConfigureAwait(false);
+                if (matched is not null)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (readAttempt > 1)
-                    {
-                        await Task.Delay(80, cancellationToken).ConfigureAwait(false);
-                    }
-
-                    using var detailFrame = _window.CaptureFrame(_window.ClientScreenRect);
-                    using var detailBitmap = detailFrame.ToBitmap();
-                    var readings = CaptureInspector.RecognizeProfileRois(
-                        detailBitmap, _profile, _recognizer,
-                        new[] { "name", "level", "mainStat", "mainStatValue",
-                            "subStat1", "subStatValue1", "subStat2", "subStatValue2",
-                            "subStat3", "subStatValue3", "subStat4", "subStatValue4" });
-                    var texts = readings.ToDictionary(r => r.Key, r => r.Text, StringComparer.Ordinal);
-                    var state = DiscStateProbe.Read(detailBitmap, _profile);
-                    var panel = DiscPanelText.ParsePanel(key => texts.GetValueOrDefault(key));
-                    var interpretation = DiscPanelInterpreter.Interpret(_catalogs, panel, state.Rarity, slotNumber);
-                    if (interpretation.Disc is not { } observed)
-                    {
-                        continue;
-                    }
-
-                    if (DiscMatcher.Matches(target, observed))
-                    {
-                        return observed;
-                    }
-
-                    break;
+                    return matched;
                 }
             }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Reads the selected-disc detail panel and returns the disc when it matches the target and
+    /// the optional confirm step accepts it. Retries the OCR while the panel does not parse into
+    /// a disc (for example while it is still refreshing).
+    /// </summary>
+    private async Task<ObservedDisc?> TryMatchDetailPanelAsync(
+        DiscDto target,
+        int slotNumber,
+        Func<DiscDto, ObservedDisc, bool>? matcher,
+        Func<ObservedDisc, CancellationToken, Task<bool>>? confirm,
+        CancellationToken cancellationToken)
+    {
+        for (var readAttempt = 1; readAttempt <= 4; readAttempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (readAttempt > 1)
+            {
+                await Task.Delay(80, cancellationToken).ConfigureAwait(false);
+            }
+
+            using var detailFrame = _window.CaptureFrame(_window.ClientScreenRect);
+            using var detailBitmap = detailFrame.ToBitmap();
+            var readings = CaptureInspector.RecognizeProfileRois(
+                detailBitmap, _profile, _recognizer,
+                new[] { "name", "level", "mainStat", "mainStatValue",
+                    "subStat1", "subStatValue1", "subStat2", "subStatValue2",
+                    "subStat3", "subStatValue3", "subStat4", "subStatValue4" });
+            var texts = readings.ToDictionary(r => r.Key, r => r.Text, StringComparer.Ordinal);
+            var state = DiscStateProbe.Read(detailBitmap, _profile);
+            var panel = DiscPanelText.ParsePanel(key => texts.GetValueOrDefault(key));
+            var interpretation = DiscPanelInterpreter.Interpret(_catalogs, panel, state.Rarity, slotNumber);
+            if (interpretation.Disc is not { } observed)
+            {
+                continue;
+            }
+
+            if (!(matcher ?? DiscMatcher.Matches)(target, observed))
+            {
+                return null;
+            }
+
+            // An optional confirm step can reject a match (for example a disc that is not the
+            // equipped one); the scan then continues with the next tile.
+            if (confirm is not null && !await confirm(observed, cancellationToken).ConfigureAwait(false))
+            {
+                return null;
+            }
+
+            return observed;
         }
 
         return null;

@@ -54,8 +54,46 @@ public static class DiscMatcher
             return false;
         }
 
+        return SubstatsMatch(
+            expected.Substats ?? new List<DiscSubstatDto>(),
+            observed.Substats ?? Array.Empty<ObservedSubstat>());
+    }
+
+    /// <summary>
+    /// Upgrade fingerprint: set, slot, rarity and main stat must match. When the target lists
+    /// substats, the observed disc must have the same substat count and matching substats
+    /// (unordered); an empty substat list matches any substats. The level is not compared: the
+    /// Enhance menu shows the real current level, so a stale level in the request still finds the
+    /// disc (and may report already_correct).
+    /// </summary>
+    public static bool MatchesForUpgrade(DiscDto? expected, ObservedDisc? observed)
+    {
+        if (expected is null || observed is null)
+        {
+            return false;
+        }
+
+        if (!string.Equals(expected.SetKey, observed.SetKey, StringComparison.Ordinal)
+            || !string.Equals(expected.SlotKey, observed.SlotKey, StringComparison.Ordinal)
+            || !string.Equals(expected.Rarity, observed.Rarity, StringComparison.Ordinal)
+            || !string.Equals(expected.MainStatKey, observed.MainStatKey, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
         var expectedSubstats = expected.Substats ?? new List<DiscSubstatDto>();
-        var observedSubstats = observed.Substats ?? Array.Empty<ObservedSubstat>();
+        if (expectedSubstats.Count == 0)
+        {
+            return true;
+        }
+
+        return SubstatsMatch(expectedSubstats, observed.Substats ?? Array.Empty<ObservedSubstat>());
+    }
+
+    private static bool SubstatsMatch(
+        IReadOnlyList<DiscSubstatDto> expectedSubstats,
+        IReadOnlyList<ObservedSubstat> observedSubstats)
+    {
         if (expectedSubstats.Count != observedSubstats.Count)
         {
             return false;
