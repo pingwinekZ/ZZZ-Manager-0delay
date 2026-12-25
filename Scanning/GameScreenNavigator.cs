@@ -31,6 +31,9 @@ public sealed class GameScreenNavigator
 {
     private const int StorageOpenTimeoutMs = 3000;
     private const int MaxScreenAttempts = 16;
+    private const int MaxDriveDiscTabClicks = 3;
+    private const int TabClickHoverMs = 120;
+    private const int TabClickHoldMs = 140;
 
     private readonly GameWindow _window;
     private readonly ScanProfile _agentProfile;
@@ -144,6 +147,23 @@ public sealed class GameScreenNavigator
                     await Task.Delay(600, cancellationToken).ConfigureAwait(false);
                     break;
                 default:
+                {
+                    // Storage may be open on another tab (for example W-Engine Storage): click the
+                    // Drive Disc tab and wait for the Drive Disc storage title.
+                    string title;
+                    using (var frame = _window.CaptureFrame(_window.ClientScreenRect))
+                    using (var bitmap = frame.ToBitmap())
+                    {
+                        title = ReadWarehouseTitle(bitmap);
+                    }
+
+                    if (DismantleUiText.LooksLikeOtherStorageTitle(title))
+                    {
+                        Log($"nav: storage is open on another tab ('{title}'); clicking the Drive Disc tab");
+                        await ClickDriveDiscTabAsync(cancellationToken).ConfigureAwait(false);
+                        return await WaitForStorageAsync(cancellationToken).ConfigureAwait(false);
+                    }
+
                     unknownReads++;
                     if (unknownReads >= 5)
                     {
@@ -152,6 +172,7 @@ public sealed class GameScreenNavigator
 
                     await Task.Delay(400, cancellationToken).ConfigureAwait(false);
                     break;
+                }
             }
         }
 
@@ -161,6 +182,7 @@ public sealed class GameScreenNavigator
     private async Task<string?> WaitForStorageAsync(CancellationToken cancellationToken)
     {
         var deadline = Environment.TickCount64 + StorageOpenTimeoutMs;
+        var tabClicks = 0;
         while (Environment.TickCount64 < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -171,11 +193,58 @@ public sealed class GameScreenNavigator
                 return null;
             }
 
+            // Pressing B opens storage on its last used tab, which can be W-Engine Storage or
+            // another tab. Click the Drive Disc tab and wait for the Drive Disc storage title.
+            var title = ReadWarehouseTitle(bitmap);
+            if (DismantleUiText.LooksLikeOtherStorageTitle(title))
+            {
+                if (tabClicks >= MaxDriveDiscTabClicks)
+                {
+                    return $"Drive Disc storage did not open: the Drive Disc tab was clicked {tabClicks} times but the storage still shows '{title}'.";
+                }
+
+                tabClicks++;
+                Log($"nav: storage opened on another tab ('{title}'); clicking the Drive Disc tab (click {tabClicks}/{MaxDriveDiscTabClicks})");
+                await ClickDriveDiscTabAsync(cancellationToken).ConfigureAwait(false);
+                deadline = Environment.TickCount64 + StorageOpenTimeoutMs;
+                continue;
+            }
+
             await Task.Delay(150, cancellationToken).ConfigureAwait(false);
         }
 
         var final = await DetectAsync(cancellationToken).ConfigureAwait(false);
-        return $"Drive Disc storage did not open after pressing B in the in-game screen (current screen: {final.Kind}).";
+        return tabClicks > 0
+            ? $"Drive Disc storage did not open after clicking the Drive Disc tab (current screen: {final.Kind})."
+            : $"Drive Disc storage did not open after pressing B in the in-game screen (current screen: {final.Kind}).";
+    }
+
+    private string ReadWarehouseTitle(Bitmap bitmap)
+    {
+        if (!_warehouseProfile.Rectangles.ContainsKey("warehouseTitle"))
+        {
+            return string.Empty;
+        }
+
+        return RecognizeRect(bitmap, _warehouseProfile, "warehouseTitle", out _);
+    }
+
+    private async Task ClickDriveDiscTabAsync(CancellationToken cancellationToken)
+    {
+        if (!_warehouseProfile.Points.TryGetValue("driveDiscTab", out var standard) || standard.Length < 2)
+        {
+            Log("nav: warning: warehouse profile has no driveDiscTab point; cannot switch the storage tab");
+            return;
+        }
+
+        var rect = _window.ClientScreenRect;
+        var screen = new Point(
+            Math.Clamp(rect.X + (int)Math.Round(standard[0] * rect.Width / (double)_warehouseProfile.StandardScreen[0]), rect.X, rect.Right - 1),
+            Math.Clamp(rect.Y + (int)Math.Round(standard[1] * rect.Height / (double)_warehouseProfile.StandardScreen[1]), rect.Y, rect.Bottom - 1));
+        _window.MoveCursor(screen);
+        await Task.Delay(TabClickHoverMs, cancellationToken).ConfigureAwait(false);
+        _window.LeftClickCurrent(Math.Max(TabClickHoldMs, _warehouseProfile.ClickDelayMs));
+        await Task.Delay(150, cancellationToken).ConfigureAwait(false);
     }
 
     private bool IsStorageScreen(Bitmap bitmap)
