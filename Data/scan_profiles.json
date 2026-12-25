@@ -335,6 +335,9 @@
         "trackSettingsButton": [ 940, 985, 1150, 1045 ],
         "tuneButton01": [ 1200, 958, 1510, 1030 ],
         "tuneButton10": [ 1530, 958, 1840, 1030 ],
+        "currencyBalanceRect": [ 1685, 16, 1815, 68 ],
+        "tuneCost01Rect": [ 1300, 910, 1390, 975 ],
+        "tuneCost10Rect": [ 1620, 915, 1710, 965 ],
         "slotPoints": [
           [ 1398, 363 ],
           [ 1315, 524 ],
@@ -393,6 +396,23 @@
           "cancelButtonRect": [ 745, 725, 910, 790 ]
         }
       },
+      "upgrade": {
+        "enhanceButtonRect": [ 1625, 995, 1853, 1060 ],
+        "menuTitleRect": [ 235, 190, 1100, 255 ],
+        "closeButtonRect": [ 1616, 181, 1703, 238 ],
+        "levelRect": [ 955, 540, 1040, 584 ],
+        "xpRect": [ 1100, 540, 1445, 584 ],
+        "previewLevelRect": [ 1490, 540, 1635, 584 ],
+        "statusRect": [ 900, 782, 1645, 838 ],
+        "addButtonRect": [ 1176, 840, 1392, 890 ],
+        "upgradeButtonRect": [ 1420, 840, 1638, 890 ],
+        "materialRects": [
+          [ 1110, 730, 1210, 770 ],
+          [ 1250, 730, 1345, 770 ],
+          [ 1370, 730, 1480, 770 ]
+        ],
+        "creditsRect": [ 1020, 850, 1260, 900 ]
+      },
       "rowAnchor": {
         "mode": "levelPill",
         "anchorKey": "level",
@@ -445,6 +465,28 @@
           "selectedColor": [ 255, 0, 139, 255 ],
           "partitionPoints": []
         }
+      }
+    },
+    {
+      "name": "dismantle-en-1920x1080",
+      "standardScreen": [ 1920, 1080 ],
+      "dismantle": {
+        "warehouseDismantleButtonRect": [ 190, 890, 540, 980 ],
+        "creationDismantleButtonRect": [ 40, 985, 230, 1065 ],
+        "titleRect": [ 150, 20, 700, 90 ],
+        "quickSelectButtonRect": [ 130, 995, 410, 1070 ],
+        "dismantleButtonRect": [ 1570, 865, 1890, 955 ],
+        "quickSelectTitleRect": [ 560, 270, 920, 360 ],
+        "selectAllDiscardedButtonRect": [ 660, 455, 920, 512 ],
+        "conditionCountRect": [ 610, 675, 1310, 745 ],
+        "quickSelectConfirmButtonRect": [ 960, 740, 1280, 830 ],
+        "quickSelectCloseRect": [ 1250, 265, 1360, 360 ],
+        "selectedBlueThreshold": 0.30,
+        "confirmPromptLine1Rect": [ 470, 470, 1460, 545 ],
+        "confirmPromptLine2Rect": [ 800, 520, 1120, 585 ],
+        "promptConfirmButtonRect": [ 940, 590, 1270, 700 ],
+        "obtainedTitleRect": [ 850, 380, 1080, 505 ],
+        "obtainedConfirmButtonRect": [ 785, 675, 1125, 785 ]
       }
     },
     {

@@ -142,6 +142,37 @@ public sealed class JobEngine : IDisposable
         }
     }
 
+    public JobAcceptResult AcceptDismantleDiscarded(DismantleDiscardedRequest? request)
+    {
+        lock (_gate)
+        {
+            var gate = CheckCanAccept();
+            if (gate is not null)
+            {
+                return gate;
+            }
+
+            var errors = JobValidation.ValidateDismantleDiscarded(request);
+            if (errors.Count > 0)
+            {
+                return new JobAcceptResult(false, null, 400, string.Join("; ", errors));
+            }
+
+            var id = (request?.Id ?? string.Empty).Trim();
+            if (id.Length == 0)
+            {
+                id = "dismantle-discarded";
+            }
+
+            var disc = new DiscDto { Id = id };
+            var instructions = new List<JobInstruction>
+            {
+                new(id, JobAction.DismantleDiscarded, disc, string.Empty),
+            };
+            return AcceptUnderLock("dismantle-discarded", instructions);
+        }
+    }
+
     public JobAcceptResult AcceptEquip(EquipRequest? request)
     {
         lock (_gate)
@@ -213,6 +244,43 @@ public sealed class JobEngine : IDisposable
             }
 
             return AcceptUnderLock("tune", instructions);
+        }
+    }
+
+    public JobAcceptResult AcceptUpgrade(UpgradeRequest? request)
+    {
+        lock (_gate)
+        {
+            var gate = CheckCanAccept();
+            if (gate is not null)
+            {
+                return gate;
+            }
+
+            var errors = JobValidation.ValidateUpgrade(request, _catalogs);
+            if (errors.Count > 0)
+            {
+                return new JobAcceptResult(false, null, 400, string.Join("; ", errors));
+            }
+
+            var instructions = new List<JobInstruction>();
+            foreach (var entry in request!.Upgrade!)
+            {
+                var location = (entry.Location ?? string.Empty).Trim();
+                if (location.Length == 0)
+                {
+                    location = (entry.Disc!.Location ?? string.Empty).Trim();
+                }
+
+                instructions.Add(new JobInstruction(
+                    entry.Disc!.Id!,
+                    JobAction.Upgrade,
+                    entry.Disc,
+                    location,
+                    UpgradeTargetLevel: entry.TargetLevel ?? 0));
+            }
+
+            return AcceptUnderLock("upgrade", instructions);
         }
     }
 

@@ -31,6 +31,8 @@ public enum JobAction
     Unmark,
     Equip,
     Tune,
+    Upgrade,
+    DismantleDiscarded,
 }
 
 /// <summary>One validated instruction executed by the job engine.</summary>
@@ -40,7 +42,8 @@ public sealed record JobInstruction(
     DiscDto Disc,
     string TargetLocation,
     int TuneCount = 1,
-    string TuneAfter = "return");
+    string TuneAfter = "return",
+    int UpgradeTargetLevel = 0);
 
 public enum InstructionOutcome
 {
@@ -151,6 +154,38 @@ public sealed class HealthResponse
     public bool Enabled { get; set; }
     public bool Busy { get; set; }
     public bool GameAlive { get; set; }
+
+    /// <summary>Readiness of each manager action (layout profile, OCR model and game window).</summary>
+    public HealthCapabilities Capabilities { get; set; } = new();
+}
+
+/// <summary>Health of one manager action: supported in this build and ready to run right now.</summary>
+public sealed class ActionCapabilityHealth
+{
+    /// <summary>True when this manager build implements the action.</summary>
+    public bool Supported { get; set; }
+
+    /// <summary>True when the action can run now: profile layout, OCR model and game window are ready.</summary>
+    public bool Ready { get; set; }
+
+    /// <summary>Why the action is not ready (null or absent when it is ready).</summary>
+    public string? Reason { get; set; }
+}
+
+public sealed class HealthCapabilities
+{
+    /// <summary>True when the manager server runs jobs in dry-run mode (no game-changing input).</summary>
+    public bool DryRun { get; set; }
+
+    /// <summary>True when the OCR model and dictionary passed the preflight check.</summary>
+    public bool OcrReady { get; set; }
+
+    public ActionCapabilityHealth Lock { get; set; } = new();
+    public ActionCapabilityHealth Dismantle { get; set; } = new();
+    public ActionCapabilityHealth Equip { get; set; } = new();
+    public ActionCapabilityHealth Tune { get; set; } = new();
+    public ActionCapabilityHealth Upgrade { get; set; } = new();
+    public ActionCapabilityHealth DismantleDiscarded { get; set; } = new();
 }
 
 public static class JobLimits

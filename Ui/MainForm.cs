@@ -109,6 +109,20 @@ public sealed class MainForm : Form
     private readonly CheckBox _tuneTestDryRunCheck = new();
     private readonly Button _tuneTestButton = new();
     private readonly Label _tuneTestStatusLabel = new();
+    private readonly TextBox _upgradeTestAgentBox = new();
+    private readonly NumericUpDown _upgradeTestSlotSpin = new();
+    private readonly TextBox _upgradeTestSetBox = new();
+    private readonly TextBox _upgradeTestRarityBox = new();
+    private readonly TextBox _upgradeTestLevelBox = new();
+    private readonly TextBox _upgradeTestMainStatBox = new();
+    private readonly TextBox _upgradeTestSubstatsBox = new();
+    private readonly TextBox _upgradeTestTargetBox = new();
+    private readonly CheckBox _upgradeTestDryRunCheck = new();
+    private readonly Button _upgradeTestButton = new();
+    private readonly Label _upgradeTestStatusLabel = new();
+    private readonly CheckBox _dismantleTestDryRunCheck = new();
+    private readonly Button _dismantleTestButton = new();
+    private readonly Label _dismantleTestStatusLabel = new();
     private readonly TextBox _originsBox = new();
     private readonly ComboBox _testEndpointCombo = new();
     private readonly Button _testLoadExampleButton = new();
@@ -127,6 +141,9 @@ public sealed class MainForm : Form
     private readonly EquipmentActionExecutor _equipmentExecutor;
     private readonly GameTuneActionSource _tuneSource;
     private readonly DriveDiscTuneExecutor _tuneExecutor;
+    private readonly DiscUpgradeExecutor _upgradeExecutor;
+    private readonly DiscDismantleExecutor _dismantleExecutor;
+    private readonly GameDismantleActionSource _dismantleSource;
     private readonly GameEquipmentActionSource _equipmentSource;
     private readonly ManagerInstructionExecutor _instructionExecutor;
     private readonly ManagerServer _managerServer;
@@ -144,6 +161,8 @@ public sealed class MainForm : Form
     private bool _verifyScanRunning;
     private bool _filterTestRunning;
     private bool _tuneTestRunning;
+    private bool _upgradeTestRunning;
+    private bool _dismantleTestRunning;
     private readonly ZodFeedClient _zodFeed = new();
 
     private CancellationTokenSource? _testCts;
@@ -184,7 +203,17 @@ public sealed class MainForm : Form
         {
             Log = AppendManagerLog,
         };
-        _instructionExecutor = new ManagerInstructionExecutor(_actionExecutor, _equipmentExecutor, _tuneExecutor);
+        _upgradeExecutor = new DiscUpgradeExecutor(_equipmentSource)
+        {
+            UseInGameFilters = _managerSettings.UseInGameFilters,
+            Log = AppendManagerLog,
+        };
+        _dismantleSource = new GameDismantleActionSource(scanOptions, _catalogs, AppendManagerLog, _waitTelemetry);
+        _dismantleExecutor = new DiscDismantleExecutor(_dismantleSource)
+        {
+            Log = AppendManagerLog,
+        };
+        _instructionExecutor = new ManagerInstructionExecutor(_actionExecutor, _equipmentExecutor, _tuneExecutor, _upgradeExecutor, _dismantleExecutor);
         _jobEngine = new JobEngine(_instructionExecutor, _catalogs, _managerSettings);
         _managerServer = new ManagerServer(_jobEngine, _managerSettings, IsGameProcessRunning);
         _jobEngine.Log += AppendManagerLog;
@@ -2187,11 +2216,13 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 6,
+            RowCount = 8,
             Padding = new Padding(8),
             BackColor = SystemColors.Control
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -2201,9 +2232,11 @@ public sealed class MainForm : Form
         root.Controls.Add(BuildServerGroup(), 0, 0);
         root.Controls.Add(BuildFilterTestGroup(), 0, 1);
         root.Controls.Add(BuildTuneTestGroup(), 0, 2);
-        root.Controls.Add(BuildOriginsGroup(), 0, 3);
-        root.Controls.Add(BuildTestPanelGroup(), 0, 4);
-        root.Controls.Add(BuildManagerLogGroup(), 0, 5);
+        root.Controls.Add(BuildUpgradeTestGroup(), 0, 3);
+        root.Controls.Add(BuildDismantleTestGroup(), 0, 4);
+        root.Controls.Add(BuildOriginsGroup(), 0, 5);
+        root.Controls.Add(BuildTestPanelGroup(), 0, 6);
+        root.Controls.Add(BuildManagerLogGroup(), 0, 7);
         return root;
     }
 
@@ -2623,6 +2656,394 @@ public sealed class MainForm : Form
         }
     }
 
+    private Control BuildUpgradeTestGroup()
+    {
+        var group = new GroupBox
+        {
+            Text = "Drive Disc upgrade (Enhance) test",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(8)
+        };
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = 2
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var row = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            WrapContents = true,
+            Margin = new Padding(0)
+        };
+
+        row.Controls.Add(MakeLabel("Agent:"));
+        _upgradeTestAgentBox.Text = "ZhuYuan";
+        _upgradeTestAgentBox.Width = 90;
+        _upgradeTestAgentBox.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_upgradeTestAgentBox);
+
+        row.Controls.Add(MakeLabel("Slot:"));
+        _upgradeTestSlotSpin.Minimum = 1;
+        _upgradeTestSlotSpin.Maximum = 6;
+        _upgradeTestSlotSpin.Value = 4;
+        _upgradeTestSlotSpin.Width = 45;
+        _upgradeTestSlotSpin.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_upgradeTestSlotSpin);
+
+        row.Controls.Add(MakeLabel("Set:"));
+        _upgradeTestSetBox.Text = "WoodpeckerElectro";
+        _upgradeTestSetBox.Width = 140;
+        _upgradeTestSetBox.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_upgradeTestSetBox);
+
+        row.Controls.Add(MakeLabel("Rarity:"));
+        _upgradeTestRarityBox.Text = "S";
+        _upgradeTestRarityBox.Width = 30;
+        _upgradeTestRarityBox.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_upgradeTestRarityBox);
+
+        row.Controls.Add(MakeLabel("Level:"));
+        _upgradeTestLevelBox.Text = "3";
+        _upgradeTestLevelBox.Width = 35;
+        _upgradeTestLevelBox.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_upgradeTestLevelBox);
+
+        row.Controls.Add(MakeLabel("Main stat:"));
+        _upgradeTestMainStatBox.Text = "crit_";
+        _upgradeTestMainStatBox.Width = 70;
+        _upgradeTestMainStatBox.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_upgradeTestMainStatBox);
+
+        row.Controls.Add(MakeLabel("Substats:"));
+        _upgradeTestSubstatsBox.PlaceholderText = "key:upgrades, … (optional)";
+        _upgradeTestSubstatsBox.Width = 150;
+        _upgradeTestSubstatsBox.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_upgradeTestSubstatsBox);
+
+        row.Controls.Add(MakeLabel("Target:"));
+        _upgradeTestTargetBox.Text = "15";
+        _upgradeTestTargetBox.PlaceholderText = "empty = max";
+        _upgradeTestTargetBox.Width = 60;
+        _upgradeTestTargetBox.Margin = new Padding(1, 3, 8, 3);
+        row.Controls.Add(_upgradeTestTargetBox);
+
+        _upgradeTestDryRunCheck.Text = "Dry run (verify only, no game input beyond navigation)";
+        _upgradeTestDryRunCheck.AutoSize = true;
+        _upgradeTestDryRunCheck.Margin = new Padding(3, 6, 8, 3);
+        row.Controls.Add(_upgradeTestDryRunCheck);
+
+        _upgradeTestButton.Text = "Test upgrade";
+        _upgradeTestButton.AutoSize = true;
+        _upgradeTestButton.Padding = new Padding(6, 2, 6, 2);
+        _upgradeTestButton.Margin = new Padding(3, 1, 8, 1);
+        _upgradeTestButton.Click += (_, _) => _ = RunUpgradeTestAsync();
+        row.Controls.Add(_upgradeTestButton);
+
+        _upgradeTestStatusLabel.AutoSize = true;
+        _upgradeTestStatusLabel.ForeColor = Color.DimGray;
+        _upgradeTestStatusLabel.Margin = new Padding(3, 6, 3, 3);
+        _upgradeTestStatusLabel.Text = "Enter the disc to upgrade and run the test.";
+        row.Controls.Add(_upgradeTestStatusLabel);
+        layout.Controls.Add(row, 0, 0);
+
+        var hint = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.DimGray,
+            Margin = new Padding(3, 4, 3, 0),
+            Text = "Live test opens the agent's Equipment slot list, selects the matching disc (equipped or not), clicks Enhance and " +
+                "presses \"Add until next stage\" and Upgrade until the target level is reached (stage levels 3, " +
+                "6, 9, 12, 15). This uses EXP materials and Credits. The target level is a stage level; leave it " +
+                "empty for the rarity maximum (S 15, A 12, B 9). A level-cap disc reports Already correct. Dry run " +
+                "finds the disc and checks the flow without clicking Enhance or the menu buttons. The disc is found by " +
+                "Agent, Slot, Set, Rarity and Main stat, plus Substats when given (key:upgrades, comma separated); " +
+                "the Level box only needs a valid value and is not used to find the disc."
+        };
+        layout.Controls.Add(hint, 0, 1);
+
+        group.Controls.Add(layout);
+        return group;
+    }
+
+    private static List<DiscSubstatDto> ParseUpgradeTestSubstats(string text)
+    {
+        var list = new List<DiscSubstatDto>();
+        foreach (var part in text.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var pieces = part.Split(':', StringSplitOptions.TrimEntries);
+            var key = pieces[0];
+            if (key.Length == 0)
+            {
+                continue;
+            }
+
+            int? upgrades = pieces.Length > 1 && int.TryParse(pieces[1], out var parsed) ? parsed : null;
+            list.Add(new DiscSubstatDto { Key = key, Upgrades = upgrades });
+        }
+
+        return list;
+    }
+
+    private async Task RunUpgradeTestAsync()
+    {
+        if (_upgradeTestRunning || _tuneTestRunning || _filterTestRunning || _verifyScanRunning || _jobEngine.IsBusy)
+        {
+            return;
+        }
+
+        var agentKey = _upgradeTestAgentBox.Text.Trim();
+        var setKey = _upgradeTestSetBox.Text.Trim();
+        var rarity = _upgradeTestRarityBox.Text.Trim().ToUpperInvariant();
+        if (!int.TryParse(_upgradeTestLevelBox.Text.Trim(), out var level) || level < 0)
+        {
+            _upgradeTestStatusLabel.ForeColor = Color.Firebrick;
+            _upgradeTestStatusLabel.Text = "Invalid input: level must be a number";
+            return;
+        }
+
+        var targetText = _upgradeTestTargetBox.Text.Trim();
+        int? targetLevel = null;
+        if (targetText.Length > 0)
+        {
+            if (!int.TryParse(targetText, out var parsedTarget) || parsedTarget <= 0)
+            {
+                _upgradeTestStatusLabel.ForeColor = Color.Firebrick;
+                _upgradeTestStatusLabel.Text = "Invalid input: target must be a stage level (3, 6, 9, 12, 15)";
+                return;
+            }
+
+            targetLevel = parsedTarget;
+        }
+
+        var slotNumber = (int)_upgradeTestSlotSpin.Value;
+        var mainStat = _upgradeTestMainStatBox.Text.Trim();
+        var substats = ParseUpgradeTestSubstats(_upgradeTestSubstatsBox.Text);
+        var dryRun = _upgradeTestDryRunCheck.Checked;
+        var disc = new DiscDto
+        {
+            Id = "gui-upgrade-test",
+            SetKey = setKey,
+            SlotKey = slotNumber.ToString(),
+            Rarity = rarity,
+            Level = level,
+            MainStatKey = mainStat,
+            Substats = substats,
+            Location = agentKey,
+        };
+        var request = new UpgradeRequest
+        {
+            Upgrade = new()
+            {
+                new UpgradeInstruction { Disc = disc, Location = agentKey, TargetLevel = targetLevel },
+            },
+        };
+        var errors = JobValidation.ValidateUpgrade(request, _catalogs);
+        if (errors.Count > 0)
+        {
+            _upgradeTestStatusLabel.ForeColor = Color.Firebrick;
+            _upgradeTestStatusLabel.Text = "Invalid input: " + errors[0];
+            AppendManagerLog($"Upgrade test: invalid input: {string.Join("; ", errors)}");
+            return;
+        }
+
+        var instruction = new JobInstruction(
+            "gui-upgrade-test",
+            JobAction.Upgrade,
+            disc,
+            agentKey,
+            UpgradeTargetLevel: targetLevel ?? 0);
+        var substatText = string.Join(",", substats.Select(s => s.Upgrades is { } u ? $"{s.Key}+{u}" : s.Key));
+        var description = $"agent={agentKey} slot={slotNumber} set={setKey} rarity={rarity} level={level} mainStat={mainStat} substats=[{substatText}] target={(targetLevel?.ToString() ?? "max")}";
+        if (!dryRun)
+        {
+            var preflight = OcrModelPreflight.Check(loadSession: false);
+            if (!preflight.Ok)
+            {
+                _upgradeTestStatusLabel.ForeColor = Color.Firebrick;
+                _upgradeTestStatusLabel.Text = "OCR model is not ready.";
+                AppendManagerLog($"Upgrade test: OCR model not ready: {preflight.Summary} {preflight.Detail}".Trim());
+                return;
+            }
+        }
+
+        _upgradeTestRunning = true;
+        _upgradeTestStatusLabel.ForeColor = Color.DimGray;
+        _upgradeTestStatusLabel.Text = dryRun ? "Dry run: finding the disc…" : "Upgrade test running…";
+        RefreshManagerStatus();
+        try
+        {
+            var result = await Task.Run(() => _upgradeExecutor.ExecuteAsync(
+                    instruction,
+                    new InstructionExecutionContext("gui-upgrade-test", 0, 1, dryRun),
+                    CancellationToken.None))
+                .ConfigureAwait(true);
+            var ok = result.Outcome is InstructionOutcome.Success or InstructionOutcome.AlreadyCorrect;
+            _upgradeTestStatusLabel.ForeColor = ok ? Color.FromArgb(0, 110, 60) : Color.Firebrick;
+            _upgradeTestStatusLabel.Text = ok
+                ? (result.Outcome == InstructionOutcome.AlreadyCorrect ? "Already correct." : "Passed.")
+                : "Failed: " + result.Message;
+            AppendManagerLog($"Upgrade test {(dryRun ? "dry run " : string.Empty)}finished: {description} outcome={result.Outcome.ToString().ToLowerInvariant()} message={result.Message ?? string.Empty}");
+            AppendTestResponse(
+                "type=upgrade-test\n" +
+                $"outcome={result.Outcome.ToString().ToLowerInvariant()}\n" +
+                $"message={result.Message ?? string.Empty}\n" +
+                $"ok={ok.ToString().ToLowerInvariant()}\n");
+        }
+        catch (Exception ex)
+        {
+            _upgradeTestStatusLabel.ForeColor = Color.Firebrick;
+            _upgradeTestStatusLabel.Text = "Failed: " + ex.Message;
+            AppendManagerLog($"Upgrade test failed: {ex.GetType().Name}: {ex.Message}");
+            AppendTestResponse($"Upgrade test failed: {ex.Message}\n");
+        }
+        finally
+        {
+            _upgradeTestRunning = false;
+            RefreshManagerStatus();
+        }
+    }
+
+    private Control BuildDismantleTestGroup()
+    {
+        var group = new GroupBox
+        {
+            Text = "Drive Disc dismantle (discarded discs) test",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(8)
+        };
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = 2
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var row = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            WrapContents = true,
+            Margin = new Padding(0)
+        };
+
+        _dismantleTestDryRunCheck.Text = "Dry run (print plan only, no game input)";
+        _dismantleTestDryRunCheck.AutoSize = true;
+        _dismantleTestDryRunCheck.Margin = new Padding(3, 6, 8, 3);
+        row.Controls.Add(_dismantleTestDryRunCheck);
+
+        _dismantleTestButton.Text = "Test dismantle";
+        _dismantleTestButton.AutoSize = true;
+        _dismantleTestButton.Padding = new Padding(6, 2, 6, 2);
+        _dismantleTestButton.Margin = new Padding(3, 1, 8, 1);
+        _dismantleTestButton.Click += (_, _) => _ = RunDismantleTestAsync();
+        row.Controls.Add(_dismantleTestButton);
+
+        _dismantleTestStatusLabel.AutoSize = true;
+        _dismantleTestStatusLabel.ForeColor = Color.DimGray;
+        _dismantleTestStatusLabel.Margin = new Padding(3, 6, 3, 3);
+        _dismantleTestStatusLabel.Text = "Run the test to dismantle all discarded discs.";
+        row.Controls.Add(_dismantleTestStatusLabel);
+        layout.Controls.Add(row, 0, 0);
+
+        var hint = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.DimGray,
+            Margin = new Padding(3, 4, 3, 0),
+            Text = "Live test opens the Dismantle Drive Discs screen from the Dismantle button in Drive Disc Storage (warehouse) " +
+                "or in the Drive Disc creation menu, clicks Quick Select, Select all discarded and Confirm, clicks Dismantle, " +
+                "confirms the S-Rank prompt and the Obtained screen, and verifies that 0 discs are selected afterwards. " +
+                "This removes every Drive Disc that is marked as discarded (destroyed discs cannot be restored). Dry run prints " +
+                "the plan only and sends no game input. The game must be at 1920x1080 English."
+        };
+        layout.Controls.Add(hint, 0, 1);
+
+        group.Controls.Add(layout);
+        return group;
+    }
+
+    private async Task RunDismantleTestAsync()
+    {
+        if (_dismantleTestRunning || _upgradeTestRunning || _tuneTestRunning || _filterTestRunning || _verifyScanRunning || _jobEngine.IsBusy)
+        {
+            return;
+        }
+
+        var dryRun = _dismantleTestDryRunCheck.Checked;
+        if (!dryRun)
+        {
+            var preflight = OcrModelPreflight.Check(loadSession: false);
+            if (!preflight.Ok)
+            {
+                _dismantleTestStatusLabel.ForeColor = Color.Firebrick;
+                _dismantleTestStatusLabel.Text = "OCR model is not ready.";
+                AppendManagerLog($"Dismantle test: OCR model not ready: {preflight.Summary} {preflight.Detail}".Trim());
+                return;
+            }
+        }
+
+        _dismantleTestRunning = true;
+        _dismantleTestStatusLabel.ForeColor = Color.DimGray;
+        _dismantleTestStatusLabel.Text = dryRun ? "Dry run: printing plan…" : "Dismantle test running…";
+        RefreshManagerStatus();
+        try
+        {
+            var instruction = new JobInstruction(
+                "gui-dismantle-test",
+                JobAction.DismantleDiscarded,
+                new DiscDto { Id = "gui-dismantle-test" },
+                string.Empty);
+            var result = await Task.Run(() => _dismantleExecutor.ExecuteAsync(
+                    instruction,
+                    new InstructionExecutionContext("gui-dismantle-test", 0, 1, dryRun),
+                    CancellationToken.None))
+                .ConfigureAwait(true);
+            var ok = result.Outcome is InstructionOutcome.Success or InstructionOutcome.AlreadyCorrect;
+            _dismantleTestStatusLabel.ForeColor = ok ? Color.FromArgb(0, 110, 60) : Color.Firebrick;
+            _dismantleTestStatusLabel.Text = dryRun
+                ? "Dry run: plan printed (no game input)."
+                : ok
+                    ? (result.Outcome == InstructionOutcome.AlreadyCorrect ? "Already correct." : "Passed.")
+                    : "Failed: " + result.Message;
+            AppendManagerLog($"Dismantle test {(dryRun ? "dry run " : string.Empty)}finished: outcome={result.Outcome.ToString().ToLowerInvariant()} message={result.Message ?? string.Empty}");
+            AppendTestResponse(
+                "type=dismantle-test\n" +
+                $"dryRun={dryRun.ToString().ToLowerInvariant()}\n" +
+                $"outcome={result.Outcome.ToString().ToLowerInvariant()}\n" +
+                $"message={result.Message ?? string.Empty}\n" +
+                $"ok={ok.ToString().ToLowerInvariant()}\n");
+        }
+        catch (Exception ex)
+        {
+            _dismantleTestStatusLabel.ForeColor = Color.Firebrick;
+            _dismantleTestStatusLabel.Text = "Failed: " + ex.Message;
+            AppendManagerLog($"Dismantle test failed: {ex.GetType().Name}: {ex.Message}");
+            AppendTestResponse($"Dismantle test failed: {ex.Message}\n");
+        }
+        finally
+        {
+            _dismantleTestRunning = false;
+            RefreshManagerStatus();
+        }
+    }
+
     private void UpdateFilterTestInputs()
     {
         if (_filterPartitionsBox.IsDisposed || _filterContextCombo.SelectedIndex < 0)
@@ -2802,7 +3223,7 @@ public sealed class MainForm : Form
             _serverFiltersCheck.Checked = _managerSettings.UseInGameFilters;
             _originsBox.Text = string.Join(Environment.NewLine, _managerSettings.AllowedOrigins);
             _testEndpointCombo.Items.Clear();
-            _testEndpointCombo.Items.AddRange(["POST /lock", "POST /dismantle", "POST /equip", "POST /tune"]);
+            _testEndpointCombo.Items.AddRange(["POST /lock", "POST /dismantle", "POST /equip", "POST /tune", "POST /upgrade", "POST /dismantle-discarded"]);
             _testEndpointCombo.SelectedIndex = 0;
             LoadTestExample();
         }
@@ -2831,6 +3252,7 @@ public sealed class MainForm : Form
         _managerSettings.UseInGameFilters = _serverFiltersCheck.Checked;
         _actionExecutor.UseInGameFilters = _managerSettings.UseInGameFilters;
         _equipmentExecutor.UseInGameFilters = _managerSettings.UseInGameFilters;
+        _upgradeExecutor.UseInGameFilters = _managerSettings.UseInGameFilters;
 
         var origins = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2939,6 +3361,8 @@ public sealed class MainForm : Form
         _tuneTestCountCombo.Enabled = !_tuneTestRunning && _tuneTestMainStatBox.Text.Trim().Length == 0;
         _tuneTestAfterCombo.Enabled = !_tuneTestRunning;
         _tuneTestDryRunCheck.Enabled = !_tuneTestRunning;
+        _dismantleTestButton.Enabled = !_dismantleTestRunning && !_upgradeTestRunning && !_tuneTestRunning && !_filterTestRunning && !_verifyScanRunning && !_jobEngine.IsBusy;
+        _dismantleTestDryRunCheck.Enabled = !_dismantleTestRunning;
     }
 
     private async Task RunFilterTestAsync()
@@ -3206,6 +3630,36 @@ public sealed class MainForm : Form
                   ]
                 }
                 """,
+            4 => """
+                {
+                  "upgrade": [
+                    {
+                      "disc": {
+                        "id": "demo-1",
+                        "setKey": "WoodpeckerElectro",
+                        "slotKey": "4",
+                        "rarity": "S",
+                        "level": 3,
+                        "mainStatKey": "crit_",
+                        "substats": [
+                          { "key": "crit_dmg_", "upgrades": 2 },
+                          { "key": "atk_", "upgrades": 2 },
+                          { "key": "def", "upgrades": 1 },
+                          { "key": "hp", "upgrades": 1 }
+                        ],
+                        "location": "ZhuYuan"
+                      },
+                      "location": "ZhuYuan",
+                      "targetLevel": 15
+                    }
+                  ]
+                }
+                """,
+            5 => """
+                {
+                  "id": "demo-1"
+                }
+                """,
             _ => """
                 {
                   "lock": [
@@ -3256,6 +3710,8 @@ public sealed class MainForm : Form
             1 => "/dismantle",
             2 => "/equip",
             3 => "/tune",
+            4 => "/upgrade",
+            5 => "/dismantle-discarded",
             _ => "/lock",
         };
 
@@ -3561,6 +4017,9 @@ public sealed class MainForm : Form
         _equipmentSource.Dispose();
         _tuneExecutor.Dispose();
         _tuneSource.Dispose();
+        _upgradeExecutor.Dispose();
+        _dismantleExecutor.Dispose();
+        _dismantleSource.Dispose();
         _serverHttp.Dispose();
         _managerTimer.Dispose();
 

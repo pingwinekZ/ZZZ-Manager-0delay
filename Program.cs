@@ -101,6 +101,8 @@ internal static class Program
                 "--equip-recognize" => RunEquipRecognize(args),
                 "--equip-execute" => RunEquipExecute(args),
                 "--tune" => RunTune(args),
+                "--upgrade" => RunUpgrade(args),
+                "--dismantle-discarded" => RunDismantleDiscarded(args),
                 "--filter-test" => RunFilterTest(args),
                 "--scan-verify" => RunScanVerify(args),
                 _ => UnknownCommand(args[0])
@@ -151,6 +153,18 @@ internal static class Program
                                     Create one Drive Disc in Drive Disc Customization: select the set, partition,
                                     main stat and sub-stats, press Tune x01/x10, skip the animation, verify the
                                     Tuning Results screen and press Return or Tune Again.
+              ZZZManager.exe --upgrade --agent <key> --set <key> --slot <1-6> --rarity <S|A|B> --level <n> --mainstat <key>
+                              [--substats key:upgrades,key:upgrades] [--targetlevel <3|6|9|12|15>]
+                              [--process <name>] [--dry-run] [--filter]
+                                    Execute one /upgrade instruction: open the agent's equipment slot list, select the
+                                    matching disc (equipped or not), click Enhance, press "Add until next stage" and
+                                    Upgrade until the target level (default: rarity max) is reached, then close the menu.
+                                    --substats is optional (set, slot, rarity and main stat are always matched).
+              ZZZManager.exe --dismantle-discarded [--process <name>] [--dry-run]
+                                    Dismantle all Drive Discs marked as discarded: open the Dismantle Drive Discs screen (from
+                                    Drive Disc Storage or the Drive Disc creation menu), click Quick Select -> Select all
+                                    discarded -> Confirm -> Dismantle, confirm the S-Rank prompt and the Obtained screen, and
+                                    verify that 0 discs are selected afterwards. This destroys the marked discs.
               ZZZManager.exe --filter-test [--context warehouse|agent] [--sets <key,key> | --all-sets] [--partitions <n,n>]
                               [--profile <name>] [--process <name>] [--backend gdi|dxgi|wgc] [--no-front] [--dry-run]
                                     Exercise the in-game Drive Disc filter: apply the given sets/partitions, verify,
@@ -762,6 +776,116 @@ internal static class Program
         return ok ? 0 : 1;
     }
 
+    private static int RunUpgrade(string[] args)
+    {
+        var log = new Action<string>(message => Console.WriteLine($"log={message}"));
+        var agentKey = (ReadOption(args, "--agent") ?? string.Empty).Trim();
+        if (agentKey.Length == 0)
+        {
+            Console.Error.WriteLine("error=--agent <key> is required");
+            return 2;
+        }
+
+        var setKey = (ReadOption(args, "--set") ?? string.Empty).Trim();
+        if (setKey.Length == 0)
+        {
+            Console.Error.WriteLine("error=--set <key> is required");
+            return 2;
+        }
+
+        if (!int.TryParse(ReadOption(args, "--slot"), out var slotNumber) || slotNumber < 1 || slotNumber > 6)
+        {
+            Console.Error.WriteLine("error=--slot <1-6> is required");
+            return 2;
+        }
+
+        var rarity = (ReadOption(args, "--rarity") ?? "S").Trim();
+        if (!int.TryParse(ReadOption(args, "--level"), out var level))
+        {
+            Console.Error.WriteLine("error=--level <n> is required");
+            return 2;
+        }
+
+        var mainStatKey = (ReadOption(args, "--mainstat") ?? string.Empty).Trim();
+        if (mainStatKey.Length == 0)
+        {
+            Console.Error.WriteLine("error=--mainstat <key> is required");
+            return 2;
+        }
+
+        var targetLevel = 0;
+        var targetText = ReadOption(args, "--targetlevel");
+        if (targetText is not null && (!int.TryParse(targetText, out targetLevel) || targetLevel <= 0))
+        {
+            Console.Error.WriteLine("error=--targetlevel must be 3, 6, 9, 12 or 15");
+            return 2;
+        }
+
+        var disc = new DiscDto
+        {
+            Id = "cli-upgrade",
+            SetKey = setKey,
+            SlotKey = slotNumber.ToString(),
+            Rarity = rarity,
+            Level = level,
+            MainStatKey = mainStatKey,
+            Substats = ParseSubstats(ReadOption(args, "--substats")),
+            Location = agentKey,
+        };
+        var catalogs = GameCatalogs.LoadDefault();
+        var request = new UpgradeRequest
+        {
+            Upgrade = new()
+            {
+                new UpgradeInstruction
+                {
+                    Disc = disc,
+                    Location = agentKey,
+                    TargetLevel = targetLevel == 0 ? null : targetLevel,
+                },
+            },
+        };
+        var errors = JobValidation.ValidateUpgrade(request, catalogs);
+        if (errors.Count > 0)
+        {
+            Console.Error.WriteLine($"error={string.Join("; ", errors)}");
+            return 2;
+        }
+
+        var dryRun = HasFlag(args, "--dry-run");
+        var useFilter = HasFlag(args, "--filter") && !dryRun;
+        var instruction = new JobInstruction(
+            "cli-upgrade",
+            JobAction.Upgrade,
+            disc,
+            agentKey,
+            UpgradeTargetLevel: targetLevel);
+        using var source = new GameEquipmentActionSource(
+            new ScanOptions { ProcessName = ReadOption(args, "--process") ?? "ZenlessZoneZero" },
+            catalogs,
+            log);
+        using var executor = new DiscUpgradeExecutor(source)
+        {
+            UseInGameFilters = useFilter,
+            Log = log,
+        };
+        var result = Task.Run(() => executor.ExecuteAsync(
+                instruction,
+                new InstructionExecutionContext("cli-upgrade", 0, 1, dryRun),
+                CancellationToken.None))
+            .GetAwaiter().GetResult();
+
+        var ok = result.Outcome is InstructionOutcome.Success or InstructionOutcome.AlreadyCorrect;
+        Console.WriteLine($"ok={(ok ? "true" : "false")}");
+        Console.WriteLine($"outcome={result.Outcome}");
+        if (result.Message is { } message)
+        {
+            Console.WriteLine($"message={message}");
+        }
+
+        return ok ? 0 : 1;
+    }
+
     private static List<DiscSubstatDto> ParseSubstats(string? text)
     {
         var list = new List<DiscSubstatDto>();
@@ -784,6 +908,38 @@ internal static class Program
         }
 
         return list;
+    }
+
+    private static int RunDismantleDiscarded(string[] args)
+    {
+        var log = new Action<string>(message => Console.WriteLine($"log={message}"));
+        var processName = ReadOption(args, "--process") ?? "ZenlessZoneZero";
+        var dryRun = HasFlag(args, "--dry-run");
+        var instruction = new JobInstruction(
+            "cli-dismantle-discarded",
+            JobAction.DismantleDiscarded,
+            new DiscDto { Id = "cli-dismantle-discarded" },
+            string.Empty);
+        using var source = new GameDismantleActionSource(
+            new ScanOptions { ProcessName = processName },
+            GameCatalogs.LoadDefault(),
+            log);
+        using var executor = new DiscDismantleExecutor(source) { Log = log };
+        var result = Task.Run(() => executor.ExecuteAsync(
+                instruction,
+                new InstructionExecutionContext("cli-dismantle-discarded", 0, 1, dryRun),
+                CancellationToken.None))
+            .GetAwaiter().GetResult();
+
+        var ok = result.Outcome is InstructionOutcome.Success or InstructionOutcome.AlreadyCorrect;
+        Console.WriteLine($"ok={(ok ? "true" : "false")}");
+        Console.WriteLine($"outcome={result.Outcome}");
+        if (result.Message is { } message)
+        {
+            Console.WriteLine($"message={message}");
+        }
+
+        return ok ? 0 : 1;
     }
 
     private static int RunFilterTest(string[] args)

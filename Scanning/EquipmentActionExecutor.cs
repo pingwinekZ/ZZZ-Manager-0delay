@@ -383,18 +383,27 @@ public sealed class EquipmentActionExecutor : IInstructionExecutor, IDisposable
     }
 }
 
-/// <summary>Routes Equip and Tune instructions to their executors and all other actions to the warehouse executor.</summary>
+/// <summary>Routes Equip, Tune, Upgrade and DismantleDiscarded instructions to their executors and all other actions to the warehouse executor.</summary>
 public sealed class ManagerInstructionExecutor : IInstructionExecutor, IJobCleanupExecutor
 {
     private readonly IInstructionExecutor _warehouse;
     private readonly IInstructionExecutor _equipment;
     private readonly IInstructionExecutor? _tune;
+    private readonly IInstructionExecutor? _upgrade;
+    private readonly IInstructionExecutor? _dismantle;
 
-    public ManagerInstructionExecutor(IInstructionExecutor warehouse, IInstructionExecutor equipment, IInstructionExecutor? tune = null)
+    public ManagerInstructionExecutor(
+        IInstructionExecutor warehouse,
+        IInstructionExecutor equipment,
+        IInstructionExecutor? tune = null,
+        IInstructionExecutor? upgrade = null,
+        IInstructionExecutor? dismantle = null)
     {
         _warehouse = warehouse;
         _equipment = equipment;
         _tune = tune;
+        _upgrade = upgrade;
+        _dismantle = dismantle;
     }
 
     public Task<InstructionExecutionResult> ExecuteAsync(
@@ -412,6 +421,20 @@ public sealed class ManagerInstructionExecutor : IInstructionExecutor, IJobClean
             return _tune is not null
                 ? _tune.ExecuteAsync(instruction, context, cancellationToken)
                 : Task.FromResult(InstructionExecutionResult.UiError("Tuning is not available in this executor setup; no game input was sent."));
+        }
+
+        if (instruction.Action == JobAction.Upgrade)
+        {
+            return _upgrade is not null
+                ? _upgrade.ExecuteAsync(instruction, context, cancellationToken)
+                : Task.FromResult(InstructionExecutionResult.UiError("Disc upgrading is not available in this executor setup; no game input was sent."));
+        }
+
+        if (instruction.Action == JobAction.DismantleDiscarded)
+        {
+            return _dismantle is not null
+                ? _dismantle.ExecuteAsync(instruction, context, cancellationToken)
+                : Task.FromResult(InstructionExecutionResult.UiError("Dismantling discarded discs is not available in this executor setup; no game input was sent."));
         }
 
         return _warehouse.ExecuteAsync(instruction, context, cancellationToken);
@@ -432,6 +455,16 @@ public sealed class ManagerInstructionExecutor : IInstructionExecutor, IJobClean
         if (_tune is IJobCleanupExecutor tuneCleanup)
         {
             await tuneCleanup.CleanupJobAsync(jobId).ConfigureAwait(false);
+        }
+
+        if (_upgrade is IJobCleanupExecutor upgradeCleanup)
+        {
+            await upgradeCleanup.CleanupJobAsync(jobId).ConfigureAwait(false);
+        }
+
+        if (_dismantle is IJobCleanupExecutor dismantleCleanup)
+        {
+            await dismantleCleanup.CleanupJobAsync(jobId).ConfigureAwait(false);
         }
     }
 }

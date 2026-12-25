@@ -53,6 +53,9 @@ public sealed class UserMainForm : Form
     private readonly GameEquipmentActionSource _equipmentSource;
     private readonly DriveDiscTuneExecutor _tuneExecutor;
     private readonly GameTuneActionSource _tuneSource;
+    private readonly DiscUpgradeExecutor _upgradeExecutor;
+    private readonly DiscDismantleExecutor _dismantleExecutor;
+    private readonly GameDismantleActionSource _dismantleSource;
     private readonly ManagerInstructionExecutor _instructionExecutor;
     private readonly ManagerServer _managerServer;
     private readonly WaitTelemetry _waitTelemetry = new();
@@ -108,7 +111,17 @@ public sealed class UserMainForm : Form
         {
             Log = AppendLog,
         };
-        _instructionExecutor = new ManagerInstructionExecutor(_actionExecutor, _equipmentExecutor, _tuneExecutor);
+        _upgradeExecutor = new DiscUpgradeExecutor(_equipmentSource)
+        {
+            UseInGameFilters = _managerSettings.UseInGameFilters,
+            Log = AppendLog,
+        };
+        _dismantleSource = new GameDismantleActionSource(scanOptions, _catalogs, AppendLog, _waitTelemetry);
+        _dismantleExecutor = new DiscDismantleExecutor(_dismantleSource)
+        {
+            Log = AppendLog,
+        };
+        _instructionExecutor = new ManagerInstructionExecutor(_actionExecutor, _equipmentExecutor, _tuneExecutor, _upgradeExecutor, _dismantleExecutor);
         _jobEngine = new JobEngine(_instructionExecutor, _catalogs, _managerSettings);
         _managerServer = new ManagerServer(_jobEngine, _managerSettings, IsGameProcessRunning);
         _jobEngine.Log += AppendLog;
@@ -846,6 +859,7 @@ public sealed class UserMainForm : Form
         _managerSettings.AutoUpdate = _autoUpdateCheck.Checked;
         _actionExecutor.UseInGameFilters = _managerSettings.UseInGameFilters;
         _equipmentExecutor.UseInGameFilters = _managerSettings.UseInGameFilters;
+        _upgradeExecutor.UseInGameFilters = _managerSettings.UseInGameFilters;
 
         var origins = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1415,6 +1429,9 @@ public sealed class UserMainForm : Form
         _equipmentSource.Dispose();
         _tuneExecutor.Dispose();
         _tuneSource.Dispose();
+        _upgradeExecutor.Dispose();
+        _dismantleExecutor.Dispose();
+        _dismantleSource.Dispose();
         _jobIndicator?.HideForJob();
         _jobIndicator?.Dispose();
         _jobIndicator = null;

@@ -94,6 +94,12 @@ public sealed class ScanProfile
     /// <summary>In-game Drive Disc Customization (tuning) screens: main, Track Settings dialog, stats selection and results.</summary>
     public TuneLayout? Tune { get; set; }
 
+    /// <summary>Agent equipment slot list Enhance button and the disc upgrade (Enhance) menu geometry.</summary>
+    public UpgradeLayout? Upgrade { get; set; }
+
+    /// <summary>Dismantle Drive Discs screens and the two entry buttons (warehouse and Drive Disc creation menu).</summary>
+    public DismantleLayout? Dismantle { get; set; }
+
     public PointF Point(string key)
     {
         var point = Points[key];
@@ -310,6 +316,15 @@ public sealed class TuneLayout
     public int[] TuneButton01 { get; set; } = [];
     public int[] TuneButton10 { get; set; } = [];
 
+    /// <summary>OCR rectangle of the rightmost top-bar balance (the tuning currency spent by Tune x01/x10).</summary>
+    public int[] CurrencyBalanceRect { get; set; } = [];
+
+    /// <summary>OCR rectangle of the cost number shown on the Tune x01 button.</summary>
+    public int[] TuneCost01Rect { get; set; } = [];
+
+    /// <summary>OCR rectangle of the cost number shown on the Tune x10 button.</summary>
+    public int[] TuneCost10Rect { get; set; } = [];
+
     /// <summary>Click points of partition slots 1..6 on the wheel.</summary>
     public List<int[]> SlotPoints { get; set; } = new();
 
@@ -401,6 +416,104 @@ public sealed class TuneResultsLayout
 
     /// <summary>Centered Return button rectangle when no Tune Again button is shown (random partition / Tune x10 result).</summary>
     public int[] ReturnCenteredButtonRect { get; set; } = [];
+}
+
+/// <summary>
+/// Agent Equipment slot list Enhance button and the disc upgrade (Enhance) menu in 1920x1080 client
+/// coordinates. All rectangles are standard-screen coordinates; button rectangles are clicked at
+/// their center and their labels are OCR'd before the click.
+/// </summary>
+public sealed class UpgradeLayout
+{
+    /// <summary>Bottom-right Enhance button on the agent slot list (next to Replace).</summary>
+    public int[] EnhanceButtonRect { get; set; } = [];
+
+    /// <summary>Menu title ("&lt;set&gt; [slot]"), e.g. "Swing Jazz [6]".</summary>
+    public int[] MenuTitleRect { get; set; } = [];
+
+    /// <summary>Top-right red X close button.</summary>
+    public int[] CloseButtonRect { get; set; } = [];
+
+    /// <summary>Left progress-bar cell: current disc level.</summary>
+    public int[] LevelRect { get; set; } = [];
+
+    /// <summary>Middle progress-bar cell: "selected XP / next XP" or "MAX".</summary>
+    public int[] XpRect { get; set; } = [];
+
+    /// <summary>Right progress-bar cell: disc level after applying the added materials.</summary>
+    public int[] PreviewLevelRect { get; set; } = [];
+
+    /// <summary>Hint/status line: "Hold to add materials continuously", "Randomly boost N stat(s)" or the upgrade-limit message.</summary>
+    public int[] StatusRect { get; set; } = [];
+
+    /// <summary>"Add until next stage" button.</summary>
+    public int[] AddButtonRect { get; set; } = [];
+
+    /// <summary>"Upgrade" button.</summary>
+    public int[] UpgradeButtonRect { get; set; } = [];
+
+    /// <summary>OCR rectangles of the EXP material counters (selected/owned), left to right.</summary>
+    public List<int[]> MaterialRects { get; set; } = new();
+
+    /// <summary>OCR rectangle of the Credits counter (owned/required).</summary>
+    public int[] CreditsRect { get; set; } = [];
+}
+
+/// <summary>
+/// Layout of the Dismantle Drive Discs flow in 1920x1080 client coordinates: the entry buttons on
+/// the Drive Disc Storage screen and on the Drive Disc customization (creation) screen, the
+/// Dismantle Drive Discs screen, the Quick Select dialog, the S-Rank confirmation prompt and the
+/// Obtained screen. Button rectangles are OCR'd before the click and clicked at their center.
+/// </summary>
+public sealed class DismantleLayout
+{
+    /// <summary>Bottom-left "Dismantle" button on Drive Disc Storage (warehouse).</summary>
+    public int[] WarehouseDismantleButtonRect { get; set; } = [];
+
+    /// <summary>Bottom-left "Dismantle" button on the Drive Disc customization (creation) screen.</summary>
+    public int[] CreationDismantleButtonRect { get; set; } = [];
+
+    /// <summary>Title "Dismantle Drive Discs N/300" (also shows the selected disc count).</summary>
+    public int[] TitleRect { get; set; } = [];
+
+    /// <summary>Bottom-left "Quick Select" / "Deselect" button on the Dismantle Drive Discs screen.</summary>
+    public int[] QuickSelectButtonRect { get; set; } = [];
+
+    /// <summary>Bottom-right "Dismantle" button on the Dismantle Drive Discs screen.</summary>
+    public int[] DismantleButtonRect { get; set; } = [];
+
+    /// <summary>"Quick Select" dialog title.</summary>
+    public int[] QuickSelectTitleRect { get; set; } = [];
+
+    /// <summary>"Select all discarded" button inside the Quick Select dialog; turns blue when selected.</summary>
+    public int[] SelectAllDiscardedButtonRect { get; set; } = [];
+
+    /// <summary>"Drive Discs that meet the above conditions: N" line inside the Quick Select dialog.</summary>
+    public int[] ConditionCountRect { get; set; } = [];
+
+    /// <summary>"Confirm" button inside the Quick Select dialog.</summary>
+    public int[] QuickSelectConfirmButtonRect { get; set; } = [];
+
+    /// <summary>Red X close button of the Quick Select dialog.</summary>
+    public int[] QuickSelectCloseRect { get; set; } = [];
+
+    /// <summary>Blue fraction of the "Select all discarded" button when it is selected.</summary>
+    public double SelectedBlueThreshold { get; set; } = 0.30;
+
+    /// <summary>Confirmation prompt line 1: "There are S-Rank Drive Discs among those selected.".</summary>
+    public int[] ConfirmPromptLine1Rect { get; set; } = [];
+
+    /// <summary>Confirmation prompt line 2: "Dismantle?".</summary>
+    public int[] ConfirmPromptLine2Rect { get; set; } = [];
+
+    /// <summary>"Confirm" button on the dismantle confirmation prompt.</summary>
+    public int[] PromptConfirmButtonRect { get; set; } = [];
+
+    /// <summary>"Obtained" screen title.</summary>
+    public int[] ObtainedTitleRect { get; set; } = [];
+
+    /// <summary>"Confirm" button on the Obtained screen.</summary>
+    public int[] ObtainedConfirmButtonRect { get; set; } = [];
 }
 
 public sealed class VisualProbeOptions

@@ -9,7 +9,7 @@ namespace ZZZManager.Server;
 /// <summary>
 /// Small loopback HTTP/1.1 server implementing the website's local API contract:
 /// <c>GET /health</c>, <c>GET /status</c>, <c>GET /result?jobId=</c>, <c>POST /lock</c>,
-/// <c>POST /dismantle</c>, <c>POST /equip</c> and <c>POST /tune</c>. Uses a plain <see cref="TcpListener"/> on
+/// <c>POST /dismantle</c>, <c>POST /equip</c>, <c>POST /tune</c> and <c>POST /upgrade</c>. Uses a plain <see cref="TcpListener"/> on
 /// 127.0.0.1 so it needs no admin rights and no ASP.NET runtime. One request per connection
 /// (<c>Connection: close</c>).
 /// </summary>
@@ -21,6 +21,7 @@ public sealed class ManagerServer : IDisposable
     private readonly JobEngine _engine;
     private readonly ManagerSettings _settings;
     private readonly Func<bool> _gameAlive;
+    private readonly Func<bool, HealthCapabilities>? _capabilities;
     private readonly object _gate = new();
 
     private TcpListener? _listener;
@@ -31,11 +32,16 @@ public sealed class ManagerServer : IDisposable
 
     public event Action<string>? Log;
 
-    public ManagerServer(JobEngine engine, ManagerSettings settings, Func<bool> gameAlive)
+    public ManagerServer(
+        JobEngine engine,
+        ManagerSettings settings,
+        Func<bool> gameAlive,
+        Func<bool, HealthCapabilities>? capabilityProbe = null)
     {
         _engine = engine;
         _settings = settings;
         _gameAlive = gameAlive;
+        _capabilities = capabilityProbe;
     }
 
     public bool IsRunning
@@ -448,23 +454,17 @@ public sealed class ManagerServer : IDisposable
         {
             return path switch
             {
-                "/health" => Response.Json(200, new HealthResponse
-                {
-                    Status = "ok",
-                    Enabled = _settings.Enabled,
-                    Busy = _engine.IsBusy,
-                    GameAlive = ProbeGameAlive(),
-                }),
+                "/health" => Response.Json(200, BuildHealth()),
                 "/status" => Response.Json(200, _engine.GetStatus()),
                 "/result" => HandleResult(request.Query),
-                "/lock" or "/dismantle" or "/equip" or "/tune" => Response.Json(405, new ErrorResponse("Method not allowed")),
+                "/lock" or "/dismantle" or "/equip" or "/tune" or "/upgrade" or "/dismantle-discarded" => Response.Json(405, new ErrorResponse("Method not allowed")),
                 _ => Response.Json(404, new ErrorResponse("Not found")),
             };
         }
 
         if (request.Method == "POST")
         {
-            if (path is not ("/lock" or "/dismantle" or "/equip" or "/tune"))
+            if (path is not ("/lock" or "/dismantle" or "/equip" or "/tune" or "/upgrade" or "/dismantle-discarded"))
             {
                 return path is "/health" or "/status" or "/result"
                     ? Response.Json(405, new ErrorResponse("Method not allowed"))
@@ -496,6 +496,10 @@ public sealed class ManagerServer : IDisposable
                     Deserialize<EquipRequest>(body))),
                 "/tune" => HandlePost(request.Body, body => _engine.AcceptTune(
                     Deserialize<TuneRequest>(body))),
+                "/upgrade" => HandlePost(request.Body, body => _engine.AcceptUpgrade(
+                    Deserialize<UpgradeRequest>(body))),
+                "/dismantle-discarded" => HandlePost(request.Body, body => _engine.AcceptDismantleDiscarded(
+                    Deserialize<DismantleDiscardedRequest>(body))),
                 _ => Response.Json(404, new ErrorResponse("Not found")),
             };
         }
@@ -558,6 +562,41 @@ public sealed class ManagerServer : IDisposable
         return result is null
             ? Response.Json(404, new ErrorResponse("Unknown job"))
             : Response.Json(200, result);
+    }
+
+    private HealthResponse BuildHealth()
+    {
+        var gameAlive = ProbeGameAlive();
+        HealthCapabilities capabilities;
+        try
+        {
+            capabilities = _capabilities is not null
+                ? _capabilities(gameAlive)
+                : CapabilityProbe.Evaluate(gameAlive, _settings.DryRun);
+        }
+        catch (Exception ex)
+        {
+            capabilities = new HealthCapabilities { DryRun = _settings.DryRun };
+            foreach (var action in new[]
+            {
+                capabilities.Lock, capabilities.Dismantle, capabilities.Equip,
+                capabilities.Tune, capabilities.Upgrade, capabilities.DismantleDiscarded,
+            })
+            {
+                action.Supported = true;
+                action.Reason = $"capability check failed: {ex.Message}";
+            }
+        }
+
+        capabilities.DryRun = _settings.DryRun;
+        return new HealthResponse
+        {
+            Status = "ok",
+            Enabled = _settings.Enabled,
+            Busy = _engine.IsBusy,
+            GameAlive = gameAlive,
+            Capabilities = capabilities,
+        };
     }
 
     private bool ProbeGameAlive()

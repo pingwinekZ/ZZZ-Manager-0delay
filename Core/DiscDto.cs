@@ -59,6 +59,17 @@ public sealed class DismantleRequest
     public List<DiscDto>? Unmark { get; set; }
 }
 
+/// <summary>
+/// Request for <c>POST /dismantle-discarded</c>: dismantles every Drive Disc that is currently
+/// marked as discarded. The game flow uses Quick Select -> Select all discarded -> Confirm ->
+/// Dismantle -> Confirm -> Obtained Confirm, so no disc list is needed.
+/// </summary>
+public sealed class DismantleDiscardedRequest
+{
+    /// <summary>Optional correlation id for the job's single instruction; echoed in <c>results[].id</c>. Defaults to <c>dismantle-discarded</c>.</summary>
+    public string? Id { get; set; }
+}
+
 public sealed class EquipInstruction
 {
     public DiscDto? Disc { get; set; }
@@ -100,6 +111,30 @@ public sealed class TuneInstruction
 public sealed class TuneRequest
 {
     public List<TuneInstruction>? Tune { get; set; }
+}
+
+/// <summary>
+/// One Drive Disc upgrade (Enhance) instruction for <c>POST /upgrade</c>. Any disc of the slot
+/// can be upgraded (equipped or not); the agent screen identified by <see cref="Location"/> (or
+/// <see cref="DiscDto.Location"/>) is opened to reach the slot list.
+/// </summary>
+public sealed class UpgradeInstruction
+{
+    public DiscDto? Disc { get; set; }
+
+    /// <summary>Agent key whose Equipment screen is opened to reach the slot list. Empty falls back to <c>disc.location</c>.</summary>
+    public string? Location { get; set; }
+
+    /// <summary>
+    /// Target level: a stage level of the rarity (multiples of 3: 3, 6, 9, 12, 15). Empty or 0
+    /// means the maximum level for the disc rarity (S = 15, A = 12, B = 9).
+    /// </summary>
+    public int? TargetLevel { get; set; }
+}
+
+public sealed class UpgradeRequest
+{
+    public List<UpgradeInstruction>? Upgrade { get; set; }
 }
 
 public sealed class ErrorResponse

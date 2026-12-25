@@ -89,6 +89,28 @@ public static class JobValidation
         return errors;
     }
 
+    /// <summary>
+    /// Validates a dismantle-discarded request: the body must be a JSON object. The optional id is
+    /// echoed in the result and must not be longer than 128 characters.
+    /// </summary>
+    public static List<string> ValidateDismantleDiscarded(DismantleDiscardedRequest? request)
+    {
+        var errors = new List<string>();
+        if (request is null)
+        {
+            errors.Add("request body must be a JSON object");
+            return errors;
+        }
+
+        var id = (request.Id ?? string.Empty).Trim();
+        if (id.Length > 128)
+        {
+            errors.Add("id must be at most 128 characters");
+        }
+
+        return errors;
+    }
+
     public static List<string> ValidateEquip(EquipRequest? request, GameCatalogs catalogs)
     {
         var errors = new List<string>();
@@ -130,6 +152,91 @@ public static class JobValidation
             if (location.Length > 0 && !catalogs.IsKnownAgentKey(location))
             {
                 errors.Add($"{label}: unknown location agent key '{location}'");
+            }
+        }
+
+        return errors;
+    }
+
+    /// <summary>
+    /// Validates a Drive Disc upgrade (Enhance) request: known agent location (explicit or the
+    /// disc owner), a valid disc fingerprint and an optional target level that must be a stage
+    /// level (multiple of 3) within the rarity cap. 0 or absent means the rarity cap.
+    /// </summary>
+    public static List<string> ValidateUpgrade(UpgradeRequest? request, GameCatalogs catalogs)
+    {
+        var errors = new List<string>();
+        if (request is null)
+        {
+            errors.Add("request body must be a JSON object");
+            return errors;
+        }
+
+        var instructions = request.Upgrade ?? new List<UpgradeInstruction>();
+        if (instructions.Count == 0)
+        {
+            errors.Add("at least one upgrade instruction is required");
+            return errors;
+        }
+
+        ValidateBatchSize(errors, instructions.Count);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            var instruction = instructions[i];
+            var label = $"upgrade[{i}]";
+            if (instruction is null)
+            {
+                errors.Add($"{label}: instruction is required");
+                continue;
+            }
+
+            var disc = instruction.Disc;
+            if (disc is null)
+            {
+                errors.Add($"{label}: disc is required");
+            }
+            else
+            {
+                // Upgrade identifies the disc by set, slot, rarity, main stat and (optional)
+                // substats, so the substat list may be empty; the Enhance menu shows the real
+                // current level.
+                ValidateDisc(errors, ids, label, disc, catalogs, requireSubstats: false);
+            }
+
+            var location = (instruction.Location ?? string.Empty).Trim();
+            if (location.Length == 0 && disc is not null)
+            {
+                location = (disc.Location ?? string.Empty).Trim();
+            }
+
+            if (location.Length == 0)
+            {
+                errors.Add($"{label}: location is required (the agent key whose Equipment screen is opened)");
+            }
+            else if (!catalogs.IsKnownAgentKey(location))
+            {
+                errors.Add($"{label}: unknown location agent key '{location}'");
+            }
+
+            var maxLevel = disc is not null && MaxLevelByRarity.TryGetValue(disc.Rarity ?? string.Empty, out var cap)
+                ? cap
+                : 0;
+            var targetLevel = instruction.TargetLevel ?? 0;
+            if (targetLevel < 0)
+            {
+                errors.Add($"{label}: targetLevel must be 0 (max) or a stage level (got {targetLevel})");
+            }
+            else if (targetLevel > 0)
+            {
+                if (targetLevel % 3 != 0)
+                {
+                    errors.Add($"{label}: targetLevel {targetLevel} is not a stage level (use 3, 6, 9, 12 or 15)");
+                }
+                else if (maxLevel > 0 && targetLevel > maxLevel)
+                {
+                    errors.Add($"{label}: targetLevel {targetLevel} exceeds the {disc!.Rarity}-rank cap of {maxLevel}");
+                }
             }
         }
 
@@ -342,7 +449,8 @@ public static class JobValidation
         HashSet<string> ids,
         string label,
         DiscDto disc,
-        GameCatalogs catalogs)
+        GameCatalogs catalogs,
+        bool requireSubstats = true)
     {
         if (string.IsNullOrWhiteSpace(disc.Id))
         {
@@ -384,7 +492,10 @@ public static class JobValidation
         var substats = disc.Substats ?? new List<DiscSubstatDto>();
         if (substats.Count == 0)
         {
-            errors.Add($"{label}: at least one substat is required");
+            if (requireSubstats)
+            {
+                errors.Add($"{label}: at least one substat is required");
+            }
         }
         else if (substats.Count > MaxSubstats)
         {
