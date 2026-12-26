@@ -302,7 +302,7 @@ agent keys are rejected with `400`.
   and looks for a disc with the same set, slot, rarity and main stat. When substats are given,
   their count and keys (and upgrades/values when present) must match too. The level is not used
   to find the disc: the Enhance menu shows the real current level. It clicks **Enhance**,
-  verifies the disc title (set and slot) in the upgrade menu, then presses **Add until next
+  verifies the disc set in the upgrade menu (the selected slot list already fixes the slot), then presses **Add until next
   stage** until the preview level reaches the target and presses **Upgrade**. It repeats
   Add/Upgrade until the current level reaches the target level, checks the new level, closes
   the menu and returns `success`. EXP materials and Credits are consumed by the game.
@@ -320,8 +320,9 @@ agent keys are rejected with `400`.
 - `disc.id` is the correlation id and is echoed in `results[].id`.
 - The executor waits until the menu stops changing after each click: the XP and level numbers
   count up during the game's animation, and a half-counted value is never used to decide. If
-  the preview level ends up above the target level, it stops with `ui_error` and does not click
-  **Upgrade** (no overshoot).
+  the preview level ends up more than one level above the target level, it stops with
+  `ui_error` and does not click **Upgrade** (no large overshoot). A preview one level above the
+  target is accepted.
 - A disc that is not found, an unreadable action button or level, a different disc in the menu,
   exhausted EXP materials/Credits, or an Upgrade that does not raise the level returns
   `ui_error` (or `ocr_error` when OCR cannot read the level or the action button) and sends no

@@ -338,7 +338,14 @@ internal static class UiPanelWaits
 
     private static WarehousePanelSignature CaptureProbeSignature(GameWindow window, Rectangle probeRect)
     {
-        using var frame = window.CaptureFrame(probeRect);
+        // `probeRect` is relative to the game client area; captures take screen coordinates.
+        var client = window.ClientScreenRect;
+        var screenRect = new Rectangle(
+            client.X + probeRect.X,
+            client.Y + probeRect.Y,
+            probeRect.Width,
+            probeRect.Height);
+        using var frame = window.CaptureFrame(screenRect);
         using var bitmap = frame.ToBitmap();
         return WarehousePanelChangeProbe.Capture(bitmap, new Rectangle(Point.Empty, bitmap.Size), ProbeStride);
     }

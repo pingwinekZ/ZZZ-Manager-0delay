@@ -6171,6 +6171,26 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
             AssertContains(result.Message ?? "", "instead of", "wrong disc message");
         }
 
+        // 9b. Menu title OCR loses the bracket slot: the set still matches, so upgrade proceeds.
+        var slotlessTitle = new FakeUpgradeSource
+        {
+            TitleText = "Monument of the Star[",
+            SetKey = "MonumentOfTheStar",
+            SlotNumber = null,
+            CurrentLevel = 0,
+            PreviewLevel = 0,
+            AddStep = 3,
+            MaxLevel = 15,
+        };
+        var monumentDisc = MakeUpgradeDisc(slot: "2", level: 0);
+        monumentDisc.SetKey = "MonumentOfTheStar";
+        using (var executor = MakeExecutor(slotlessTitle))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, monumentDisc, "ZhuYuan", UpgradeTargetLevel: 3));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "slotless OCR title accepted when set matches");
+            AssertEqual(3, slotlessTitle.CurrentLevel, "disc upgraded to level 3");
+        }
+
         // 10. No materials: Add clicks do not change the menu -> ui_error before any Upgrade click.
         var noMaterials = new FakeUpgradeSource { CurrentLevel = 3, PreviewLevel = 3, MaterialsLeft = 0 };
         using (var executor = MakeExecutor(noMaterials))
@@ -6232,6 +6252,16 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
             AssertEqual(0, overshoot.UpgradeCalls, "no Upgrade click when preview exceeds target");
             AssertEqual(3, overshoot.CurrentLevel, "disc level stays unchanged");
             AssertContains(result.Message ?? "", "above the target level", "overshoot message");
+        }
+
+        // 13d. One level above the target is accepted and Upgrade is clicked.
+        var oneAbove = new FakeUpgradeSource { CurrentLevel = 0, PreviewLevel = 0, AddStep = 4, MaxLevel = 15 };
+        using (var executor = MakeExecutor(oneAbove))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(level: 0), "ZhuYuan", UpgradeTargetLevel: 3));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "preview one level above target is accepted");
+            AssertEqual(1, oneAbove.UpgradeCalls, "Upgrade clicked when preview is one level above target");
+            AssertEqual(4, oneAbove.CurrentLevel, "disc reaches level 4");
         }
 
         // 14. Wrong action fails closed without input.

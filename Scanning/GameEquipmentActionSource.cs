@@ -17,7 +17,7 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
 {
     private const int MaxAgentArrowSteps = 80;
     private const int UpgradeMenuTimeoutMs = 4000;
-    private const int UpgradeMenuPollMs = 150;
+    private const int UpgradeMenuPollMs = 60;
     private const int UpgradeMenuCloseTimeoutMs = 3000;
     private const int ScreenResponseTimeoutMs = 3500;
     private const int MaxOpenAttempts = 4;
@@ -39,6 +39,8 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
     private int _sessionSlot;
     private bool _slotListOpen;
     private bool _filterActive;
+    private bool _addButtonVerified;
+    private bool _upgradeButtonVerified;
 
     public GameEquipmentActionSource(
         ScanOptions options,
@@ -281,6 +283,9 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
         }
 
         Log($"upgrade: clicking Enhance at ({Center(layout.EnhanceButtonRect)[0]},{Center(layout.EnhanceButtonRect)[1]})");
+        // A new menu session: verify the Add/Upgrade labels again before the first click.
+        _addButtonVerified = false;
+        _upgradeButtonVerified = false;
         await ClickPointWithHoverAsync(Center(layout.EnhanceButtonRect), cancellationToken).ConfigureAwait(false);
 
         var deadline = Environment.TickCount64 + UpgradeMenuTimeoutMs;
@@ -352,6 +357,9 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
 
         if (!UpgradeUiText.LooksLikeUpgradeMenu(addText, upgradeText, statusText))
         {
+            // The menu is gone: do not reuse the label checks on the next press.
+            _addButtonVerified = false;
+            _upgradeButtonVerified = false;
             return Task.FromResult<UpgradeMenuSnapshot?>(null);
         }
 
@@ -407,10 +415,17 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
             return UpgradeStepResult.UiError("profile is missing the upgrade layout (addButtonRect).");
         }
 
-        var label = await RecognizeStandardRectAsync(layout.AddButtonRect, 2, cancellationToken).ConfigureAwait(false);
-        if (!UpgradeUiText.LooksLikeAddUntilNextStage(label))
+        // The button label and position do not change while the menu stays open: OCR it once
+        // per menu session instead of before every press.
+        if (!_addButtonVerified)
         {
-            return UpgradeStepResult.UiError($"Add until next stage button was not found in the Enhance menu (OCR '{label}').");
+            var label = await RecognizeStandardRectAsync(layout.AddButtonRect, 2, cancellationToken).ConfigureAwait(false);
+            if (!UpgradeUiText.LooksLikeAddUntilNextStage(label))
+            {
+                return UpgradeStepResult.UiError($"Add until next stage button was not found in the Enhance menu (OCR '{label}').");
+            }
+
+            _addButtonVerified = true;
         }
 
         await ClickPointWithHoverAsync(Center(layout.AddButtonRect), cancellationToken).ConfigureAwait(false);
@@ -426,10 +441,15 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
             return UpgradeStepResult.UiError("profile is missing the upgrade layout (upgradeButtonRect).");
         }
 
-        var label = await RecognizeStandardRectAsync(layout.UpgradeButtonRect, 2, cancellationToken).ConfigureAwait(false);
-        if (!UpgradeUiText.LooksLikeUpgradeButton(label))
+        if (!_upgradeButtonVerified)
         {
-            return UpgradeStepResult.UiError($"Upgrade button was not found in the Enhance menu (OCR '{label}').");
+            var label = await RecognizeStandardRectAsync(layout.UpgradeButtonRect, 2, cancellationToken).ConfigureAwait(false);
+            if (!UpgradeUiText.LooksLikeUpgradeButton(label))
+            {
+                return UpgradeStepResult.UiError($"Upgrade button was not found in the Enhance menu (OCR '{label}').");
+            }
+
+            _upgradeButtonVerified = true;
         }
 
         await ClickPointWithHoverAsync(Center(layout.UpgradeButtonRect), cancellationToken).ConfigureAwait(false);
@@ -543,9 +563,9 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
         var profile = GetProfile();
         var screen = ToScreenPoint(standardPoint);
         _window!.MoveCursor(screen);
-        await Task.Delay(120, cancellationToken).ConfigureAwait(false);
+        await Task.Delay(70, cancellationToken).ConfigureAwait(false);
         _window.LeftClickCurrent(Math.Max(140, profile.ClickDelayMs));
-        await Task.Delay(80, cancellationToken).ConfigureAwait(false);
+        await Task.Delay(40, cancellationToken).ConfigureAwait(false);
     }
 
     private static int[] Center(int[] rect)

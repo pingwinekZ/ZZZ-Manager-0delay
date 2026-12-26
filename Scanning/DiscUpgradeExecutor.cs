@@ -115,7 +115,10 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
     /// <summary>How long a missing menu read is treated as a transition (animation) before the menu is assumed closed.</summary>
     public int MenuClosedConfirmMs { get; set; } = 2000;
 
-    public int PollIntervalMs { get; set; } = 150;
+    public int PollIntervalMs { get; set; } = 60;
+
+    /// <summary>Pause between the two agreeing reads of a settled menu (covers count-up animations).</summary>
+    public int StableConfirmDelayMs { get; set; } = 120;
 
     /// <summary>Maximum "Add until next stage" presses per upgrade round (guards against a stuck button).</summary>
     public int MaxAddPressesPerRound { get; set; } = 10;
@@ -233,7 +236,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
                 var dryNote = "Enhance menu could not be read for the cost check";
                 if (drySnapshot is not null)
                 {
-                    var dryVerifyError = VerifyMenuDisc(drySnapshot, setKey, slotNumber);
+                    var dryVerifyError = VerifyMenuDisc(drySnapshot, setKey);
                     if (dryVerifyError.HasValue)
                     {
                         return dryVerifyError.Value;
@@ -268,7 +271,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
                     $"Enhance upgrade menu did not open or could not be read for {setKey}[{slotNumber}].");
             }
 
-            var verifyError = VerifyMenuDisc(snapshot, setKey, slotNumber);
+            var verifyError = VerifyMenuDisc(snapshot, setKey);
             if (verifyError.HasValue)
             {
                 return verifyError.Value;
@@ -325,10 +328,11 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
 
                 snapshot = addOutcome.Snapshot;
                 var preview = snapshot.PreviewLevel ?? level;
-                if (preview > targetLevel)
+                if (preview > targetLevel + 1)
                 {
-                    // Never apply more EXP than the target: the Upgrade click would raise the disc
-                    // above the requested level. Stop without clicking Upgrade.
+                    // Allow at most one level above the target: Add until next stage can
+                    // occasionally land one level higher, which is acceptable. Stop before
+                    // clicking Upgrade for larger overshoots.
                     return InstructionExecutionResult.UiError(
                         $"Add until next stage filled materials to preview level {preview}, above the target level {targetLevel}; no Upgrade was clicked.");
                 }
@@ -384,7 +388,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
                                 $"Enhance menu did not reappear after Upgrade for {setKey}[{slotNumber}].");
                         }
 
-                        verifyError = VerifyMenuDisc(after, setKey, slotNumber);
+                        verifyError = VerifyMenuDisc(after, setKey);
                         if (verifyError.HasValue)
                         {
                             return verifyError.Value;
@@ -649,14 +653,15 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
         return parts.Count == 0 ? "material balance not reported" : string.Join("; ", parts);
     }
 
-    private InstructionExecutionResult? VerifyMenuDisc(UpgradeMenuSnapshot snapshot, string setKey, int slotNumber)
+    private InstructionExecutionResult? VerifyMenuDisc(UpgradeMenuSnapshot snapshot, string setKey)
     {
+        // The slot list only shows discs of the selected slot, so the title slot is not
+        // verified here: OCR often loses the bracketed slot number in the Enhance menu.
         if (snapshot.SetKey is null
-            || !string.Equals(snapshot.SetKey, setKey, StringComparison.OrdinalIgnoreCase)
-            || snapshot.SlotNumber != slotNumber)
+            || !string.Equals(snapshot.SetKey, setKey, StringComparison.OrdinalIgnoreCase))
         {
             return InstructionExecutionResult.UiError(
-                $"Enhance menu shows '{snapshot.TitleText}' ({snapshot.SetKey ?? "unrecognized set"} slot {snapshot.SlotNumber?.ToString() ?? "?"}) instead of {setKey}[{slotNumber}].");
+                $"Enhance menu shows '{snapshot.TitleText}' ({snapshot.SetKey ?? "unrecognized set"}) instead of {setKey}.");
         }
 
         return null;
@@ -686,12 +691,15 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
     /// <summary>
     /// Reads the Enhance menu until two consecutive reads agree. The XP and level numbers count
     /// up during the Add/Upgrade animations; a single read can catch an intermediate frame and
-    /// cause an extra Add press or an Upgrade click before the menu settles.
+    /// cause an extra Add press or an Upgrade click before the menu settles. When
+    /// <paramref name="first"/> is given, it is used as the first read of the settle check.
     /// </summary>
-    private async Task<UpgradeMenuSnapshot?> ReadStableMenuAsync(CancellationToken cancellationToken)
+    private async Task<UpgradeMenuSnapshot?> ReadStableMenuAsync(
+        CancellationToken cancellationToken,
+        UpgradeMenuSnapshot? first = null)
     {
         const int MaxSettleReads = 8;
-        var previous = await _source.ReadUpgradeMenuAsync(cancellationToken).ConfigureAwait(false);
+        var previous = first ?? await _source.ReadUpgradeMenuAsync(cancellationToken).ConfigureAwait(false);
         if (previous is null)
         {
             return null;
@@ -699,7 +707,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
 
         for (var read = 1; read <= MaxSettleReads; read++)
         {
-            await DelayAsync(PollIntervalMs, cancellationToken).ConfigureAwait(false);
+            await DelayAsync(StableConfirmDelayMs, cancellationToken).ConfigureAwait(false);
             var current = await _source.ReadUpgradeMenuAsync(cancellationToken).ConfigureAwait(false);
             if (current is null)
             {
@@ -717,7 +725,18 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
         return previous;
     }
 
-    /// <summary>Polls until the menu snapshot differs from <paramref name="before"/> or the timeout elapses.</summary>
+    private static bool MenuChanged(UpgradeMenuSnapshot snapshot, UpgradeMenuSnapshot before)
+    {
+        return snapshot.CurrentLevel != before.CurrentLevel
+            || snapshot.PreviewLevel != before.PreviewLevel
+            || !string.Equals(snapshot.XpText, before.XpText, StringComparison.Ordinal)
+            || snapshot.AtLimit != before.AtLimit;
+    }
+
+    /// <summary>
+    /// Polls until the menu snapshot differs from <paramref name="before"/> or the timeout elapses.
+    /// Polls with single reads and only pays for a settle read pair once the menu starts changing.
+    /// </summary>
     private async Task<UpgradeMenuSnapshot?> WaitForMenuChangeAsync(
         UpgradeMenuSnapshot before,
         int timeoutMs,
@@ -728,16 +747,18 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var snapshot = await ReadStableMenuAsync(cancellationToken).ConfigureAwait(false);
+            var snapshot = await _source.ReadUpgradeMenuAsync(cancellationToken).ConfigureAwait(false);
             if (snapshot is not null)
             {
                 last = snapshot;
-                if (snapshot.CurrentLevel != before.CurrentLevel
-                    || snapshot.PreviewLevel != before.PreviewLevel
-                    || !string.Equals(snapshot.XpText, before.XpText, StringComparison.Ordinal)
-                    || snapshot.AtLimit != before.AtLimit)
+                if (MenuChanged(snapshot, before))
                 {
-                    return snapshot;
+                    // The animation started: wait until the menu stops changing.
+                    var settled = await ReadStableMenuAsync(cancellationToken, snapshot).ConfigureAwait(false);
+                    if (settled is not null && MenuChanged(settled, before))
+                    {
+                        return settled;
+                    }
                 }
             }
 
@@ -754,6 +775,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
     /// Polls until the current level rises above <paramref name="previousLevel"/>. Returns the
     /// snapshot with the new level, the last snapshot at the timeout, or null when the menu stayed
     /// closed for <see cref="MenuClosedConfirmMs"/> (for example the game closed it after Upgrade).
+    /// Polls with single reads and only pays for a settle read pair once the level rises.
     /// </summary>
     private async Task<UpgradeMenuSnapshot?> WaitForLevelChangeAsync(
         int previousLevel,
@@ -766,14 +788,26 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var snapshot = await ReadStableMenuAsync(cancellationToken).ConfigureAwait(false);
+            var snapshot = await _source.ReadUpgradeMenuAsync(cancellationToken).ConfigureAwait(false);
             if (snapshot is not null)
             {
                 missingSince = -1;
                 last = snapshot;
                 if (snapshot.CurrentLevel is { } level && level > previousLevel)
                 {
-                    return snapshot;
+                    // The level cell is counting up: wait until the menu stops changing.
+                    var settled = await ReadStableMenuAsync(cancellationToken, snapshot).ConfigureAwait(false);
+                    if (settled is null)
+                    {
+                        return null;
+                    }
+
+                    if (settled.CurrentLevel is { } settledLevel && settledLevel > previousLevel)
+                    {
+                        return settled;
+                    }
+
+                    last = settled;
                 }
             }
             else
