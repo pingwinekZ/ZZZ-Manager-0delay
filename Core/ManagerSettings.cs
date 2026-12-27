@@ -5,11 +5,15 @@ namespace ZZZManager.Core;
 /// <summary>
 /// Runtime settings for the local manager server, persisted in the build output's
 /// <c>Data/manager_settings.json</c>. Defaults mirror the website contract: port 8765, enabled,
-/// no dry-run, and loopback origins always allowed on any port.
+/// no dry-run, loopback origins always allowed on any port, and the public zenless-optimizer
+/// GitHub Pages site allowed by default.
 /// </summary>
 public sealed class ManagerSettings
 {
     public const int DefaultPort = 8765;
+
+    /// <summary>Origin of the public zenless-optimizer site (https://pingwinekz.github.io/zenless-optimizer-0delay/).</summary>
+    public const string DefaultSiteOrigin = "https://pingwinekz.github.io";
 
     public int Port { get; set; } = DefaultPort;
     public bool Enabled { get; set; } = true;
@@ -21,8 +25,11 @@ public sealed class ManagerSettings
     /// <summary>Check GitHub Releases for a newer app version on startup. Default on.</summary>
     public bool AutoUpdate { get; set; } = true;
 
-    /// <summary>Additional origins beyond localhost/127.0.0.1/[::1] (for example the public site).</summary>
-    public List<string> AllowedOrigins { get; set; } = new();
+    /// <summary>
+    /// Additional origins beyond localhost/127.0.0.1/[::1]. Defaults to the public zenless-optimizer
+    /// site origin; users can add or remove entries in the app.
+    /// </summary>
+    public List<string> AllowedOrigins { get; set; } = new() { DefaultSiteOrigin };
 
 
     public static string SettingsPath => Path.Combine(AppPaths.DataDirectory, "manager_settings.json");

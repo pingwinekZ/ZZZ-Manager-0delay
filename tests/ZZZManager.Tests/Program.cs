@@ -3624,7 +3624,11 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         AssertTrue(settings.IsOriginAllowed("https://localhost"), "https localhost");
         AssertTrue(settings.IsOriginAllowed("http://127.0.0.1:5173"), "127.0.0.1");
         AssertTrue(settings.IsOriginAllowed("http://[::1]:5173"), "[::1]");
+        AssertTrue(settings.IsOriginAllowed("https://pingwinekz.github.io"), "default site origin allowed");
+        AssertTrue(!settings.IsOriginAllowed("https://pingwinekz.github.io.evil.example"), "default site lookalike denied");
         AssertTrue(!settings.IsOriginAllowed("https://evil.example"), "public origin denied by default");
+        var missingOrigins = JsonSerializer.Deserialize<ManagerSettings>("{}", JsonDefaults.Settings)!;
+        AssertTrue(missingOrigins.IsOriginAllowed("https://pingwinekz.github.io"), "missing AllowedOrigins keeps default site origin");
         AssertTrue(!settings.IsOriginAllowed("null"), "null origin denied");
         AssertTrue(!settings.IsOriginAllowed(""), "empty origin denied");
         AssertTrue(!settings.IsOriginAllowed("ftp://localhost"), "non-http scheme denied");
@@ -3634,6 +3638,10 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
 
         AssertEqual("https://play.example.com", ManagerSettings.NormalizeOrigin("https://Play.Example.com/"), "normalize origin");
         AssertEqual("https://example.com", ManagerSettings.NormalizeOrigin("https://example.com:443/path"), "default port stripped");
+        AssertEqual(
+            "https://pingwinekz.github.io",
+            ManagerSettings.NormalizeOrigin("https://pingwinekz.github.io/zenless-optimizer-0delay/"),
+            "site URL reduces to its origin");
         settings.AllowedOrigins = new List<string> { "https://play.example.com/", "not a url" };
         settings.Normalize();
         AssertEqual(1, settings.AllowedOrigins.Count, "invalid configured origin dropped");

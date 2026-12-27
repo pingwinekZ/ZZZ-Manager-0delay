@@ -100,8 +100,10 @@ scan profiles, English game data and the job indicator image.
    in. Leave the game running.
 2. Open `ZZZManager.exe`. The window shows **Manager server**, **Website address allowed to
    connect** and **Activity log**.
-3. In **Website address allowed to connect**, paste the address of the website you use, for
-   example:
+3. **Website address allowed to connect** already lists `https://pingwinekz.github.io`, which
+   covers the public zenless-optimizer site at
+   `https://pingwinekz.github.io/zenless-optimizer-0delay/`. If you use another website, add its
+   address to the list as well, for example:
 
    ```text
    https://your-site.example
@@ -151,7 +153,7 @@ Only `success` and `already_correct` are written back to the website's disc list
 | Updates / Check for updates | Shows the update state. The button checks for updates, or changes to **Restart to update** when a verified update is ready. |
 | Check automatically | Checks GitHub Releases for a newer version when the app starts. Default on. |
 | Status line | Shows the server address, paused/dry-run state, whether the game was found, and the job state. |
-| Website address allowed to connect | List of public website origins that may send jobs. Loopback is always allowed. |
+| Website address allowed to connect | List of public website origins that may send jobs. `https://pingwinekz.github.io` is listed by default; loopback is always allowed. |
 | Activity log | Shows server events, job progress, key actions and errors. |
 | Open logs folder | Opens `Data\diagnostics`, where failed instructions save their files. |
 | Export diagnostics… | Saves a zip with the diagnostics, settings, error log and a short summary. Share it when you report a problem. |
@@ -169,7 +171,7 @@ at startup and saves them when you change a control or close the window.
   "useInGameFilters": true,
   "autoUpdate": true,
   "allowedOrigins": [
-    "https://your-site.example"
+    "https://pingwinekz.github.io"
   ]
 }
 ```
@@ -181,7 +183,7 @@ at startup and saves them when you change a control or close the window.
 | `dryRun` | `false` | When `true`, jobs check the game without sending any input. |
 | `useInGameFilters` | `true` | Uses the game's Drive Disc filter to scan only the needed sets. |
 | `autoUpdate` | `true` | Checks GitHub Releases for a newer version on startup. |
-| `allowedOrigins` | `[]` | Public website addresses allowed to send jobs. |
+| `allowedOrigins` | `["https://pingwinekz.github.io"]` | Public website origins allowed to send jobs. The default covers the zenless-optimizer GitHub Pages site; add or remove origins in the app. |
 
 If you change the port in the app, also set the same port in the website if the website has a
 port setting.

@@ -73,7 +73,7 @@ on separate tabs.
 | Cancel job | Cancels the running job (`Ctrl+Alt+Q`). Remaining instructions are reported as `aborted`. |
 | Updates / Check for updates | Checks GitHub Releases (`pingwinekZ/ZZZ-Manager-0delay`). When a newer release is downloaded and verified, the button changes to **Restart to update**. |
 | Check automatically | Checks for a newer version on startup. Stored as `autoUpdate` in `Data\manager_settings.json`; default on. |
-| Website address allowed to connect | Public website origins, one per line or comma separated, for example `https://your-site.example`. Exact scheme + host + port must match the website origin. |
+| Website address allowed to connect | Public website origins, one per line or comma separated. Exact scheme + host + port must match the website origin. Defaults to `https://pingwinekz.github.io`; add others, for example `https://your-site.example`. |
 | Activity log | Shows server events, job progress and errors. |
 | Open logs folder | Opens `Data\diagnostics`, where failed instructions save their last screen image, short log and state JSON. |
 | Export diagnostics… | Saves a zip with the `Data\diagnostics` files, `manager_settings.json`, `error.log` and a short `summary.txt`. |
@@ -91,14 +91,17 @@ zip contains this folder, `manager_settings.json`, `error.log` and `summary.txt`
 
 1. Find the deployed site origin: the browser address bar origin only, for example
    `https://zzz.example.com` (no path, slash, or query).
-2. Paste that origin into **Website address allowed to connect** in the ZZZ Manager window.
+2. Confirm that origin is in **Website address allowed to connect** in the ZZZ Manager window.
+   `https://pingwinekz.github.io` (the public site `https://pingwinekz.github.io/zenless-optimizer-0delay/`)
+   is listed by default; paste any other site origin there.
 3. Keep **Manager enabled** on and **Dry run** off for real actions.
 4. Click **Start server**. `http://127.0.0.1:8765/health` must report `"status":"ok"`.
 5. Open the deployed site in the browser and start a job from the site's Disc management page.
 6. When the browser asks for permission to access devices or apps on the local network, allow it.
 
 Loopback origins (`localhost`, `127.0.0.1`, `[::1]`, any port) are always allowed so the local
-site build works without extra settings. Public origins are denied unless listed. HTTPS pages
+site build works without extra settings. `https://pingwinekz.github.io` is allowed by default, and
+other public origins are denied unless listed. HTTPS pages
 calling `http://127.0.0.1` trigger a Private Network Access preflight; the server answers it with
 `Access-Control-Allow-Private-Network: true` and normal CORS headers.
 
@@ -467,9 +470,9 @@ Run this after installing the release zip or starting the app from the build out
 
 1. Run `ZZZManager.exe --preflight`. Confirm `"ok": true`, the OCR model hash matches and the game
    window is found (`client` 1920×1080 for the calibrated profiles).
-2. In the ZZZ Manager window, add the deployed site origin to **Website address allowed to
-   connect**, keep **Manager enabled** on, set **Dry run** off (or on for a first no-input check),
-   and start the server.
+2. In the ZZZ Manager window, confirm the deployed site origin is in **Website address allowed to
+   connect** (`https://pingwinekz.github.io` is pre-filled by default), keep **Manager enabled** on,
+   set **Dry run** off (or on for a first no-input check), and start the server.
 3. Open `http://127.0.0.1:8765/health` in a browser on the same PC. Confirm `"status":"ok"`,
    `"enabled":true`, `"gameAlive":true` and `capabilities.tune.ready` / `capabilities.upgrade.ready`
    are `true` with the game running.
