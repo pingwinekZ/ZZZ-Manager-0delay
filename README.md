@@ -75,12 +75,12 @@ The release package is a portable folder. It does not include an installer.
 1. Install the **.NET 10 Desktop Runtime (x64)** if it is not already installed. To check, open a
    Command Prompt and run `dotnet --list-runtimes`. Look for `Microsoft.WindowsDesktop.App 10.x`.
 2. Get the release package `ZZZManager-<version>-win-x64.zip` and its
-   `ZZZManager-<version>-win-x64.zip.sha256` file (for example version `1.0.0`). If you download
+   `ZZZManager-<version>-win-x64.zip.sha256` file (for example version `1.0.1`). If you download
    it from GitHub Releases, pick the `win-x64.zip` file.
 3. Optional: check the file hash. In PowerShell, in the folder that holds the zip:
 
    ```powershell
-   Get-FileHash .\ZZZManager-1.0.0-win-x64.zip -Algorithm SHA256
+   Get-FileHash .\ZZZManager-1.0.1-win-x64.zip -Algorithm SHA256
    ```
 
    The hash must match the value in the `.sha256` file.

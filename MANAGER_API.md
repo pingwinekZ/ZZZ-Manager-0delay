@@ -21,7 +21,7 @@ Runtime 10.0` on Windows x64) before the first start.
 3. Check the checksum (optional):
 
    ```powershell
-   Get-FileHash .\ZZZManager-1.0.0-win-x64.zip -Algorithm SHA256
+   Get-FileHash .\ZZZManager-1.0.1-win-x64.zip -Algorithm SHA256
    ```
 
 4. Extract the zip to a writable folder, for example `C:\Tools\ZZZManager`. Do not extract under
