@@ -102,6 +102,14 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
     /// <summary>Use the in-game set filter while scanning the agent slot list (settings default: on).</summary>
     public bool UseInGameFilters { get; set; } = true;
 
+    /// <summary>
+    /// Supplies the latest material balances from the packet-capture live export. The Enhance menu
+    /// OCR only provides the selected/required amounts for this upgrade; owned balances (EXP
+    /// materials and Credits) come from the live export, never from the on-screen counters.
+    /// Returns null when no live balance is available.
+    /// </summary>
+    public Func<ZodMaterials?>? LiveMaterialsProvider { get; set; }
+
     public Action<string>? Log { get; set; }
 
     public int InitialReadTimeoutMs { get; set; } = 2500;
@@ -115,10 +123,10 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
     /// <summary>How long a missing menu read is treated as a transition (animation) before the menu is assumed closed.</summary>
     public int MenuClosedConfirmMs { get; set; } = 2000;
 
-    public int PollIntervalMs { get; set; } = 60;
+    public int PollIntervalMs { get; set; } = 25;
 
     /// <summary>Pause between the two agreeing reads of a settled menu (covers count-up animations).</summary>
-    public int StableConfirmDelayMs { get; set; } = 120;
+    public int StableConfirmDelayMs { get; set; } = 80;
 
     /// <summary>Maximum "Add until next stage" presses per upgrade round (guards against a stuck button).</summary>
     public int MaxAddPressesPerRound { get; set; } = 10;
@@ -242,7 +250,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
                         return dryVerifyError.Value;
                     }
 
-                    dryNote = $"level {drySnapshot.CurrentLevel?.ToString() ?? "?"} (target {targetLevel}); {DescribeBalances(drySnapshot)}";
+                    dryNote = $"level {drySnapshot.CurrentLevel?.ToString() ?? "?"} (target {targetLevel}); {DescribeBalances(drySnapshot, GetLiveMaterials())}";
                 }
                 else if (!dryOpen.Ok)
                 {
@@ -257,6 +265,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
             }
 
             Log?.Invoke($"upgrade: clicking Enhance to upgrade {description}");
+            var openWatch = Stopwatch.StartNew();
             var open = await _source.OpenEnhanceMenuAsync(cancellationToken).ConfigureAwait(false);
             if (!open.Ok)
             {
@@ -270,6 +279,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
                 return InstructionExecutionResult.UiError(
                     $"Enhance upgrade menu did not open or could not be read for {setKey}[{slotNumber}].");
             }
+            var openElapsedMs = openWatch.ElapsedMilliseconds;
 
             var verifyError = VerifyMenuDisc(snapshot, setKey);
             if (verifyError.HasValue)
@@ -283,7 +293,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
                     $"could not read the disc level in the Enhance menu (OCR level '{snapshot.TitleText}', XP '{snapshot.XpText}').");
             }
 
-            Log?.Invoke($"upgrade: Enhance menu shows {setKey}[{slotNumber}] at level {startLevel} (preview {snapshot.PreviewLevel?.ToString() ?? "?"}, limit={snapshot.AtLimit})");
+            Log?.Invoke($"upgrade: Enhance menu shows {setKey}[{slotNumber}] at level {startLevel} (preview {snapshot.PreviewLevel?.ToString() ?? "?"}, limit={snapshot.AtLimit}; {openElapsedMs} ms)");
 
             if (snapshot.AtLimit || startLevel >= maxLevel)
             {
@@ -308,7 +318,8 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
             }
 
             var level = startLevel;
-            var initialSnapshot = snapshot;
+            var usedMaterials = new long?[] { null, null, null };
+            long? usedCredits = null;
             for (var round = 1; round <= MaxUpgradeRounds; round++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -348,12 +359,25 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
                         $"could not add EXP materials for {setKey}[{slotNumber}] (disc stays at level {level}; target level {targetLevel}). EXP materials or Credits may be exhausted.");
                 }
 
-                // Cost check before spending: the filled menu shows the EXP materials selected
-                // for this upgrade (selected/owned) and the Credits it needs (owned/required).
+                // Cost check before spending: the filled menu shows how many EXP materials are
+                // selected and the Credits needed; owned balances come from the live export.
                 var costError = CheckUpgradeCost(snapshot, setKey, slotNumber);
                 if (costError is not null)
                 {
                     return InstructionExecutionResult.UiError(costError);
+                }
+
+                for (var i = 0; i < usedMaterials.Length; i++)
+                {
+                    if (i < (snapshot.Materials?.Count ?? 0) && snapshot.Materials![i].Selected is { } selected)
+                    {
+                        usedMaterials[i] = (usedMaterials[i] ?? 0) + selected;
+                    }
+                }
+
+                if (snapshot.CreditsRequired is { } creditsRequired)
+                {
+                    usedCredits = (usedCredits ?? 0) + creditsRequired;
                 }
 
                 // Press Upgrade until the current level (left bar number) rises.
@@ -362,6 +386,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
                 for (var attempt = 1; attempt <= 2 && !upgraded; attempt++)
                 {
                     Log?.Invoke($"upgrade: clicking Upgrade for {description} (level {level} -> preview {preview}; attempt {attempt}/2)");
+                    var upgradeWatch = Stopwatch.StartNew();
                     var press = await _source.PressUpgradeAsync(cancellationToken).ConfigureAwait(false);
                     if (!press.Ok)
                     {
@@ -369,6 +394,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
                     }
 
                     var after = await WaitForLevelChangeAsync(level, UpgradeResultTimeoutMs, cancellationToken).ConfigureAwait(false);
+                    var upgradeElapsedMs = upgradeWatch.ElapsedMilliseconds;
                     if (after is null)
                     {
                         // The menu closed after Upgrade. Re-open Enhance and read the disc level.
@@ -405,7 +431,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
 
                     if (newLevel.Value > level)
                     {
-                        Log?.Invoke($"upgrade: {setKey}[{slotNumber}] level {level} -> {newLevel.Value}");
+                        Log?.Invoke($"upgrade: {setKey}[{slotNumber}] level {level} -> {newLevel.Value} ({upgradeElapsedMs} ms)");
                         snapshot = after;
                         level = newLevel.Value;
                         upgraded = true;
@@ -436,7 +462,9 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
                     $"upgraded {setKey}[{slotNumber}] to level {level}, but the target level {targetLevel} was not reached (EXP materials or Credits may be exhausted).");
             }
 
+            var closeWatch = Stopwatch.StartNew();
             var close = await _source.CloseUpgradeMenuAsync(cancellationToken).ConfigureAwait(false);
+            var closeElapsedMs = closeWatch.ElapsedMilliseconds;
             if (close.Ok)
             {
                 menuOpen = false;
@@ -446,9 +474,9 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
                 Log?.Invoke($"upgrade: warning: the Enhance menu did not close: {close.Message}");
             }
 
-            Log?.Invoke($"upgrade: {description} done (level {startLevel} -> {level})");
+            Log?.Invoke($"upgrade: {description} done (level {startLevel} -> {level}; close {closeElapsedMs} ms)");
             return InstructionExecutionResult.Success(
-                $"upgraded {setKey}[{slotNumber}] on {agentKey} from level {startLevel} to level {level} (target {targetLevel}); {DescribeConsumption(initialSnapshot, snapshot)}.");
+                $"upgraded {setKey}[{slotNumber}] on {agentKey} from level {startLevel} to level {level} (target {targetLevel}); {DescribeConsumption(usedMaterials, usedCredits)}.");
         }
         catch (OperationCanceledException)
         {
@@ -502,6 +530,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             var before = snapshot;
             Log?.Invoke($"upgrade: clicking Add until next stage (press {press}/{MaxAddPressesPerRound}; level {currentLevel}, preview {before.PreviewLevel?.ToString() ?? "?"})");
+            var addWatch = Stopwatch.StartNew();
             var add = await _source.PressAddUntilNextStageAsync(cancellationToken).ConfigureAwait(false);
             if (!add.Ok)
             {
@@ -509,6 +538,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
             }
 
             var updated = await WaitForMenuChangeAsync(before, AddChangeTimeoutMs, cancellationToken).ConfigureAwait(false);
+            var addElapsedMs = addWatch.ElapsedMilliseconds;
             if (updated is null)
             {
                 return new FillOutcome(null, "Enhance menu could not be read after clicking Add until next stage.");
@@ -529,7 +559,7 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
             if (changed)
             {
                 noChangeStreak = 0;
-                Log?.Invoke($"upgrade: after Add until next stage: level {updated.CurrentLevel?.ToString() ?? "?"}, preview {updated.PreviewLevel?.ToString() ?? "?"}, XP '{updated.XpText}'");
+                Log?.Invoke($"upgrade: after Add until next stage: level {updated.CurrentLevel?.ToString() ?? "?"}, preview {updated.PreviewLevel?.ToString() ?? "?"}, XP '{updated.XpText}' ({addElapsedMs} ms)");
                 if (preview >= targetLevel)
                 {
                     break;
@@ -555,34 +585,42 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
         return new FillOutcome(snapshot, null);
     }
 
+    private ZodMaterials? GetLiveMaterials()
+    {
+        try
+        {
+            return LiveMaterialsProvider?.Invoke();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     /// <summary>
-    /// Describes the balances shown in an Enhance menu snapshot: EXP materials owned and Credits
-    /// owned. Unreadable counters are reported as their raw OCR text.
+    /// Describes the balances from the live export: EXP materials owned and Credits owned, plus
+    /// the Credits needed for the current upgrade as read from the menu.
     /// </summary>
-    private static string DescribeBalances(UpgradeMenuSnapshot snapshot)
+    private static string DescribeBalances(UpgradeMenuSnapshot snapshot, ZodMaterials? liveMaterials)
     {
         var parts = new List<string>();
-        var materials = snapshot.Materials ?? Array.Empty<UpgradeMaterialCounter>();
-        if (materials.Count > 0 && materials.Any(m => m.Owned is not null))
+        var owned = Enumerable.Range(0, 3).Select(index => liveMaterials?.DriveDiscExpOwned(index)).ToArray();
+        if (liveMaterials is not null && owned.Any(count => count is not null))
         {
-            parts.Add("EXP materials owned [" + string.Join(", ", materials.Select(m => m.Owned?.ToString() ?? $"?'{m.Text}'")) + "]");
+            parts.Add("EXP materials owned [" + string.Join(", ", owned.Select(count => count?.ToString() ?? "?")) + "]");
         }
         else
         {
-            parts.Add("EXP materials balance unreadable");
+            parts.Add("EXP materials balance unavailable (live feed)");
         }
 
-        if (snapshot.CreditsOwned is { } creditsOwned)
+        if (liveMaterials?.Dennies is { } creditsOwned)
         {
             parts.Add($"Credits owned {creditsOwned}");
         }
-        else if (!string.IsNullOrWhiteSpace(snapshot.CreditsText))
-        {
-            parts.Add($"Credits balance unreadable ('{snapshot.CreditsText}')");
-        }
         else
         {
-            parts.Add("Credits balance unreadable");
+            parts.Add("Credits balance unavailable (live feed)");
         }
 
         if (snapshot.CreditsRequired is { } creditsRequired && creditsRequired > 0)
@@ -594,26 +632,28 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
     }
 
     /// <summary>
-    /// Cost check before clicking Upgrade: each EXP material shows selected/owned and Credits
-    /// show owned/required. Returns an error message when a readable counter shows a requirement
-    /// above the owned balance; unreadable counters are ignored so OCR noise cannot block an
-    /// upgrade the game allows.
+    /// Cost check before clicking Upgrade: the menu shows how many EXP materials are selected and
+    /// the Credits needed; the owned balances come from the live export, never from OCR of the
+    /// on-screen balances. Returns an error message when a selected/required amount is above the
+    /// live balance. Missing live balances or unreadable required amounts never block an upgrade.
     /// </summary>
-    private static string? CheckUpgradeCost(UpgradeMenuSnapshot snapshot, string setKey, int slotNumber)
+    private string? CheckUpgradeCost(UpgradeMenuSnapshot snapshot, string setKey, int slotNumber)
     {
+        var liveMaterials = GetLiveMaterials();
         var shortages = new List<string>();
         var materials = snapshot.Materials ?? Array.Empty<UpgradeMaterialCounter>();
         for (var i = 0; i < materials.Count; i++)
         {
-            var material = materials[i];
-            if (material.Selected is { } needed && material.Owned is { } owned && needed > owned)
+            var needed = materials[i].Selected;
+            var owned = liveMaterials?.DriveDiscExpOwned(i);
+            if (needed is { } neededValue && owned is { } ownedValue && neededValue > ownedValue)
             {
-                shortages.Add($"EXP material {i + 1} needs {needed} but only {owned} is owned");
+                shortages.Add($"EXP material {i + 1} needs {neededValue} but only {ownedValue} is owned");
             }
         }
 
         if (snapshot.CreditsRequired is { } creditsNeeded
-            && snapshot.CreditsOwned is { } creditsOwned
+            && liveMaterials?.Dennies is { } creditsOwned
             && creditsNeeded > creditsOwned)
         {
             shortages.Add($"Credits need {creditsNeeded} but only {creditsOwned} is owned");
@@ -624,30 +664,18 @@ public sealed class DiscUpgradeExecutor : IInstructionExecutor, IDisposable
             : $"not enough materials for {setKey}[{slotNumber}]: {string.Join(", ", shortages)}; Upgrade was not clicked.";
     }
 
-    /// <summary>Reports the EXP materials and Credits consumed between the first and last menu reads.</summary>
-    private static string DescribeConsumption(UpgradeMenuSnapshot before, UpgradeMenuSnapshot after)
+    /// <summary>Reports the EXP materials and Credits consumed by the Upgrade clicks.</summary>
+    private static string DescribeConsumption(long?[] usedMaterials, long? usedCredits)
     {
         var parts = new List<string>();
-        var beforeMaterials = before.Materials ?? Array.Empty<UpgradeMaterialCounter>();
-        var afterMaterials = after.Materials ?? Array.Empty<UpgradeMaterialCounter>();
-        if (beforeMaterials.Count > 0 && afterMaterials.Count == beforeMaterials.Count
-            && beforeMaterials.Zip(afterMaterials, (a, b) => (A: a.Owned, B: a.Owned)).All(pair => pair.A is not null && pair.B is not null))
+        if (usedMaterials.Any(value => value is not null))
         {
-            var used = beforeMaterials.Zip(afterMaterials, (a, b) => Math.Max(0, a.Owned!.Value - b.Owned!.Value)).ToList();
-            parts.Add("EXP materials used [" + string.Join(", ", used) + "]");
-        }
-        else if (beforeMaterials.Count > 0)
-        {
-            parts.Add("EXP materials balance unreadable");
+            parts.Add("EXP materials used [" + string.Join(", ", usedMaterials.Select(value => value?.ToString() ?? "?")) + "]");
         }
 
-        if (before.CreditsOwned is { } creditsBefore && after.CreditsOwned is { } creditsAfter)
+        if (usedCredits is { } credits)
         {
-            parts.Add($"Credits used {Math.Max(0, creditsBefore - creditsAfter)} (balance {creditsBefore} -> {creditsAfter})");
-        }
-        else if (before.CreditsOwned is { } creditsStart)
-        {
-            parts.Add($"Credits balance before {creditsStart} (after: unreadable)");
+            parts.Add($"Credits used {credits}");
         }
 
         return parts.Count == 0 ? "material balance not reported" : string.Join("; ", parts);

@@ -49,6 +49,9 @@ public sealed class LockRequest
 
     /// <summary>Optional extra list: clear the discard mark in the same job and scan.</summary>
     public List<DiscDto>? Unmark { get; set; }
+
+    /// <summary>Optional: marks this job as part of a min-max run and holds the job indicator between jobs.</summary>
+    public bool? MinMax { get; set; }
 }
 
 public sealed class DismantleRequest
@@ -57,6 +60,9 @@ public sealed class DismantleRequest
 
     /// <summary>Optional extra list accepted by the manager for clearing a discard mark (the site never sends it).</summary>
     public List<DiscDto>? Unmark { get; set; }
+
+    /// <summary>Optional: marks this job as part of a min-max run and holds the job indicator between jobs.</summary>
+    public bool? MinMax { get; set; }
 }
 
 /// <summary>
@@ -68,6 +74,9 @@ public sealed class DismantleDiscardedRequest
 {
     /// <summary>Optional correlation id for the job's single instruction; echoed in <c>results[].id</c>. Defaults to <c>dismantle-discarded</c>.</summary>
     public string? Id { get; set; }
+
+    /// <summary>Optional: marks this job as part of a min-max run and holds the job indicator between jobs.</summary>
+    public bool? MinMax { get; set; }
 }
 
 public sealed class EquipInstruction
@@ -81,6 +90,9 @@ public sealed class EquipInstruction
 public sealed class EquipRequest
 {
     public List<EquipInstruction>? Equip { get; set; }
+
+    /// <summary>Optional: marks this job as part of a min-max run and holds the job indicator between jobs.</summary>
+    public bool? MinMax { get; set; }
 }
 
 /// <summary>One Drive Disc Customization (tuning) instruction for <c>POST /tune</c>.</summary>
@@ -111,6 +123,9 @@ public sealed class TuneInstruction
 public sealed class TuneRequest
 {
     public List<TuneInstruction>? Tune { get; set; }
+
+    /// <summary>Optional: marks this job as part of a min-max run and holds the job indicator between jobs.</summary>
+    public bool? MinMax { get; set; }
 }
 
 /// <summary>
@@ -135,6 +150,23 @@ public sealed class UpgradeInstruction
 public sealed class UpgradeRequest
 {
     public List<UpgradeInstruction>? Upgrade { get; set; }
+
+    /// <summary>Optional: marks this job as part of a min-max run and holds the job indicator between jobs.</summary>
+    public bool? MinMax { get; set; }
+}
+
+/// <summary>
+/// Request for <c>POST /minmax</c>: starts or releases the min-max indicator hold. While held, the
+/// job indicator stays visible between jobs (with a lease refreshed by min-max jobs).
+/// </summary>
+public sealed class MinMaxRequest
+{
+    public bool? Active { get; set; }
+}
+
+public sealed class MinMaxStateResponse
+{
+    public bool Active { get; set; }
 }
 
 public sealed class ErrorResponse

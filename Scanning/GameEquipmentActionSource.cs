@@ -22,6 +22,11 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
     private const int ScreenResponseTimeoutMs = 3500;
     private const int MaxOpenAttempts = 4;
     private const int ScreenPollMs = 120;
+    private const int UpgradeProbeStridePixels = 4;
+    private const int UpgradeSettlePollMs = 20;
+    private const int UpgradeSettleStableSamples = 2;
+    private const int UpgradeSettleMaxMs = 2500;
+    private const int UpgradeClosedProbeTtlMs = 500;
 
     private readonly ScanOptions _options;
     private readonly GameCatalogs _catalogs;
@@ -41,6 +46,17 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
     private bool _filterActive;
     private bool _addButtonVerified;
     private bool _upgradeButtonVerified;
+    private bool _enhanceButtonVerified;
+    private WarehousePanelSignature? _upgradeProbeSignature;
+    private WarehousePanelSignature? _upgradeClosedProbe;
+    private long _upgradeClosedProbeAt;
+    private UpgradeMenuSnapshot? _upgradeSnapshot;
+    private bool _upgradeStaticVerified;
+    private string _upgradeTitleText = string.Empty;
+    private string? _upgradeSetKey;
+    private int? _upgradeSlotNumber;
+    private string _upgradeAddText = string.Empty;
+    private string _upgradeUpgradeText = string.Empty;
 
     public GameEquipmentActionSource(
         ScanOptions options,
@@ -276,19 +292,52 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
             return UpgradeStepResult.UiError("profile is missing the upgrade layout (enhanceButtonRect).");
         }
 
-        var label = await RecognizeStandardRectAsync(layout.EnhanceButtonRect, 3, cancellationToken).ConfigureAwait(false);
-        if (!UpgradeUiText.LooksLikeEnhanceButton(label))
+        if (!_enhanceButtonVerified)
         {
-            return UpgradeStepResult.UiError($"Enhance button was not found on the slot list (OCR '{label}').");
+            var label = await RecognizeStandardRectAsync(layout.EnhanceButtonRect, 3, cancellationToken).ConfigureAwait(false);
+            if (!UpgradeUiText.LooksLikeEnhanceButton(label))
+            {
+                return UpgradeStepResult.UiError($"Enhance button was not found on the slot list (OCR '{label}').");
+            }
+
+            _enhanceButtonVerified = true;
         }
 
         Log($"upgrade: clicking Enhance at ({Center(layout.EnhanceButtonRect)[0]},{Center(layout.EnhanceButtonRect)[1]})");
-        // A new menu session: verify the Add/Upgrade labels again before the first click.
-        _addButtonVerified = false;
-        _upgradeButtonVerified = false;
+        // A new menu session: verify the title/Add/Upgrade labels again before the first click.
+        ResetUpgradeMenuCache();
+        var probeStandardRect = UpgradeProbeStandardRect(layout);
+        WarehousePanelSignature? baselineProbe = null;
+        if (probeStandardRect.Width > 0 && probeStandardRect.Height > 0)
+        {
+            baselineProbe = CaptureUpgradeProbe(_profile!, probeStandardRect);
+        }
+
         await ClickPointWithHoverAsync(Center(layout.EnhanceButtonRect), cancellationToken).ConfigureAwait(false);
 
         var deadline = Environment.TickCount64 + UpgradeMenuTimeoutMs;
+        // Wait on pixels (no OCR) until the menu is visibly opening, then let ReadUpgradeMenuAsync
+        // settle the animation and OCR it once.
+        if (baselineProbe is not null)
+        {
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var current = CaptureUpgradeProbe(_profile!, probeStandardRect);
+                if (WarehousePanelChangeProbe.Compare(baselineProbe, current).Changed)
+                {
+                    break;
+                }
+
+                if (Environment.TickCount64 >= deadline)
+                {
+                    return UpgradeStepResult.UiError("Enhance upgrade menu did not open after clicking Enhance.");
+                }
+
+                await Task.Delay(UpgradeMenuPollMs, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -307,7 +356,7 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
         }
     }
 
-    public Task<UpgradeMenuSnapshot?> ReadUpgradeMenuAsync(CancellationToken cancellationToken)
+    public async Task<UpgradeMenuSnapshot?> ReadUpgradeMenuAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         GetScanner();
@@ -322,63 +371,297 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
             || layout.AddButtonRect.Length < 4
             || layout.UpgradeButtonRect.Length < 4)
         {
-            return Task.FromResult<UpgradeMenuSnapshot?>(null);
+            return null;
         }
 
-        var regions = new List<int[]>
+        // Fast path: the pixel probe says the menu area did not change since the last OCR read,
+        // so the cached snapshot is still exact. This turns the executor's polling loops into
+        // cheap captures instead of re-running OCR on every poll.
+        var probeStandardRect = UpgradeProbeStandardRect(layout);
+        if (probeStandardRect.Width > 0 && probeStandardRect.Height > 0)
         {
-            layout.MenuTitleRect,
-            layout.LevelRect,
-            layout.XpRect,
-            layout.PreviewLevelRect,
-            layout.StatusRect,
-            layout.AddButtonRect,
-            layout.UpgradeButtonRect,
-        };
+            var probe = CaptureUpgradeProbe(profile, probeStandardRect);
+            if (_upgradeProbeSignature is not null
+                && !WarehousePanelChangeProbe.Compare(_upgradeProbeSignature, probe).Changed)
+            {
+                return _upgradeSnapshot;
+            }
+
+            if (_upgradeSnapshot is null
+                && _upgradeClosedProbe is not null
+                && Environment.TickCount64 - _upgradeClosedProbeAt < UpgradeClosedProbeTtlMs
+                && !WarehousePanelChangeProbe.Compare(_upgradeClosedProbe, probe).Changed)
+            {
+                return null;
+            }
+
+            var settled = await WaitForUpgradeProbeStableAsync(profile, probeStandardRect, probe, cancellationToken)
+                .ConfigureAwait(false);
+            var watch = Stopwatch.StartNew();
+            var fresh = RecognizeUpgradeMenu(layout);
+            Log($"upgrade: menu OCR {watch.ElapsedMilliseconds} ms ({(fresh is null ? "closed" : "open")})");
+            if (fresh is null)
+            {
+                _upgradeSnapshot = null;
+                _upgradeProbeSignature = null;
+                _upgradeClosedProbe = settled;
+                _upgradeClosedProbeAt = Environment.TickCount64;
+                return null;
+            }
+
+            _upgradeSnapshot = fresh;
+            _upgradeProbeSignature = settled;
+            _upgradeClosedProbe = null;
+            return fresh;
+        }
+
+        return RecognizeUpgradeMenu(layout);
+    }
+
+    private void ResetUpgradeMenuCache()
+    {
+        _upgradeSnapshot = null;
+        _upgradeProbeSignature = null;
+        _upgradeClosedProbe = null;
+        _upgradeClosedProbeAt = 0;
+        ResetUpgradeMenuState();
+    }
+
+    /// <summary>Clears the per-menu-session static OCR cache and button-label verifications.</summary>
+    private void ResetUpgradeMenuState()
+    {
+        _addButtonVerified = false;
+        _upgradeButtonVerified = false;
+        _upgradeStaticVerified = false;
+        _upgradeTitleText = string.Empty;
+        _upgradeSetKey = null;
+        _upgradeSlotNumber = null;
+        _upgradeAddText = string.Empty;
+        _upgradeUpgradeText = string.Empty;
+    }
+
+    private static Rectangle UpgradeProbeStandardRect(UpgradeLayout layout)
+    {
+        var rects = new List<int[]> { layout.LevelRect, layout.XpRect, layout.PreviewLevelRect, layout.StatusRect };
+        if (layout.MaterialRects is not null)
+        {
+            rects.AddRange(layout.MaterialRects.Where(rect => rect is not null && rect.Length >= 4).Take(3));
+        }
+
+        if (layout.CreditsRect.Length >= 4)
+        {
+            rects.Add(layout.CreditsRect);
+        }
+
+        var left = int.MaxValue;
+        var top = int.MaxValue;
+        var right = int.MinValue;
+        var bottom = int.MinValue;
+        foreach (var rect in rects)
+        {
+            if (rect.Length < 4)
+            {
+                continue;
+            }
+
+            left = Math.Min(left, Math.Min(rect[0], rect[2]));
+            top = Math.Min(top, Math.Min(rect[1], rect[3]));
+            right = Math.Max(right, Math.Max(rect[0], rect[2]));
+            bottom = Math.Max(bottom, Math.Max(rect[1], rect[3]));
+        }
+
+        return left >= right || top >= bottom
+            ? Rectangle.Empty
+            : Rectangle.FromLTRB(left, top, right, bottom);
+    }
+
+    private WarehousePanelSignature CaptureUpgradeProbe(ScanProfile profile, Rectangle standardProbeRect)
+    {
+        var client = _window!.ClientScreenRect;
+        var scaleX = client.Width / (double)profile.StandardScreen[0];
+        var scaleY = client.Height / (double)profile.StandardScreen[1];
+        var left = (int)Math.Round(standardProbeRect.Left * scaleX);
+        var top = (int)Math.Round(standardProbeRect.Top * scaleY);
+        var right = (int)Math.Round(standardProbeRect.Right * scaleX);
+        var bottom = (int)Math.Round(standardProbeRect.Bottom * scaleY);
+        var screenRect = new Rectangle(
+            client.X + left,
+            client.Y + top,
+            Math.Max(1, right - left),
+            Math.Max(1, bottom - top));
+        using var bitmap = _window.Capture(screenRect);
+        return WarehousePanelChangeProbe.Capture(
+            bitmap,
+            new Rectangle(0, 0, bitmap.Width, bitmap.Height),
+            UpgradeProbeStridePixels);
+    }
+
+    private async Task<WarehousePanelSignature> WaitForUpgradeProbeStableAsync(
+        ScanProfile profile,
+        Rectangle standardProbeRect,
+        WarehousePanelSignature initial,
+        CancellationToken cancellationToken)
+    {
+        var current = initial;
+        var stableSamples = 0;
+        var watch = Stopwatch.StartNew();
+        while (watch.ElapsedMilliseconds < UpgradeSettleMaxMs)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await Task.Delay(UpgradeSettlePollMs, cancellationToken).ConfigureAwait(false);
+            var next = CaptureUpgradeProbe(profile, standardProbeRect);
+            if (!WarehousePanelChangeProbe.Compare(current, next).Changed)
+            {
+                stableSamples++;
+                current = next;
+                if (stableSamples >= UpgradeSettleStableSamples)
+                {
+                    return current;
+                }
+            }
+            else
+            {
+                stableSamples = 0;
+                current = next;
+            }
+        }
+
+        return current;
+    }
+
+    private UpgradeMenuSnapshot? RecognizeUpgradeMenu(UpgradeLayout layout)
+    {
         var materialRects = (layout.MaterialRects ?? new List<int[]>())
             .Where(rect => rect is not null && rect.Length >= 4)
             .Take(3)
             .ToList();
-        regions.AddRange(materialRects);
         var hasCredits = layout.CreditsRect.Length >= 4;
-        if (hasCredits)
+
+        string titleText;
+        string levelText;
+        string xpText;
+        string previewText;
+        string statusText;
+        string addText;
+        string upgradeText;
+        string[] texts;
+        int materialsStart;
+        int creditsIndex;
+
+        if (!_upgradeStaticVerified)
         {
-            regions.Add(layout.CreditsRect);
+            // First read of a menu session: read every field including the static title and the
+            // button labels, and cache them so animation polls only re-read the changing cells.
+            var regions = new List<int[]>
+            {
+                layout.MenuTitleRect,
+                layout.LevelRect,
+                layout.XpRect,
+                layout.PreviewLevelRect,
+                layout.StatusRect,
+                layout.AddButtonRect,
+                layout.UpgradeButtonRect,
+            };
+            regions.AddRange(materialRects);
+            if (hasCredits)
+            {
+                regions.Add(layout.CreditsRect);
+            }
+
+            texts = RecognizeStandardRects(regions);
+            titleText = texts[0];
+            levelText = texts[1];
+            xpText = texts[2];
+            previewText = texts[3];
+            statusText = texts[4];
+            addText = texts[5];
+            upgradeText = texts[6];
+            materialsStart = 7;
+            creditsIndex = hasCredits ? 7 + materialRects.Count : -1;
+            if (!UpgradeUiText.LooksLikeUpgradeMenu(addText, upgradeText, statusText))
+            {
+                ResetUpgradeMenuState();
+                return null;
+            }
+
+            var parsed = DiscPanelText.ParseTitle(titleText);
+            var setKey = parsed.SetName.Length > 0 ? DriveDiscFilterMatcher.MatchSetName(_catalogs, parsed.SetName) : null;
+            _upgradeTitleText = titleText;
+            _upgradeSetKey = setKey;
+            _upgradeSlotNumber = parsed.Slot;
+            _upgradeAddText = addText;
+            _upgradeUpgradeText = upgradeText;
+            _upgradeStaticVerified = true;
+            _addButtonVerified = UpgradeUiText.LooksLikeAddUntilNextStage(addText);
+            _upgradeButtonVerified = UpgradeUiText.LooksLikeUpgradeButton(upgradeText);
+        }
+        else
+        {
+            // Cached menu session: OCR only the changing cells. Menu presence is confirmed by the
+            // status/hint line; if that OCR misses, fall back to the button labels before deciding
+            // the menu closed.
+            var regions = new List<int[]>
+            {
+                layout.LevelRect,
+                layout.XpRect,
+                layout.PreviewLevelRect,
+                layout.StatusRect,
+            };
+            regions.AddRange(materialRects);
+            if (hasCredits)
+            {
+                regions.Add(layout.CreditsRect);
+            }
+
+            texts = RecognizeStandardRects(regions);
+            levelText = texts[0];
+            xpText = texts[1];
+            previewText = texts[2];
+            statusText = texts[3];
+            materialsStart = 4;
+            creditsIndex = hasCredits ? 4 + materialRects.Count : -1;
+            if (!UpgradeUiText.LooksLikeUpgradeMenu(null, null, statusText))
+            {
+                var check = RecognizeStandardRects([layout.AddButtonRect, layout.UpgradeButtonRect, layout.StatusRect]);
+                if (!UpgradeUiText.LooksLikeUpgradeMenu(check[0], check[1], check[2]))
+                {
+                    ResetUpgradeMenuState();
+                    return null;
+                }
+
+                statusText = check[2];
+                if (UpgradeUiText.LooksLikeAddUntilNextStage(check[0]))
+                {
+                    _upgradeAddText = check[0];
+                    _addButtonVerified = true;
+                }
+
+                if (UpgradeUiText.LooksLikeUpgradeButton(check[1]))
+                {
+                    _upgradeUpgradeText = check[1];
+                    _upgradeButtonVerified = true;
+                }
+            }
+
+            titleText = _upgradeTitleText;
+            addText = _upgradeAddText;
+            upgradeText = _upgradeUpgradeText;
         }
 
-        var texts = RecognizeStandardRects(regions);
-        var titleText = texts[0];
-        var levelText = texts[1];
-        var xpText = texts[2];
-        var previewText = texts[3];
-        var statusText = texts[4];
-        var addText = texts[5];
-        var upgradeText = texts[6];
-
-        if (!UpgradeUiText.LooksLikeUpgradeMenu(addText, upgradeText, statusText))
-        {
-            // The menu is gone: do not reuse the label checks on the next press.
-            _addButtonVerified = false;
-            _upgradeButtonVerified = false;
-            return Task.FromResult<UpgradeMenuSnapshot?>(null);
-        }
-
-        var parsed = DiscPanelText.ParseTitle(titleText);
-        var setKey = parsed.SetName.Length > 0 ? DriveDiscFilterMatcher.MatchSetName(_catalogs, parsed.SetName) : null;
         int? currentLevel = UpgradeUiText.TryParseLevel(levelText, out var current) ? current : null;
         int? previewLevel = UpgradeUiText.TryParseLevel(previewText, out var preview) ? preview : null;
         var atLimit = UpgradeUiText.LooksLikeUpgradeLimit(statusText) || UpgradeUiText.LooksLikeMax(xpText);
         var materials = new List<UpgradeMaterialCounter>();
         for (var i = 0; i < materialRects.Count; i++)
         {
-            var text = 7 + i < texts.Length ? texts[7 + i] : string.Empty;
+            var text = materialsStart + i < texts.Length ? texts[materialsStart + i] : string.Empty;
             materials.Add(UpgradeUiText.TryParseCounter(text, out var selected, out var owned)
                 ? new UpgradeMaterialCounter(text.Trim(), selected, owned)
                 : new UpgradeMaterialCounter(text.Trim(), null, null));
         }
 
-        var creditsText = hasCredits && 7 + materialRects.Count < texts.Length
-            ? texts[7 + materialRects.Count]
+        var creditsText = creditsIndex >= 0 && creditsIndex < texts.Length
+            ? texts[creditsIndex]
             : string.Empty;
         long? creditsOwned = null;
         long? creditsRequired = null;
@@ -388,10 +671,10 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
             creditsRequired = requiredCredits;
         }
 
-        var snapshot = new UpgradeMenuSnapshot(
+        return new UpgradeMenuSnapshot(
             titleText,
-            setKey,
-            parsed.Slot,
+            _upgradeSetKey,
+            _upgradeSlotNumber,
             currentLevel,
             previewLevel,
             xpText,
@@ -403,7 +686,6 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
             creditsText.Trim(),
             creditsOwned,
             creditsRequired);
-        return Task.FromResult<UpgradeMenuSnapshot?>(snapshot);
     }
 
     public async Task<UpgradeStepResult> PressAddUntilNextStageAsync(CancellationToken cancellationToken)
@@ -993,6 +1275,8 @@ public sealed class GameEquipmentActionSource : IEquipmentActionSource, IUpgrade
         _sessionAgent = null;
         _sessionSlot = 0;
         _slotListOpen = false;
+        _enhanceButtonVerified = false;
+        ResetUpgradeMenuCache();
     }
 
     private void Log(string message)

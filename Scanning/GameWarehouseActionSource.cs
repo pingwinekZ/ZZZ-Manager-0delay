@@ -83,6 +83,16 @@ public sealed class GameWarehouseActionSource : IWarehouseActionSource, IWarehou
 
             // Let the activation settle so the filter clicks reach the game window.
             await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+
+            // The filter controls only exist on Drive Disc Storage. Filters are applied before the
+            // warehouse scan, so open storage here too instead of relying on the scan to do it.
+            var navError = await GetNavigator().EnsureStorageOpenAsync(cancellationToken).ConfigureAwait(false);
+            if (navError is not null)
+            {
+                Log($"warehouse filter: {navError}");
+                return FilterApplyResult.Failed(navError, false);
+            }
+
             return await controller.ApplyAsync(FilterContext.Warehouse, sets, partitions, cancellationToken)
                 .ConfigureAwait(false);
         }

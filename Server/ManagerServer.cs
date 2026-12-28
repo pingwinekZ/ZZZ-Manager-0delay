@@ -9,7 +9,8 @@ namespace ZZZManager.Server;
 /// <summary>
 /// Small loopback HTTP/1.1 server implementing the website's local API contract:
 /// <c>GET /health</c>, <c>GET /status</c>, <c>GET /result?jobId=</c>, <c>POST /lock</c>,
-/// <c>POST /dismantle</c>, <c>POST /equip</c>, <c>POST /tune</c> and <c>POST /upgrade</c>. Uses a plain <see cref="TcpListener"/> on
+/// <c>POST /dismantle</c>, <c>POST /equip</c>, <c>POST /tune</c>, <c>POST /upgrade</c> and
+/// <c>POST /minmax</c> (min-max indicator hold). Uses a plain <see cref="TcpListener"/> on
 /// 127.0.0.1 so it needs no admin rights and no ASP.NET runtime. One request per connection
 /// (<c>Connection: close</c>).
 /// </summary>
@@ -457,26 +458,27 @@ public sealed class ManagerServer : IDisposable
                 "/health" => Response.Json(200, BuildHealth()),
                 "/status" => Response.Json(200, _engine.GetStatus()),
                 "/result" => HandleResult(request.Query),
-                "/lock" or "/dismantle" or "/equip" or "/tune" or "/upgrade" or "/dismantle-discarded" => Response.Json(405, new ErrorResponse("Method not allowed")),
+                "/lock" or "/dismantle" or "/equip" or "/tune" or "/upgrade" or "/dismantle-discarded" or "/minmax" => Response.Json(405, new ErrorResponse("Method not allowed")),
                 _ => Response.Json(404, new ErrorResponse("Not found")),
             };
         }
 
         if (request.Method == "POST")
         {
-            if (path is not ("/lock" or "/dismantle" or "/equip" or "/tune" or "/upgrade" or "/dismantle-discarded"))
+            var isMinMax = path == "/minmax";
+            if (!isMinMax && path is not ("/lock" or "/dismantle" or "/equip" or "/tune" or "/upgrade" or "/dismantle-discarded"))
             {
                 return path is "/health" or "/status" or "/result"
                     ? Response.Json(405, new ErrorResponse("Method not allowed"))
                     : Response.Json(404, new ErrorResponse("Not found"));
             }
 
-            if (!_settings.Enabled)
+            if (!isMinMax && !_settings.Enabled)
             {
                 return Response.Json(503, new ErrorResponse("Manager is paused"));
             }
 
-            if (_engine.IsBusy)
+            if (!isMinMax && _engine.IsBusy)
             {
                 return Response.Json(409, new ErrorResponse("Manager is busy with another job"));
             }
@@ -484,6 +486,11 @@ public sealed class ManagerServer : IDisposable
             if (request.Body.Length == 0 || string.IsNullOrWhiteSpace(Encoding.UTF8.GetString(request.Body)))
             {
                 return Response.Json(400, new ErrorResponse("Request body is required"));
+            }
+
+            if (isMinMax)
+            {
+                return HandleMinMax(request.Body);
             }
 
             return path switch
@@ -510,6 +517,31 @@ public sealed class ManagerServer : IDisposable
     private static T? Deserialize<T>(byte[] body)
     {
         return JsonSerializer.Deserialize<T>(body, JsonDefaults.Read);
+    }
+
+    private Response HandleMinMax(byte[] body)
+    {
+        MinMaxRequest? request;
+        try
+        {
+            request = Deserialize<MinMaxRequest>(body);
+        }
+        catch (JsonException ex)
+        {
+            return Response.Json(400, new ErrorResponse($"Invalid JSON: {ex.Message}"));
+        }
+        catch (NotSupportedException ex)
+        {
+            return Response.Json(400, new ErrorResponse($"Invalid request: {ex.Message}"));
+        }
+
+        if (request?.Active is not { } active)
+        {
+            return Response.Json(400, new ErrorResponse("active is required"));
+        }
+
+        _engine.SetMinMaxHold(active);
+        return Response.Json(200, new MinMaxStateResponse { Active = active });
     }
 
     private Response HandlePost(byte[] body, Func<byte[], JobAcceptResult> accept)

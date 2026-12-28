@@ -207,6 +207,7 @@ public sealed class MainForm : Form
         {
             UseInGameFilters = _managerSettings.UseInGameFilters,
             Log = AppendManagerLog,
+            LiveMaterialsProvider = () => _zodFeed.Status == ZodFeedStatus.Connected ? _zodFeed.Context.Materials : null,
         };
         _dismantleSource = new GameDismantleActionSource(scanOptions, _catalogs, AppendManagerLog, _waitTelemetry);
         _dismantleExecutor = new DiscDismantleExecutor(_dismantleSource)

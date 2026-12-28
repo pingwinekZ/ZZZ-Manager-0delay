@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using ZZZManager.Core;
 
 namespace ZZZManager.Scanning;
@@ -201,16 +202,19 @@ public sealed class DriveDiscTuneExecutor : IInstructionExecutor, IDisposable
         try
         {
             Log?.Invoke($"tune: starting {description}");
+            var stepWatch = Stopwatch.StartNew();
             var nav = await _source.EnsureCustomizationMainAsync(cancellationToken).ConfigureAwait(false);
             if (!nav.Ok)
             {
                 return Fail(nav);
             }
+            Log?.Invoke($"tune: customization main ready ({stepWatch.ElapsedMilliseconds} ms)");
 
+            stepWatch.Restart();
             var currentSet = await _source.ReadCurrentSetAsync(cancellationToken).ConfigureAwait(false);
             if (string.Equals(currentSet, setKey, StringComparison.OrdinalIgnoreCase))
             {
-                Log?.Invoke($"tune: orientation set {setKey} is already selected");
+                Log?.Invoke($"tune: orientation set {setKey} is already selected ({stepWatch.ElapsedMilliseconds} ms)");
             }
             else
             {
@@ -219,19 +223,23 @@ public sealed class DriveDiscTuneExecutor : IInstructionExecutor, IDisposable
                 {
                     return Fail(setResult);
                 }
+                Log?.Invoke($"tune: orientation set {setKey} selected ({stepWatch.ElapsedMilliseconds} ms)");
             }
 
+            stepWatch.Restart();
             var partition = await _source.SelectPartitionAsync(slotNumber, cancellationToken).ConfigureAwait(false);
             if (!partition.Ok)
             {
                 return Fail(partition);
             }
+            Log?.Invoke($"tune: partition selected ({stepWatch.ElapsedMilliseconds} ms)");
 
             // Partitions 1-3 have fixed main stats and no main-stat grid; only substats can be
             // selected there. Partitions 4-6 (and random) may orient a main stat; an empty main
             // stat keeps the game's random main stat.
             if (selectableMainStat.Length > 0 || substats.Count > 0)
             {
+                stepWatch.Restart();
                 var open = await _source.OpenStatsSelectionAsync(cancellationToken).ConfigureAwait(false);
                 if (!open.Ok)
                 {
@@ -261,10 +269,12 @@ public sealed class DriveDiscTuneExecutor : IInstructionExecutor, IDisposable
                 {
                     return Fail(confirm);
                 }
+                Log?.Invoke($"tune: stats selected and confirmed ({stepWatch.ElapsedMilliseconds} ms)");
             }
 
             // Cost check before spending: read the tuning currency balance and the Tune cost
             // shown on the main screen. A readable shortfall stops before Tune is pressed.
+            stepWatch.Restart();
             var costNote = string.Empty;
             var cost = await _source.ReadCostAsync(instruction.TuneCount, cancellationToken).ConfigureAwait(false);
             if (cost is not null)
@@ -285,17 +295,21 @@ public sealed class DriveDiscTuneExecutor : IInstructionExecutor, IDisposable
                 }
             }
 
+            var tuneWatch = Stopwatch.StartNew();
             var tune = await _source.PressTuneAsync(instruction.TuneCount, cancellationToken).ConfigureAwait(false);
             if (!tune.Ok)
             {
                 return Fail(tune);
             }
+            Log?.Invoke($"tune: Tune x{instruction.TuneCount:00} pressed and Tuning Results verified ({tuneWatch.ElapsedMilliseconds} ms)");
 
+            stepWatch.Restart();
             var afterResult = await _source.ChooseAfterAsync(after, cancellationToken).ConfigureAwait(false);
             if (!afterResult.Ok)
             {
                 return Fail(afterResult);
             }
+            Log?.Invoke($"tune: after-action {after} done ({stepWatch.ElapsedMilliseconds} ms)");
 
             Log?.Invoke($"tune: created {description}; results verified and pressed {(after == "again" ? "Tune Again" : "Return")}");
             return InstructionExecutionResult.Success(

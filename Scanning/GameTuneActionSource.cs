@@ -17,7 +17,7 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
     private const int MaxDialogPages = 14;
     private const double SelectedBlueThreshold = 0.30;
 
-    private const int PollMs = 150;
+    private const int PollMs = 40;
     private const int ScreenChangeTimeoutMs = 4000;
     private const int PartitionChangeTimeoutMs = 2000;
     private const int StatToggleTimeoutMs = 1500;
@@ -1630,7 +1630,7 @@ public sealed class GameTuneActionSource : ITuneActionSource, IDisposable
         _window!.MoveCursor(screen);
         await DelayAsync(120, cancellationToken).ConfigureAwait(false);
         _window.LeftClickCurrent(Math.Max(140, profile.ClickDelayMs));
-        await DelayAsync(80, cancellationToken).ConfigureAwait(false);
+        await DelayAsync(40, cancellationToken).ConfigureAwait(false);
     }
 
     private Point ToScreenPoint(int[] standardPoint, ScanProfile profile)

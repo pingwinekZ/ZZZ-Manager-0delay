@@ -1236,7 +1236,7 @@ public sealed class UserMainForm : Form
         _portBox.Enabled = !running && !_populating;
         _cancelJobButton.Enabled = _jobEngine.IsBusy;
 
-        if (_jobEngine.IsBusy)
+        if (_jobEngine.IsIndicatorActive)
         {
             EnsureJobIndicator().ShowForJob();
         }

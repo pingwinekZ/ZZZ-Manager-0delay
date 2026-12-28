@@ -6,7 +6,8 @@ using ZZZManager.Core;
 namespace ZZZManager.Ui;
 
 /// <summary>
-/// Small always-on-top animated GIF shown while a job is running. The window is click-through
+/// Small always-on-top animated GIF shown while a job is running or a min-max run is between
+/// jobs. The window is click-through
 /// (<c>WS_EX_TRANSPARENT</c> + <c>WM_NCHITTEST</c>), never activates (<c>WS_EX_NOACTIVATE</c>,
 /// no taskbar button) and is excluded from screen capture (<c>WDA_EXCLUDEFROMCAPTURE</c>). It is
 /// never hidden or re-shown during game capture, so the animation stays steady. If Windows does

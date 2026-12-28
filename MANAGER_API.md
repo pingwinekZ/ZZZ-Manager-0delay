@@ -77,7 +77,7 @@ on separate tabs.
 | Activity log | Shows server events, job progress and errors. |
 | Open logs folder | Opens `Data\diagnostics`, where failed instructions save their last screen image, short log and state JSON. |
 | Export diagnostics… | Saves a zip with the `Data\diagnostics` files, `manager_settings.json`, `error.log` and a short `summary.txt`. |
-| Job indicator | While a job runs, the animated GIF `Data\indicator.gif` bounces inside the screen edges. It is click-through, never takes focus, has no taskbar button, is excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), and stays visible during game capture (it is never hidden or re-shown, so it does not flicker); if Windows cannot exclude it from capture, it is not shown. |
+| Job indicator | While a job runs, the animated GIF `Data\indicator.gif` bounces inside the screen edges. A min-max run holds it visible during the pauses between its jobs (`POST /minmax`, or `"minMax": true` on its jobs) until released or two minutes without activity. It is click-through, never takes focus, has no taskbar button, is excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), and stays visible during game capture (it is never hidden or re-shown, so it does not flicker); if Windows cannot exclude it from capture, it is not shown. |
 
 Settings are saved to `Data\manager_settings.json` next to `ZZZManager.exe`. If settings cannot
 be read, defaults are used. Unreadable crash details from the UI are written to `Data\error.log`.
@@ -140,6 +140,13 @@ except result statuses and summary counters, which use the snake_case names belo
 | `POST /equip` | `{"equip":[{"disc":DiscDto,"location":"agentKey"}]}` | `202 {"jobId":"...","total":n}` |
 | `POST /tune` | `{"tune":[TuneInstruction]}` | `202 {"jobId":"...","total":n}` |
 | `POST /upgrade` | `{"upgrade":[UpgradeInstruction]}` | `202 {"jobId":"...","total":n}` |
+| `POST /minmax` | `{"active":true\|false}` | `200 {"active":true\|false}`; holds/releases the indicator between min-max jobs |
+
+Any job request (`/lock`, `/dismantle`, `/dismantle-discarded`, `/equip`, `/tune`, `/upgrade`) also accepts an
+optional `"minMax": true` field. It starts or refreshes the same min-max indicator hold for that job and
+keeps the indicator visible after the job finishes until the next job, `POST /minmax` with
+`{"active":false}`, or two minutes without activity. The website's min-max optimizer sends both the
+session start/release and the job flag.
 
 `/lock` requires at least one entry across `lock`, `unlock`, `dismantle` and `unmark`.
 `dismantle` and `unmark` are optional: the website merges triage locks and discards into one
@@ -309,17 +316,19 @@ agent keys are rejected with `400`.
   stage** until the preview level reaches the target and presses **Upgrade**. It repeats
   Add/Upgrade until the current level reaches the target level, checks the new level, closes
   the menu and returns `success`. EXP materials and Credits are consumed by the game.
-- Material balance and cost checks: the Enhance menu shows three EXP material counters
-  (`selected/owned`, for example `243/343`) and a Credits counter (`owned/required`, for
-  example `12762676/68400`). Before clicking **Upgrade**, the executor checks each readable
-  counter: when a required amount is above the owned balance, it returns `ui_error` and does not
-  click **Upgrade**. The success message reports the EXP materials used and the Credits used
-  (difference between the first and last menu reads). Unreadable counters are reported as such
-  and do not block the upgrade.
+- Material balance and cost checks: owned EXP material balances (Molded, Crystallized and Ether
+  Plating Agent) and Dennies come from the packet-capture live export
+  (`ws://127.0.0.1:23313/ws`, `materials` object), never from OCR of the on-screen balance
+  counters. The Enhance menu only supplies the selected EXP material counts and the Credits
+  required for the upgrade. Before clicking **Upgrade**, the executor compares the selected and
+  required amounts with the live balances: when a requirement is above the owned balance, it
+  returns `ui_error` and does not click **Upgrade**. Missing live balances or unreadable
+  requirements do not block the upgrade. The success message reports the EXP materials used and
+  the Credits used.
 - Dry run finds and selects the disc, opens the Enhance menu read-only to check the costs, reads
-  the disc level and material/Credits balances, closes the menu and stops without clicking
-  **Add until next stage** or **Upgrade** (`ui_error` with a verify-only message that includes
-  the balances, like `/equip` dry run).
+  the disc level and the live-exports material/Credits balances, closes the menu and stops
+  without clicking **Add until next stage** or **Upgrade** (`ui_error` with a verify-only message
+  that includes the balances, like `/equip` dry run).
 - `disc.id` is the correlation id and is echoed in `results[].id`.
 - The executor waits until the menu stops changing after each click: the XP and level numbers
   count up during the game's animation, and a half-counted value is never used to decide. If

@@ -43,6 +43,31 @@ public sealed class ZodWengine
 }
 
 /// <summary>
+/// Captured material balances carried by the live feed (<c>materials</c> in
+/// <c>zzz-export/src/zod.rs</c>). Each key is null when the capture has not seen that item yet.
+/// </summary>
+public sealed class ZodMaterials
+{
+    public long? Dennies { get; set; }
+    public long? MoldedPlatingAgent { get; set; }
+    public long? CrystallizedPlatingAgent { get; set; }
+    public long? EtherPlatingAgent { get; set; }
+    public long? HifiMasterCopy { get; set; }
+
+    /// <summary>
+    /// The owned balance of the Enhance menu EXP material at <paramref name="index"/> (left to
+    /// right: Molded, Crystallized and Ether Plating Agent), or null when not captured.
+    /// </summary>
+    public long? DriveDiscExpOwned(int index) => index switch
+    {
+        0 => MoldedPlatingAgent,
+        1 => CrystallizedPlatingAgent,
+        2 => EtherPlatingAgent,
+        _ => null,
+    };
+}
+
+/// <summary>
 /// A ZOD snapshot as broadcast over the live feed (<c>ws://127.0.0.1:23313/ws</c>).
 /// A category is null when the capture app has no data for it (it is left untouched by the site).
 /// </summary>
@@ -55,6 +80,7 @@ public sealed class ZodSnapshot
     public List<ZodCharacter>? Characters { get; set; }
     public List<ZodDisc>? Discs { get; set; }
     public List<ZodWengine>? Wengines { get; set; }
+    public ZodMaterials? Materials { get; set; }
     public int? PlayerUid { get; set; }
 
     public static ZodSnapshot? Parse(string json)
@@ -128,12 +154,18 @@ public sealed class ZodInventoryContext
     public IReadOnlyList<DiscDto> Discs { get; }
     public DateTime? UpdatedAt { get; }
     public string? PlayerUid { get; }
+    public ZodMaterials? Materials { get; }
 
-    private ZodInventoryContext(IReadOnlyList<DiscDto> discs, DateTime? updatedAt, string? playerUid)
+    private ZodInventoryContext(
+        IReadOnlyList<DiscDto> discs,
+        DateTime? updatedAt,
+        string? playerUid,
+        ZodMaterials? materials = null)
     {
         Discs = discs;
         UpdatedAt = updatedAt;
         PlayerUid = playerUid;
+        Materials = materials;
     }
 
     public static ZodInventoryContext Empty { get; } = new(Array.Empty<DiscDto>(), null, null);
@@ -143,7 +175,8 @@ public sealed class ZodInventoryContext
         return new ZodInventoryContext(
             snapshot.ToDiscDtos(),
             receivedAt ?? DateTime.Now,
-            snapshot.PlayerUid?.ToString());
+            snapshot.PlayerUid?.ToString(),
+            snapshot.Materials);
     }
 
     public int CountBySet(string setKey)

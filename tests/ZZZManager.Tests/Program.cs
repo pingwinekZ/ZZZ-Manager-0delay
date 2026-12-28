@@ -69,6 +69,7 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         await RunAsync("job engine: failure diagnostics hook", TestJobFailureHook);
 
         await RunAsync("server: health, CORS, preflight, idle status", TestServerBasics);
+        await RunAsync("server: min-max job indicator hold", TestMinMaxIndicator);
         await RunAsync("server: lock job lifecycle and result summary", TestLockJobLifecycle);
         await RunAsync("server: merged lock + discard triage job lifecycle", TestMergedTriageJobLifecycle);
         await RunAsync("server: busy -> 409 and running progress", TestBusyAndProgress);
@@ -1647,7 +1648,13 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
                   "uid": 1234
                 }
               ],
-              "wengines": null
+              "wengines": null,
+              "materials": {
+                "dennies": 12762676,
+                "moldedPlatingAgent": 343,
+                "crystallizedPlatingAgent": 133,
+                "etherPlatingAgent": 298
+              }
             }
             """;
         var snapshot = ZodSnapshot.Parse(json);
@@ -1667,7 +1674,12 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         AssertEqual<string?>(null, context.PlayerUid, "context without player uid");
         AssertEqual(1, context.CountBySet("WoodpeckerElectro"), "count by set");
         AssertEqual(1, context.CountLocked(), "count locked");
+        AssertEqual<long?>(12762676, context.Materials?.Dennies, "live feed dennies");
+        AssertEqual<long?>(343, context.Materials?.MoldedPlatingAgent, "live feed molded plating agent");
+        AssertEqual<long?>(133, context.Materials?.DriveDiscExpOwned(1), "live feed crystallized plating agent");
+        AssertEqual<long?>(298, context.Materials?.EtherPlatingAgent, "live feed ether plating agent");
         AssertEqual(0, ZodInventoryContext.Empty.Discs.Count, "empty context");
+        AssertTrue(ZodInventoryContext.Empty.Materials is null, "empty context has no materials");
 
         var noDiscs = ZodSnapshot.Parse("{\"format\":\"ZOD\",\"version\":1,\"discs\":null,\"characters\":null}");
         AssertTrue(noDiscs is not null, "snapshot with null categories parsed");
@@ -4013,6 +4025,68 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         AssertEqual(400, (await SendAsync(host.Http, HttpMethod.Get, "/result")).Status, "missing jobId 400");
     }
 
+    private static async Task TestMinMaxIndicator()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var host = TestHost.Start(async (instruction, context, ct) =>
+        {
+            await gate.Task.WaitAsync(ct);
+            return InstructionExecutionResult.Success();
+        });
+
+        AssertEqual(false, host.Engine.IsIndicatorActive, "indicator idle before any job");
+
+        // Explicit min-max session start keeps the indicator active while idle, and release hides it.
+        var start = await SendAsync(host.Http, HttpMethod.Post, "/minmax", "{\"active\":true}");
+        AssertEqual(200, start.Status, $"min-max start status ({start.Body})");
+        AssertContains(start.Body, "\"active\":true", "min-max start response");
+        AssertEqual(true, host.Engine.IsIndicatorActive, "indicator held during min-max pause");
+        var stop = await SendAsync(host.Http, HttpMethod.Post, "/minmax", "{\"active\":false}");
+        AssertEqual(200, stop.Status, $"min-max stop status ({stop.Body})");
+        AssertContains(stop.Body, "\"active\":false", "min-max stop response");
+        AssertEqual(false, host.Engine.IsIndicatorActive, "indicator released by min-max stop");
+
+        var missingActive = await SendAsync(host.Http, HttpMethod.Post, "/minmax", "{}");
+        AssertEqual(400, missingActive.Status, "min-max missing active 400");
+        var badJson = await SendAsync(host.Http, HttpMethod.Post, "/minmax", "not json");
+        AssertEqual(400, badJson.Status, "min-max bad JSON 400");
+        AssertEqual(405, (await SendAsync(host.Http, HttpMethod.Get, "/minmax")).Status, "min-max GET 405");
+
+        // A job flagged minMax keeps the indicator on after completion so the next job can follow.
+        var minMaxPost = await SendAsync(
+            host.Http,
+            HttpMethod.Post,
+            "/lock",
+            JsonSerializer.Serialize(new LockRequest
+            {
+                Lock = new() { MakeDisc("mm1") },
+                MinMax = true,
+            }));
+        AssertEqual(202, minMaxPost.Status, $"min-max job accepted ({minMaxPost.Body})");
+        using (var accepted = JsonDocument.Parse(minMaxPost.Body))
+        {
+            var jobId = accepted.RootElement.GetProperty("jobId").GetString()!;
+            gate.SetResult();
+            await WaitForCompletedAsync(host.Http, jobId);
+        }
+
+        AssertEqual(true, host.Engine.IsIndicatorActive, "min-max job holds indicator between jobs");
+        var release = await SendAsync(host.Http, HttpMethod.Post, "/minmax", "{\"active\":false}");
+        AssertEqual(200, release.Status, $"min-max release status ({release.Body})");
+        AssertEqual(false, host.Engine.IsIndicatorActive, "released after min-max job");
+
+        // A normal job must not revive the hold.
+        var normal = await SendAsync(host.Http, HttpMethod.Post, "/lock", LockJson(MakeDisc("n1")));
+        AssertEqual(202, normal.Status, $"normal job accepted ({normal.Body})");
+        using (var accepted = JsonDocument.Parse(normal.Body))
+        {
+            var jobId = accepted.RootElement.GetProperty("jobId").GetString()!;
+            await WaitForCompletedAsync(host.Http, jobId);
+        }
+
+        AssertEqual(false, host.Engine.IsIndicatorActive, "normal job does not hold indicator");
+    }
+
     private static async Task TestLockJobLifecycle()
     {
         var seen = new List<(JobInstruction Instruction, InstructionExecutionContext Context)>();
@@ -5866,6 +5940,13 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
         public string UpgradeButtonText { get; set; } = "Upgrade";
         public List<string> MaterialTexts { get; set; } = new() { "0/343", "0/133", "0/298" };
         public string CreditsText { get; set; } = "12762676/0";
+        public ZodMaterials? LiveMaterials { get; set; } = new()
+        {
+            Dennies = 12762676,
+            MoldedPlatingAgent = 343,
+            CrystallizedPlatingAgent = 133,
+            EtherPlatingAgent = 298,
+        };
         public List<string> Calls { get; } = new();
         public int OpenCalls { get; private set; }
         public int AddCalls { get; private set; }
@@ -6027,6 +6108,7 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
                 UpgradeResultTimeoutMs = 30,
                 MenuClosedConfirmMs = 0,
                 PollIntervalMs = 1,
+                LiveMaterialsProvider = () => source.LiveMaterials,
             };
         }
 
@@ -6158,14 +6240,47 @@ Run("probe: region capture matches full-frame probes", TestProbeRegionMapping);
             AssertContains(result.Message ?? "", "Upgrade was not clicked", "material shortage no-click note");
         }
 
-        // 8c. Cost check before Upgrade: a Credits shortage stops before Upgrade is clicked.
-        var creditShortage = new FakeUpgradeSource { CreditsText = "100/68400" };
+        // 8c. Cost check before Upgrade: a Credits shortage from the live feed stops before Upgrade is clicked.
+        var creditShortage = new FakeUpgradeSource
+        {
+            CreditsText = "12762676/68400",
+            LiveMaterials = new ZodMaterials
+            {
+                Dennies = 100,
+                MoldedPlatingAgent = 343,
+                CrystallizedPlatingAgent = 133,
+                EtherPlatingAgent = 298,
+            },
+        };
         using (var executor = MakeExecutor(creditShortage))
         {
             var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(), "ZhuYuan"));
             AssertEqual(InstructionOutcome.UiError, result.Outcome, "credit shortage is ui_error");
             AssertEqual(0, creditShortage.UpgradeCalls, "no Upgrade click when Credits are short");
-            AssertContains(result.Message ?? "", "Credits need 68400", "credit shortage message");
+            AssertContains(result.Message ?? "", "Credits need 68400 but only 100 is owned", "credit shortage message");
+        }
+
+        // 8d. The on-screen Credits balance is misread (issue #1): the live export balance decides.
+        var misreadCredits = new FakeUpgradeSource { CreditsText = "43688/45000" };
+        using (var executor = MakeExecutor(misreadCredits))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(), "ZhuYuan", UpgradeTargetLevel: 6));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "live Credits balance is used instead of OCR");
+            AssertEqual(1, misreadCredits.UpgradeCalls, "Upgrade clicked when the live balance covers the cost");
+        }
+
+        // 8e. No live material balance: the OCR-owned balances never block the upgrade.
+        var noLive = new FakeUpgradeSource
+        {
+            MaterialTexts = new() { "400/1", "0/1", "0/1" },
+            CreditsText = "1/684000",
+            LiveMaterials = null,
+        };
+        using (var executor = MakeExecutor(noLive))
+        {
+            var result = await Run(executor, new JobInstruction("up1", JobAction.Upgrade, MakeUpgradeDisc(), "ZhuYuan", UpgradeTargetLevel: 6));
+            AssertEqual(InstructionOutcome.Success, result.Outcome, "missing live balance does not block on OCR");
+            AssertEqual(1, noLive.UpgradeCalls, "Upgrade clicked without a live balance");
         }
 
         // 9. The Enhance menu shows a different disc (stale fingerprint) -> ui_error, no menu clicks.

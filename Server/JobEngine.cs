@@ -23,11 +23,18 @@ public sealed class JobEngine : IDisposable
 {
     private const int MaxStoredJobs = 100;
 
+    /// <summary>
+    /// How long a min-max indicator hold survives without manager activity. The optimizer waits at
+    /// most 30 seconds for a confirming snapshot between jobs; jobs refresh this lease.
+    /// </summary>
+    public const long MinMaxLeaseMs = 120_000;
+
     private sealed class JobRecord
     {
         public required string JobId { get; init; }
         public required string Operation { get; init; }
         public required List<JobInstruction> Instructions { get; init; }
+        public bool MinMax { get; init; }
         public List<InstructionResult> Results { get; } = new();
         public int Completed { get; set; }
         public string? Phase { get; set; }
@@ -44,6 +51,8 @@ public sealed class JobEngine : IDisposable
     private JobRecord? _activeJob;
     private JobRecord? _lastCompleted;
     private CancellationTokenSource? _activeCancellation;
+    private bool _minMaxHold;
+    private long _minMaxLeaseUntil;
     private bool _disposed;
 
     public event Action<string>? Log;
@@ -67,6 +76,56 @@ public sealed class JobEngine : IDisposable
             {
                 return _activeJob is not null;
             }
+        }
+    }
+
+    /// <summary>
+    /// True while the job indicator should be visible: a job is running, or a min-max run is
+    /// holding it during a pause between jobs (until released or its lease expires).
+    /// </summary>
+    public bool IsIndicatorActive
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _activeJob is not null || MinMaxLeaseActiveLocked();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Starts or releases the min-max indicator hold. Starting refreshes the lease; releasing hides
+    /// the indicator as soon as no job is running.
+    /// </summary>
+    public void SetMinMaxHold(bool active)
+    {
+        bool changed;
+        lock (_gate)
+        {
+            changed = _minMaxHold != active;
+            _minMaxHold = active;
+            _minMaxLeaseUntil = active ? Environment.TickCount64 + MinMaxLeaseMs : 0;
+        }
+
+        if (changed)
+        {
+            SafeLog(active
+                ? "Min-max indicator hold enabled."
+                : "Min-max indicator hold released.");
+        }
+    }
+
+    private bool MinMaxLeaseActiveLocked()
+    {
+        return _minMaxHold && Environment.TickCount64 < _minMaxLeaseUntil;
+    }
+
+    private void RefreshMinMaxLeaseLocked()
+    {
+        if (_minMaxHold)
+        {
+            _minMaxLeaseUntil = Environment.TickCount64 + MinMaxLeaseMs;
         }
     }
 
@@ -107,7 +166,7 @@ public sealed class JobEngine : IDisposable
                 instructions.Add(new JobInstruction(disc.Id!, JobAction.Unmark, disc, string.Empty));
             }
 
-            return AcceptUnderLock("lock", instructions);
+            return AcceptUnderLock("lock", instructions, request?.MinMax == true);
         }
     }
 
@@ -138,7 +197,7 @@ public sealed class JobEngine : IDisposable
                 instructions.Add(new JobInstruction(disc.Id!, JobAction.Unmark, disc, string.Empty));
             }
 
-            return AcceptUnderLock("dismantle", instructions);
+            return AcceptUnderLock("dismantle", instructions, request?.MinMax == true);
         }
     }
 
@@ -169,7 +228,7 @@ public sealed class JobEngine : IDisposable
             {
                 new(id, JobAction.DismantleDiscarded, disc, string.Empty),
             };
-            return AcceptUnderLock("dismantle-discarded", instructions);
+            return AcceptUnderLock("dismantle-discarded", instructions, request?.MinMax == true);
         }
     }
 
@@ -199,7 +258,7 @@ public sealed class JobEngine : IDisposable
                     entry.Location ?? string.Empty));
             }
 
-            return AcceptUnderLock("equip", instructions);
+            return AcceptUnderLock("equip", instructions, request?.MinMax == true);
         }
     }
 
@@ -243,7 +302,7 @@ public sealed class JobEngine : IDisposable
                 instructions.Add(new JobInstruction(entry.Id!, JobAction.Tune, disc, string.Empty, entry.Count, after));
             }
 
-            return AcceptUnderLock("tune", instructions);
+            return AcceptUnderLock("tune", instructions, request?.MinMax == true);
         }
     }
 
@@ -280,7 +339,7 @@ public sealed class JobEngine : IDisposable
                     UpgradeTargetLevel: entry.TargetLevel ?? 0));
             }
 
-            return AcceptUnderLock("upgrade", instructions);
+            return AcceptUnderLock("upgrade", instructions, request?.MinMax == true);
         }
     }
 
@@ -383,7 +442,7 @@ public sealed class JobEngine : IDisposable
         return null;
     }
 
-    private JobAcceptResult AcceptUnderLock(string operation, List<JobInstruction> instructions)
+    private JobAcceptResult AcceptUnderLock(string operation, List<JobInstruction> instructions, bool minMax)
     {
         var jobId = Guid.NewGuid().ToString("N");
         var job = new JobRecord
@@ -391,11 +450,30 @@ public sealed class JobEngine : IDisposable
             JobId = jobId,
             Operation = operation,
             Instructions = instructions,
+            MinMax = minMax,
         };
 
         _jobs[jobId] = job;
         _jobOrder.Enqueue(jobId);
         TrimStoredJobs();
+
+        if (minMax)
+        {
+            _minMaxHold = true;
+            RefreshMinMaxLeaseLocked();
+        }
+        else if (_minMaxHold)
+        {
+            if (MinMaxLeaseActiveLocked())
+            {
+                RefreshMinMaxLeaseLocked();
+            }
+            else
+            {
+                _minMaxHold = false;
+                _minMaxLeaseUntil = 0;
+            }
+        }
 
         var cancellation = new CancellationTokenSource();
         _activeCancellation = cancellation;
@@ -530,6 +608,29 @@ public sealed class JobEngine : IDisposable
                 _lastCompleted = job;
                 _activeCancellation?.Dispose();
                 _activeCancellation = null;
+
+                // A min-max job keeps its hold across the pause until the next job, unless the
+                // optimizer explicitly released it while this job was still running. Normal jobs
+                // only extend an already-live hold and never revive an expired one.
+                if (job.MinMax)
+                {
+                    if (_minMaxHold)
+                    {
+                        RefreshMinMaxLeaseLocked();
+                    }
+                }
+                else if (_minMaxHold)
+                {
+                    if (MinMaxLeaseActiveLocked())
+                    {
+                        RefreshMinMaxLeaseLocked();
+                    }
+                    else
+                    {
+                        _minMaxHold = false;
+                        _minMaxLeaseUntil = 0;
+                    }
+                }
             }
 
             if (_executor is IJobCleanupExecutor cleanup)
