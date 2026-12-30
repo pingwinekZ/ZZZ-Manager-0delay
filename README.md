@@ -1,3 +1,5 @@
+Sadly ZZZ dev team announced End of Service of Zenless Zone Zero and rebranded to Honkai Impact 4th, therefore maintenance over this is over. Feel free to fork and update it, even if u have 0 knowledge u can do this with free ai from opencode and freebuff.
+
 # ZZZ Manager
 
 ZZZ Manager is a Windows companion app for the zenless-optimizer website. It lets the website
